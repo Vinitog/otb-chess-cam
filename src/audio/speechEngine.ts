@@ -1,0 +1,732 @@
+/**
+ * Hands-free Audio Feedback Manager combining Web Audio API chimes and Web Speech API TTS.
+ *
+ * Implements `AudioCueHandler` (`playCue` + `handleCue` + `stopAll`) with strict mobile /
+ * iOS Safari audio hygiene:
+ * - Single `unlock()` gesture call primes both `AudioContext` and a silent `SpeechSynthesisUtterance`.
+ * - Cancels stale queued utterances on priority state changes so rapid events never pile up.
+ * - Keeps active utterances referenced until completion to avoid WebKit/Chromium GC truncation.
+ * - Prefers high-quality local English voices for offline reliability and natural cadence.
+ * - Records every audio/speech event in a bounded ring buffer (`getLog`, `onLogUpdate`) so
+ *   the PWA HUD can always show live subtitles/captions even while muted.
+ */
+
+import type {
+  AudioCue,
+  AudioCueHandler,
+  AudioCuePriority,
+  AudioCueType,
+  MoveDetail,
+  PlayerColor,
+} from '../types/index.ts';
+import {
+  formatCueAnnouncement,
+  inferGameEventSoundKind,
+  type AnnouncementVerbosity,
+} from './moveAnnouncer.ts';
+import { SoundEffects, type GameEventSoundKind } from './soundEffects.ts';
+
+export interface SpeechSynthesisVoiceLike {
+  name: string;
+  lang: string;
+  localService: boolean;
+  default?: boolean;
+  voiceURI?: string;
+}
+
+export interface SpeechSynthesisUtteranceLike {
+  text: string;
+  lang: string;
+  rate: number;
+  pitch: number;
+  volume: number;
+  voice: SpeechSynthesisVoiceLike | null;
+  onstart: ((ev: unknown) => void) | null;
+  onend: ((ev: unknown) => void) | null;
+  onerror: ((ev: unknown) => void) | null;
+}
+
+export interface SpeechSynthesisLike {
+  readonly speaking: boolean;
+  readonly pending: boolean;
+  readonly paused?: boolean;
+  speak(utterance: SpeechSynthesisUtteranceLike): void;
+  cancel(): void;
+  pause?(): void;
+  resume?(): void;
+  getVoices(): SpeechSynthesisVoiceLike[];
+  addEventListener?(type: string, listener: () => void): void;
+  removeEventListener?(type: string, listener: () => void): void;
+}
+
+export interface AudioFeedbackSettings {
+  /** Master mute switch (silences both chimes and speech, while still recording HUD captions). */
+  muted: boolean;
+  /** Enable synthesized Web Audio API chimes. Default: true. */
+  chimesEnabled: boolean;
+  /** Enable spoken Web Speech API callouts. Default: true. */
+  speechEnabled: boolean;
+  /** Move announcement verbosity preset ('guided' default vs 'concise'). */
+  verbosity: AnnouncementVerbosity;
+  /** Speech synthesis playback rate, clamped to [0.8, 1.4]. Default: 1.05. */
+  speechRate: number;
+  /** Master volume in [0, 1] for both chimes and speech. Default: 0.9. */
+  volume: number;
+  /** Optional local player color used to distinguish victory vs loss chimes on game over. */
+  playerColor?: PlayerColor;
+}
+
+export interface AudioEventLogEntry {
+  id: number;
+  timestamp: number;
+  cueType: AudioCueType;
+  text: string;
+  priority: AudioCuePriority;
+  spoken: boolean;
+  chimePlayed: boolean;
+  muted: boolean;
+  uci?: string;
+  san?: string;
+}
+
+export type AudioLogListener = (
+  entries: AudioEventLogEntry[],
+  latest: AudioEventLogEntry | null
+) => void;
+
+export interface UnlockResult {
+  audioUnlocked: boolean;
+  speechUnlocked: boolean;
+}
+
+export interface AudioFeedbackManagerOptions {
+  settings?: Partial<AudioFeedbackSettings>;
+  /** Maximum ring buffer entries retained for HUD captions. Default: 50. */
+  maxLogEntries?: number;
+  /** Optional SoundEffects instance (created automatically if omitted). */
+  soundEffects?: SoundEffects;
+  /** Optional SpeechSynthesis override for deterministic testing. */
+  speechSynthesis?: SpeechSynthesisLike | null;
+  /** Optional utterance factory override for deterministic testing. */
+  utteranceFactory?: (text: string) => SpeechSynthesisUtteranceLike;
+}
+
+export const DEFAULT_AUDIO_SETTINGS: AudioFeedbackSettings = {
+  muted: false,
+  chimesEnabled: true,
+  speechEnabled: true,
+  verbosity: 'guided',
+  speechRate: 1.05,
+  volume: 0.9,
+};
+
+const PRIORITY_RANK: Record<AudioCuePriority, number> = {
+  low: 1,
+  normal: 2,
+  high: 3,
+  urgent: 4,
+};
+
+const PREFERRED_VOICE_PATTERNS = [
+  /enhanced/i,
+  /premium/i,
+  /natural/i,
+  /neural/i,
+  /siri/i,
+  /samantha/i,
+  /daniel/i,
+  /karen/i,
+  /moira/i,
+  /tessa/i,
+  /alex/i,
+  /ava/i,
+  /aria/i,
+  /google us english/i,
+  /google uk english/i,
+];
+
+const PENALIZED_VOICE_PATTERNS = [
+  /espeak/i,
+  /albert/i,
+  /bad news/i,
+  /bahh/i,
+  /bells/i,
+  /boing/i,
+  /bubbles/i,
+  /cellos/i,
+  /deranged/i,
+  /good news/i,
+  /hysterical/i,
+  /pipe organ/i,
+  /trinoids/i,
+  /whisper/i,
+  /zarvox/i,
+];
+
+function clamp(value: number, min: number, max: number): number {
+  if (Number.isNaN(value)) return min;
+  return Math.min(max, Math.max(min, value));
+}
+
+function getDefaultSpeechSynthesis(): SpeechSynthesisLike | null {
+  const scope = globalThis as unknown as {
+    speechSynthesis?: SpeechSynthesisLike;
+    window?: { speechSynthesis?: SpeechSynthesisLike };
+  };
+  return scope.speechSynthesis ?? scope.window?.speechSynthesis ?? null;
+}
+
+function defaultUtteranceFactory(text: string): SpeechSynthesisUtteranceLike {
+  const scope = globalThis as unknown as {
+    SpeechSynthesisUtterance?: new (text: string) => SpeechSynthesisUtteranceLike;
+    window?: {
+      SpeechSynthesisUtterance?: new (text: string) => SpeechSynthesisUtteranceLike;
+    };
+  };
+  const Ctor = scope.SpeechSynthesisUtterance ?? scope.window?.SpeechSynthesisUtterance;
+  if (Ctor) {
+    return new Ctor(text);
+  }
+  return {
+    text,
+    lang: 'en-US',
+    rate: 1,
+    pitch: 1,
+    volume: 1,
+    voice: null,
+    onstart: null,
+    onend: null,
+    onerror: null,
+  };
+}
+
+/**
+ * Rank available speech synthesis voices and pick the best local English voice.
+ */
+export function selectBestEnglishVoice(
+  voices: readonly SpeechSynthesisVoiceLike[]
+): SpeechSynthesisVoiceLike | null {
+  if (!voices || voices.length === 0) return null;
+
+  let bestVoice: SpeechSynthesisVoiceLike | null = null;
+  let bestScore = -Infinity;
+
+  for (const voice of voices) {
+    let score = 0;
+    const lang = (voice.lang || '').toLowerCase();
+    const name = voice.name || '';
+
+    const isEnglish = lang === 'en' || lang.startsWith('en-') || lang.startsWith('en_');
+    if (isEnglish) {
+      score += 100;
+      if (lang === 'en-us' || lang === 'en_us') {
+        score += 12;
+      } else if (lang === 'en-gb' || lang === 'en_gb') {
+        score += 10;
+      }
+    }
+
+    if (voice.localService) {
+      score += 50;
+    }
+
+    if (isEnglish && voice.default) {
+      score += 8;
+    }
+
+    if (PREFERRED_VOICE_PATTERNS.some((pattern) => pattern.test(name))) {
+      score += 25;
+    }
+
+    if (PENALIZED_VOICE_PATTERNS.some((pattern) => pattern.test(name))) {
+      score -= 45;
+    }
+
+    if (score > bestScore) {
+      bestScore = score;
+      bestVoice = voice;
+    }
+  }
+
+  return bestVoice ?? voices.find((v) => v.default) ?? voices[0] ?? null;
+}
+
+export class AudioFeedbackManager implements AudioCueHandler {
+  private settings: AudioFeedbackSettings;
+  private readonly soundEffects: SoundEffects;
+  private readonly synth: SpeechSynthesisLike | null;
+  private readonly utteranceFactory: (text: string) => SpeechSynthesisUtteranceLike;
+  private readonly maxLogEntries: number;
+
+  private selectedVoice: SpeechSynthesisVoiceLike | null = null;
+  private speechUnlocked = false;
+  private activeUtterances = new Set<SpeechSynthesisUtteranceLike>();
+  private activePriority: AudioCuePriority | null = null;
+
+  private log: AudioEventLogEntry[] = [];
+  private nextLogId = 1;
+  private logListeners = new Set<AudioLogListener>();
+  private readonly voicesChangedHandler: (() => void) | null = null;
+
+  constructor(options: AudioFeedbackManagerOptions = {}) {
+    this.settings = {
+      ...DEFAULT_AUDIO_SETTINGS,
+      ...options.settings,
+      speechRate: clamp(
+        options.settings?.speechRate ?? DEFAULT_AUDIO_SETTINGS.speechRate,
+        0.8,
+        1.4
+      ),
+      volume: clamp(options.settings?.volume ?? DEFAULT_AUDIO_SETTINGS.volume, 0, 1),
+    };
+
+    this.maxLogEntries = Math.max(1, options.maxLogEntries ?? 50);
+    this.soundEffects =
+      options.soundEffects ??
+      new SoundEffects({
+        volume: this.settings.volume,
+        muted: this.settings.muted || !this.settings.chimesEnabled,
+      });
+
+    this.synth =
+      options.speechSynthesis !== undefined
+        ? options.speechSynthesis
+        : getDefaultSpeechSynthesis();
+    this.utteranceFactory = options.utteranceFactory ?? defaultUtteranceFactory;
+
+    this.syncSoundEffectsState();
+    this.refreshVoice();
+
+    if (this.synth && typeof this.synth.addEventListener === 'function') {
+      this.voicesChangedHandler = () => this.refreshVoice();
+      this.synth.addEventListener('voiceschanged', this.voicesChangedHandler);
+    }
+  }
+
+  /**
+   * Unlock and prime both Web Audio API and Web Speech API on the first user gesture.
+   * Mandatory for reliable playback on iOS Safari and mobile Chrome.
+   */
+  public unlock(): Promise<UnlockResult> {
+    const audioPromise = this.soundEffects.unlockAudio();
+    let speechUnlocked = false;
+
+    if (this.synth) {
+      try {
+        this.refreshVoice();
+        const primer = this.utteranceFactory('');
+        primer.volume = 0;
+        primer.rate = 1;
+        primer.lang = this.selectedVoice?.lang || 'en-US';
+        if (this.selectedVoice) {
+          primer.voice = this.selectedVoice;
+        }
+        this.synth.speak(primer);
+        this.speechUnlocked = true;
+        speechUnlocked = true;
+      } catch {
+        speechUnlocked = false;
+      }
+    }
+
+    return audioPromise.then((audioUnlocked) => ({
+      audioUnlocked,
+      speechUnlocked,
+    }));
+  }
+
+  public isUnlocked(): UnlockResult {
+    return {
+      audioUnlocked: this.soundEffects.isUnlocked(),
+      speechUnlocked: this.speechUnlocked,
+    };
+  }
+
+  public getSelectedVoice(): SpeechSynthesisVoiceLike | null {
+    return this.selectedVoice;
+  }
+
+  public refreshVoice(): SpeechSynthesisVoiceLike | null {
+    if (!this.synth) {
+      this.selectedVoice = null;
+      return null;
+    }
+    try {
+      const voices = this.synth.getVoices();
+      this.selectedVoice = selectBestEnglishVoice(voices);
+    } catch {
+      this.selectedVoice = null;
+    }
+    return this.selectedVoice;
+  }
+
+  public getSoundEffects(): SoundEffects {
+    return this.soundEffects;
+  }
+
+  /* ==========================================================================
+   * Settings Management
+   * ======================================================================== */
+
+  public getSettings(): AudioFeedbackSettings {
+    return { ...this.settings };
+  }
+
+  public updateSettings(patch: Partial<AudioFeedbackSettings>): AudioFeedbackSettings {
+    const next: AudioFeedbackSettings = {
+      ...this.settings,
+      ...patch,
+    };
+    next.speechRate = clamp(next.speechRate, 0.8, 1.4);
+    next.volume = clamp(next.volume, 0, 1);
+
+    const becameMuted = !this.settings.muted && next.muted;
+    const speechDisabled = this.settings.speechEnabled && !next.speechEnabled;
+
+    this.settings = next;
+    this.syncSoundEffectsState();
+
+    if (becameMuted) {
+      this.stopAll();
+    } else if (speechDisabled) {
+      this.cancelSpeech();
+    }
+
+    return this.getSettings();
+  }
+
+  public setMuted(muted: boolean): void {
+    this.updateSettings({ muted });
+  }
+
+  public setChimesEnabled(chimesEnabled: boolean): void {
+    this.updateSettings({ chimesEnabled });
+  }
+
+  public setSpeechEnabled(speechEnabled: boolean): void {
+    this.updateSettings({ speechEnabled });
+  }
+
+  public setVerbosity(verbosity: AnnouncementVerbosity): void {
+    this.updateSettings({ verbosity });
+  }
+
+  public setSpeechRate(speechRate: number): void {
+    this.updateSettings({ speechRate });
+  }
+
+  public setVolume(volume: number): void {
+    this.updateSettings({ volume });
+  }
+
+  /* ==========================================================================
+   * AudioCueHandler Implementation
+   * ======================================================================== */
+
+  /**
+   * Primary `AudioCueHandler` entrypoint.
+   */
+  public playCue(cue: AudioCue, moveDetail?: MoveDetail): void {
+    this.handleCue(cue, moveDetail);
+  }
+
+  /**
+   * Process an `AudioCue` from `GameSyncStateMachine`:
+   * - Formats natural spoken phrasing honoring `verbosity`
+   * - Cancels stale queued speech on priority state changes
+   * - Plays matching Web Audio chime (when unmuted & `chimesEnabled`)
+   * - Speaks phrasing via Web Speech API (when unmuted & `speechEnabled`)
+   * - Always records the event to the caption ring buffer (even when muted)
+   */
+  public handleCue(cue: AudioCue, moveDetail?: MoveDetail): void {
+    // Capture playerColor automatically from gameStart cues if not explicitly configured
+    if (
+      cue.type === 'GAME_EVENT' &&
+      (cue.details?.playerColor === 'w' || cue.details?.playerColor === 'b')
+    ) {
+      this.settings.playerColor = cue.details.playerColor;
+    }
+
+    const text = formatCueAnnouncement(cue, {
+      verbosity: this.settings.verbosity,
+      moveDetail,
+    });
+
+    const canChime = !this.settings.muted && this.settings.chimesEnabled;
+    const canSpeak = !this.settings.muted && this.settings.speechEnabled;
+
+    let chimePlayed = false;
+    let spoken = false;
+
+    switch (cue.type) {
+      case 'ANNOUNCE_OPPONENT_MOVE': {
+        if (canChime) {
+          chimePlayed = this.soundEffects.playOpponentMoveArrival();
+        }
+        if (canSpeak) {
+          spoken = this.speak(text, { priority: cue.priority, cancelPending: true });
+        } else {
+          this.cancelSpeech();
+        }
+        break;
+      }
+
+      case 'REPEAT_OPPONENT_MOVE': {
+        if (canSpeak) {
+          spoken = this.speak(text, { priority: cue.priority, cancelPending: false });
+        }
+        break;
+      }
+
+      case 'CONFIRM_OPPONENT_PLACED': {
+        // State resolved: silence any stale repeat or mismatch alert immediately
+        this.cancelSpeech();
+        if (canChime) {
+          chimePlayed = this.soundEffects.playConfirmPlaced();
+        }
+        break;
+      }
+
+      case 'MISMATCH_WARNING': {
+        if (canChime) {
+          chimePlayed = this.soundEffects.playMismatchWarning();
+        }
+        if (canSpeak) {
+          spoken = this.speak(text, { priority: cue.priority, cancelPending: true });
+        } else {
+          this.cancelSpeech();
+        }
+        break;
+      }
+
+      case 'PENDING_SEND_READOUT': {
+        if (canChime) {
+          chimePlayed = this.soundEffects.playPendingSend();
+        }
+        if (canSpeak) {
+          spoken = this.speak(text, { priority: cue.priority, cancelPending: true });
+        } else {
+          this.cancelSpeech();
+        }
+        break;
+      }
+
+      case 'SEND_CANCELED': {
+        if (canChime) {
+          chimePlayed = this.soundEffects.playSendCanceled();
+        }
+        if (canSpeak) {
+          spoken = this.speak(text, { priority: cue.priority, cancelPending: true });
+        } else {
+          this.cancelSpeech();
+        }
+        break;
+      }
+
+      case 'MOVE_SENT': {
+        // Clear any trailing "Sending ..." speech and play crisp confirmation snap
+        this.cancelSpeech();
+        if (canChime) {
+          chimePlayed = this.soundEffects.playMoveSent();
+        }
+        break;
+      }
+
+      case 'GAME_EVENT': {
+        const kind: GameEventSoundKind = inferGameEventSoundKind(
+          cue,
+          this.settings.playerColor
+        );
+        if (canChime) {
+          chimePlayed = this.soundEffects.playGameEvent(kind);
+        }
+        if (canSpeak) {
+          spoken = this.speak(text, { priority: cue.priority, cancelPending: true });
+        } else {
+          this.cancelSpeech();
+        }
+        break;
+      }
+    }
+
+    this.recordLog({
+      id: this.nextLogId++,
+      timestamp: cue.timestamp || Date.now(),
+      cueType: cue.type,
+      text,
+      priority: cue.priority,
+      spoken,
+      chimePlayed,
+      muted: this.settings.muted,
+      uci: cue.uci,
+      san: cue.san,
+    });
+  }
+
+  /**
+   * Speak arbitrary text with mobile-safe queue cancellation hygiene.
+   */
+  public speak(
+    text: string,
+    options: { priority?: AudioCuePriority; cancelPending?: boolean } = {}
+  ): boolean {
+    const trimmed = text.trim();
+    if (!trimmed) return false;
+    if (this.settings.muted || !this.settings.speechEnabled || this.settings.volume <= 0) {
+      return false;
+    }
+    if (!this.synth) {
+      return false;
+    }
+
+    const priority: AudioCuePriority = options.priority ?? 'normal';
+    const incomingRank = PRIORITY_RANK[priority];
+    const activeRank = this.activePriority ? PRIORITY_RANK[this.activePriority] : 0;
+    const isBusy = Boolean(this.synth.speaking || this.synth.pending || this.activeUtterances.size > 0);
+
+    // Never let a lower-priority repeat interrupt or pile up behind a higher-priority active announcement
+    if (isBusy && !options.cancelPending && incomingRank < activeRank) {
+      return false;
+    }
+
+    // Cancel stale queued/active utterances on priority state changes or equal/higher priority preemption
+    if (
+      options.cancelPending ||
+      incomingRank >= PRIORITY_RANK.high ||
+      (isBusy && incomingRank >= activeRank)
+    ) {
+      this.cancelSpeech();
+    }
+
+    // Work around Chromium/Safari stuck paused speechSynthesis state
+    if (this.synth.paused && typeof this.synth.resume === 'function') {
+      try {
+        this.synth.resume();
+      } catch {
+        // Ignore resume errors
+      }
+    }
+
+    if (!this.selectedVoice) {
+      this.refreshVoice();
+    }
+
+    const utterance = this.utteranceFactory(trimmed);
+    utterance.lang = this.selectedVoice?.lang || 'en-US';
+    utterance.rate = this.settings.speechRate;
+    utterance.pitch = 1.0;
+    utterance.volume = this.settings.volume;
+    if (this.selectedVoice) {
+      utterance.voice = this.selectedVoice;
+    }
+
+    // Keep strong reference until finished to prevent mobile WebKit GC mid-utterance
+    this.activeUtterances.add(utterance);
+    this.activePriority = priority;
+
+    const cleanup = () => {
+      this.activeUtterances.delete(utterance);
+      if (this.activeUtterances.size === 0) {
+        this.activePriority = null;
+      }
+    };
+    utterance.onend = cleanup;
+    utterance.onerror = cleanup;
+
+    try {
+      this.synth.speak(utterance);
+      return true;
+    } catch {
+      cleanup();
+      return false;
+    }
+  }
+
+  /**
+   * Immediately cancel all active/queued TTS utterances and silence active chimes.
+   */
+  public stopAll(): void {
+    this.cancelSpeech();
+    this.soundEffects.stopAll();
+  }
+
+  /**
+   * Clean up event listeners and audio resources.
+   */
+  public dispose(): void {
+    this.stopAll();
+    if (
+      this.synth &&
+      this.voicesChangedHandler &&
+      typeof this.synth.removeEventListener === 'function'
+    ) {
+      this.synth.removeEventListener('voiceschanged', this.voicesChangedHandler);
+    }
+    this.logListeners.clear();
+    this.soundEffects.dispose();
+  }
+
+  /* ==========================================================================
+   * Caption / Event Ring Buffer (HUD Subtitles even when muted)
+   * ======================================================================== */
+
+  public getLog(): AudioEventLogEntry[] {
+    return this.log.slice();
+  }
+
+  public getLatestCaption(): AudioEventLogEntry | null {
+    return this.log.length > 0 ? this.log[this.log.length - 1] : null;
+  }
+
+  public clearLog(): void {
+    this.log = [];
+    this.notifyLogListeners(null);
+  }
+
+  /**
+   * Subscribe to ring buffer updates for HUD live subtitles/event feed.
+   * Returns an unsubscribe function.
+   */
+  public onLogUpdate(listener: AudioLogListener): () => void {
+    this.logListeners.add(listener);
+    return () => {
+      this.logListeners.delete(listener);
+    };
+  }
+
+  /* ==========================================================================
+   * Internal Helpers
+   * ======================================================================== */
+
+  private cancelSpeech(): void {
+    this.activeUtterances.clear();
+    this.activePriority = null;
+    if (!this.synth) return;
+    try {
+      this.synth.cancel();
+    } catch {
+      // Ignore cancel errors in restricted WebViews
+    }
+  }
+
+  private syncSoundEffectsState(): void {
+    this.soundEffects.setVolume(this.settings.volume);
+    this.soundEffects.setMuted(this.settings.muted || !this.settings.chimesEnabled);
+  }
+
+  private recordLog(entry: AudioEventLogEntry): void {
+    this.log.push(entry);
+    if (this.log.length > this.maxLogEntries) {
+      this.log.splice(0, this.log.length - this.maxLogEntries);
+    }
+    this.notifyLogListeners(entry);
+  }
+
+  private notifyLogListeners(latest: AudioEventLogEntry | null): void {
+    if (this.logListeners.size === 0) return;
+    const snapshot = this.log.slice();
+    for (const listener of this.logListeners) {
+      listener(snapshot, latest);
+    }
+  }
+}

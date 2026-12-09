@@ -1,0 +1,33 @@
+{
+  "name": "otb-chess-cam",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Camera-based Over-The-Board (OTB) online chess companion PWA with pluggable CV engines, Lichess Board API, and Maia-3 local opponent",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc && vite build",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "tsc --noEmit",
+    "copy:litert": "mkdir -p public/litert/2.6.0 && cp node_modules/@litertjs/core/wasm/* public/litert/2.6.0/",
+    "postinstall": "npm run copy:litert"
+  },
+  "dependencies": {
+    "@litertjs/core": "2.6.0",
+    "chess.js": "^1.0.0",
+    "lucide-react": "^0.469.0",
+    "onnxruntime-web": "^1.20.1",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "typescript": "^5.7.3",
+    "vite": "^6.0.7",
+    "vitest": "^3.0.4"
+  }
+}

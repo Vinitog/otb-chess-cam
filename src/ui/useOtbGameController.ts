@@ -1,0 +1,1763 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Chess } from 'chess.js';
+import type {
+  AudioCue,
+  BoardCorners,
+  BoardObservation,
+  BoardOrientation,
+  BoardVisionEngine,
+  GameSyncOutputAction,
+  GameSyncSnapshot,
+  MoveDetail,
+  PlatformEvent,
+  PlayerColor,
+  StartGameConfig,
+} from '../types/index.ts';
+import { GameSyncStateMachine } from '../core/gameSyncStateMachine.ts';
+import { enumerateLegalMoves, STARTING_FEN } from '../core/legalMoveTracker.ts';
+import {
+  AudioFeedbackManager,
+  DEFAULT_AUDIO_SETTINGS,
+  type AudioEventLogEntry,
+  type AudioFeedbackSettings,
+} from '../audio/index.ts';
+import {
+  Maia3PlatformAdapter,
+  type Maia3LoadProgress,
+  type Maia3ModelTier,
+  type Maia3ScoredMove,
+  type Maia3ValueEval,
+} from '../platform/maia3.ts';
+import {
+  LichessPlatformAdapter,
+  type LichessAccountInfo,
+  type LichessChallengeInfo,
+  type LichessOngoingGame,
+} from '../platform/lichess.ts';
+import {
+  ClassicalDiffEngine,
+  DEFAULT_REMOTE_WS_URL,
+  NeuralWasmEngine,
+  RemotePythonEngine,
+  SimulatedCameraEngine,
+  analyzeBoardLighting,
+  clearNeuralModelCache,
+  estimateBoardCorners,
+  rotateCorners180,
+  type LightingDiagnostics,
+  type NeuralDownloadProgress,
+  type RemoteHealthResponse,
+  type RemoteServerEngineId,
+  type VisionEngineId,
+} from '../cv/index.ts';
+import {
+  DEFAULT_BOARD_CORNERS,
+  enumerateVideoDevices,
+  extractSquareHeatmap,
+  requestCameraStream,
+  stopMediaStreamTracks,
+  syncEngineOrientationAndCorners,
+  transitionCanonicalCorners,
+  type CameraDeviceOption,
+  type ExtractedHeatmap,
+} from './cameraUtils.ts';
+
+export type PlatformId = 'maia3' | 'lichess';
+
+export interface Maia3UiSettings {
+  maiaElo: number;
+  playerElo: number;
+  modelTier: Maia3ModelTier;
+  allowHeuristicFallback: boolean;
+  temperature: number;
+}
+
+export interface RemoteServerUiSettings {
+  wsUrl: string;
+  serverEngine: RemoteServerEngineId;
+  includeDebugOverlay: boolean;
+}
+
+interface WakeLockSentinelLike {
+  released?: boolean;
+  release(): Promise<void>;
+  addEventListener?(type: 'release', listener: () => void): void;
+}
+
+const DEFAULT_NEURAL_PROGRESS: NeuralDownloadProgress = {
+  stage: 'idle',
+  loadedBytes: 0,
+  totalBytes: 21_784_640,
+  percent: 0,
+  message: 'Not loaded yet',
+  cached: false,
+  threaded: false,
+};
+
+export interface OtbGameController {
+  // Core sync state
+  snapshot: GameSyncSnapshot;
+  repeatCountdownMs: number;
+  repeatIntervalMs: number;
+  setRepeatIntervalMs: (ms: number) => void;
+  legalMoves: MoveDetail[];
+  shouldOfferTimeScramble: boolean;
+  dismissTimeScrambleOffer: () => void;
+
+  // Platform state & controls
+  platformId: PlatformId;
+  setPlatformId: (id: PlatformId) => void;
+  platformConnected: boolean;
+  platformStatusText: string;
+  platformError: string | null;
+  clearPlatformError: () => void;
+  isSeeking: boolean;
+
+  // Maia-3 specific
+  maiaSettings: Maia3UiSettings;
+  updateMaiaSettings: (patch: Partial<Maia3UiSettings>) => void;
+  maiaLoadProgress: Maia3LoadProgress;
+  maiaEval: Maia3ValueEval | null;
+  maiaTopMoves: Maia3ScoredMove[];
+  maiaUsingFallback: boolean;
+  preloadMaiaModel: (tier?: Maia3ModelTier) => Promise<void>;
+
+  // Lichess specific
+  lichessAuthenticated: boolean;
+  lichessAccount: LichessAccountInfo | null;
+  lichessOngoingGames: LichessOngoingGame[];
+  lichessChallenges: LichessChallengeInfo[];
+  lichessRateLimitSec: number;
+  lichessTokenInput: string;
+  setLichessTokenInput: (val: string) => void;
+  lichessSaveAndConnectToken: (token: string) => Promise<void>;
+  lichessStartOAuth: (clientId: string) => Promise<void>;
+  lichessLogout: () => Promise<void>;
+  lichessReconnectOngoing: (gameId?: string) => Promise<void>;
+  lichessCancelSeek: () => void;
+  lichessAcceptChallenge: (challengeId: string) => Promise<void>;
+  lichessDeclineChallenge: (challengeId: string) => Promise<void>;
+
+  // Game actions
+  startGame: (config: StartGameConfig) => Promise<void>;
+  resignGame: () => Promise<void>;
+  abortGame: () => Promise<void>;
+  offerDraw: () => Promise<void>;
+  resetGame: () => void;
+  repeatOpponentAnnouncement: () => void;
+  confirmOpponentPlacedManually: () => void;
+  cancelPendingSend: () => void;
+  enterTimeScramble: () => void;
+  exitTimeScramble: () => void;
+  submitManualBoardMove: (uci: string) => { ok: boolean; error?: string };
+
+  // Audio state & controls
+  audioUnlocked: boolean;
+  audioSettings: AudioFeedbackSettings;
+  audioLog: AudioEventLogEntry[];
+  unlockAudio: () => Promise<void>;
+  updateAudioSettings: (patch: Partial<AudioFeedbackSettings>) => void;
+  testVoiceCue: () => void;
+  clearAudioLog: () => void;
+
+  // WakeLock
+  wakeLockSupported: boolean;
+  wakeLockActive: boolean;
+  wakeLockEnabled: boolean;
+  toggleWakeLock: () => Promise<void>;
+
+  // Vision Engine state & controls
+  engineId: VisionEngineId;
+  selectVisionEngine: (id: VisionEngineId) => Promise<void>;
+  engineReady: boolean;
+  engineLoading: boolean;
+  engineError: string | null;
+  neuralProgress: NeuralDownloadProgress;
+  clearNeuralCache: () => Promise<void>;
+  remoteSettings: RemoteServerUiSettings;
+  updateRemoteSettings: (patch: Partial<RemoteServerUiSettings>) => void;
+  remoteHealth: RemoteHealthResponse | null;
+  remoteHealthLoading: boolean;
+  checkRemoteServerHealth: () => Promise<void>;
+
+  // Camera & Calibration
+  cameraActive: boolean;
+  cameraError: string | null;
+  cameraFacingMode: 'environment' | 'user';
+  cameraDevices: CameraDeviceOption[];
+  selectedDeviceId: string | null;
+  cameraStream: MediaStream | null;
+  startCamera: (opts?: { deviceId?: string | null; facingMode?: 'environment' | 'user' }) => Promise<void>;
+  stopCamera: () => void;
+  switchCameraFacing: () => Promise<void>;
+  selectCameraDevice: (deviceId: string) => Promise<void>;
+  refreshCameraDevices: () => Promise<void>;
+
+  corners: BoardCorners;
+  setCorners: (corners: BoardCorners) => void;
+  boardOrientation: BoardOrientation;
+  flipBoardOrientation: () => void;
+  autoDetectingCorners: boolean;
+  autoDetectCorners: () => Promise<void>;
+  captureReferenceFrameNow: () => void;
+  lightingDiagnostics: LightingDiagnostics | null;
+  runLightingDiagnostics: () => void;
+  lastObservation: BoardObservation | null;
+  lastHeatmap: ExtractedHeatmap | null;
+  captureCurrentFrameImageData: () => ImageData | null;
+
+  // Simulated Camera Dry-Run Dock controls
+  simPhysicalFen: string;
+  simHandPresent: boolean;
+  simInjectPlayerMove: (uci: string) => { ok: boolean; error?: string };
+  simPlaceOpponentCorrectly: () => void;
+  simPlaceOpponentWrongSquare: () => void;
+  simHalfCompleteCastling: () => void;
+  simToggleHand: (present: boolean) => void;
+  simUndoToReference: () => void;
+  simSyncPhysicalToLogical: () => void;
+}
+
+export function useOtbGameController(): OtbGameController {
+  // Core singleton instances (stable across renders)
+  const stateMachineRef = useRef<GameSyncStateMachine | null>(null);
+  if (!stateMachineRef.current) {
+    stateMachineRef.current = new GameSyncStateMachine();
+  }
+
+  const audioManagerRef = useRef<AudioFeedbackManager | null>(null);
+  const audioDisposedRef = useRef<boolean>(false);
+  const audioSettingsRef = useRef<AudioFeedbackSettings>({ ...DEFAULT_AUDIO_SETTINGS });
+  if (!audioManagerRef.current) {
+    audioManagerRef.current = new AudioFeedbackManager({ settings: audioSettingsRef.current });
+  }
+
+  const maiaAdapterRef = useRef<Maia3PlatformAdapter | null>(null);
+  if (!maiaAdapterRef.current) {
+    maiaAdapterRef.current = new Maia3PlatformAdapter({
+      maiaElo: 1500,
+      playerElo: 1500,
+      modelTier: '5m',
+      allowHeuristicFallback: true,
+    });
+  }
+
+  const lichessAdapterRef = useRef<LichessPlatformAdapter | null>(null);
+  if (!lichessAdapterRef.current) {
+    lichessAdapterRef.current = new LichessPlatformAdapter();
+  }
+
+  // Vision engine ref (defaults to 'simulated' so dry-run works instantly without webcam)
+  const visionEngineRef = useRef<BoardVisionEngine | null>(null);
+  if (!visionEngineRef.current) {
+    const sim = new SimulatedCameraEngine({ initialFen: STARTING_FEN, outputMode: 'hybrid' });
+    void sim.init();
+    visionEngineRef.current = sim;
+  }
+
+  // Hidden offscreen video + canvas elements for camera frame capture
+  const captureVideoRef = useRef<HTMLVideoElement | null>(null);
+  const captureCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const inFlightFrameRef = useRef<boolean>(false);
+  const captureRefNextFrameRef = useRef<boolean>(false);
+  const wakeLockSentinelRef = useRef<WakeLockSentinelLike | null>(null);
+
+  // React state slices
+  const [snapshot, setSnapshot] = useState<GameSyncSnapshot>(() =>
+    stateMachineRef.current!.getSnapshot()
+  );
+  const [repeatIntervalMs, setRepeatIntervalMsState] = useState<number>(6000);
+  const [repeatCountdownMs, setRepeatCountdownMs] = useState<number>(0);
+  const [timeScrambleDismissedGameId, setTimeScrambleDismissedGameId] = useState<string | null>(
+    null
+  );
+
+  // Platform state
+  const [platformId, setPlatformIdState] = useState<PlatformId>('maia3');
+  const platformIdRef = useRef<PlatformId>('maia3');
+  const [platformConnected, setPlatformConnected] = useState<boolean>(false);
+  const [platformStatusText, setPlatformStatusText] = useState<string>('Maia-3 ready');
+  const [platformError, setPlatformError] = useState<string | null>(null);
+  const [isSeeking, setIsSeeking] = useState<boolean>(false);
+
+  // Maia-3 state
+  const [maiaSettings, setMaiaSettings] = useState<Maia3UiSettings>({
+    maiaElo: 1500,
+    playerElo: 1500,
+    modelTier: '5m',
+    allowHeuristicFallback: true,
+    temperature: 0.0,
+  });
+  const [maiaLoadProgress, setMaiaLoadProgress] = useState<Maia3LoadProgress>(() =>
+    maiaAdapterRef.current!.getLoadProgress()
+  );
+  const [maiaEval, setMaiaEval] = useState<Maia3ValueEval | null>(null);
+  const [maiaTopMoves, setMaiaTopMoves] = useState<Maia3ScoredMove[]>([]);
+  const [maiaUsingFallback, setMaiaUsingFallback] = useState<boolean>(false);
+
+  // Lichess state
+  const [lichessAuthenticated, setLichessAuthenticated] = useState<boolean>(() =>
+    lichessAdapterRef.current!.isAuthenticated()
+  );
+  const [lichessAccount, setLichessAccount] = useState<LichessAccountInfo | null>(null);
+  const [lichessOngoingGames, setLichessOngoingGames] = useState<LichessOngoingGame[]>([]);
+  const [lichessChallenges, setLichessChallenges] = useState<LichessChallengeInfo[]>([]);
+  const [lichessRateLimitSec, setLichessRateLimitSec] = useState<number>(0);
+  const [lichessTokenInput, setLichessTokenInput] = useState<string>('');
+
+  // Audio state
+  const [audioUnlocked, setAudioUnlocked] = useState<boolean>(false);
+  const [audioSettings, setAudioSettings] = useState<AudioFeedbackSettings>(() => ({
+    ...DEFAULT_AUDIO_SETTINGS,
+  }));
+  const [audioLog, setAudioLog] = useState<AudioEventLogEntry[]>([]);
+
+  // WakeLock state
+  const wakeLockSupported =
+    typeof navigator !== 'undefined' && 'wakeLock' in navigator && Boolean(navigator.wakeLock);
+  const [wakeLockEnabled, setWakeLockEnabled] = useState<boolean>(true);
+  const [wakeLockActive, setWakeLockActive] = useState<boolean>(false);
+
+  // Vision engine state
+  const [engineId, setEngineId] = useState<VisionEngineId>('simulated');
+  const engineIdRef = useRef<VisionEngineId>('simulated');
+  const [engineReady, setEngineReady] = useState<boolean>(true);
+  const [engineLoading, setEngineLoading] = useState<boolean>(false);
+  const [engineError, setEngineError] = useState<string | null>(null);
+  const [neuralProgress, setNeuralProgress] =
+    useState<NeuralDownloadProgress>(DEFAULT_NEURAL_PROGRESS);
+  const [remoteSettings, setRemoteSettings] = useState<RemoteServerUiSettings>({
+    wsUrl: DEFAULT_REMOTE_WS_URL,
+    serverEngine: 'classical_opencv',
+    includeDebugOverlay: true,
+  });
+  const remoteSettingsRef = useRef<RemoteServerUiSettings>(remoteSettings);
+  const [remoteHealth, setRemoteHealth] = useState<RemoteHealthResponse | null>(null);
+  const [remoteHealthLoading, setRemoteHealthLoading] = useState<boolean>(false);
+
+  // Camera & calibration state
+  const [cameraActive, setCameraActive] = useState<boolean>(false);
+  const [cameraStream, setCameraStream] = useState<MediaStream | null>(null);
+  const [cameraError, setCameraError] = useState<string | null>(null);
+  const [cameraFacingMode, setCameraFacingMode] = useState<'environment' | 'user'>('environment');
+  const [cameraDevices, setCameraDevices] = useState<CameraDeviceOption[]>([]);
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
+
+  const [corners, setCornersState] = useState<BoardCorners>(DEFAULT_BOARD_CORNERS);
+  const cornersRef = useRef<BoardCorners>(DEFAULT_BOARD_CORNERS);
+  const [boardOrientation, setBoardOrientation] = useState<BoardOrientation>('white');
+  const orientationRef = useRef<BoardOrientation>('white');
+  const [autoDetectingCorners, setAutoDetectingCorners] = useState<boolean>(false);
+  const [lightingDiagnostics, setLightingDiagnostics] = useState<LightingDiagnostics | null>(null);
+  const [lastObservation, setLastObservation] = useState<BoardObservation | null>(null);
+  const [lastHeatmap, setLastHeatmap] = useState<ExtractedHeatmap | null>(null);
+
+  // Simulator state
+  const [simPhysicalFen, setSimPhysicalFen] = useState<string>(STARTING_FEN);
+  const [simHandPresent, setSimHandPresent] = useState<boolean>(false);
+
+  const syncSnapshot = useCallback(() => {
+    const next = stateMachineRef.current!.getSnapshot();
+    setSnapshot(next);
+    return next;
+  }, []);
+
+  /** Speak a connection or API error aloud so hands-free players are never silently stranded. */
+  const speakSystemError = useCallback((message: string, priority: 'high' | 'urgent' = 'urgent') => {
+    const audio = audioManagerRef.current!;
+    const cue: AudioCue = {
+      type: 'MISMATCH_WARNING',
+      text: message,
+      priority,
+      timestamp: Date.now(),
+    };
+    audio.playCue(cue);
+  }, []);
+
+  const getActivePlatform = useCallback(() => {
+    return platformIdRef.current === 'lichess'
+      ? lichessAdapterRef.current!
+      : maiaAdapterRef.current!;
+  }, []);
+
+  /**
+   * Execute every GameSyncOutputAction emitted by GameSyncStateMachine.
+   */
+  const executeSyncActions = useCallback(
+    (actions: GameSyncOutputAction[]) => {
+      if (actions.length === 0) return;
+      const sm = stateMachineRef.current!;
+      const audio = audioManagerRef.current!;
+      const snap = sm.getSnapshot();
+
+      for (const action of actions) {
+        switch (action.type) {
+          case 'AUDIO_CUE': {
+            const detail: MoveDetail | undefined =
+              (snap.pendingOpponent?.move.uci === action.cue.uci
+                ? snap.pendingOpponent?.move
+                : undefined) ??
+              (snap.pendingOutgoing?.move.uci === action.cue.uci
+                ? snap.pendingOutgoing?.move
+                : undefined) ??
+              snap.moveHistory[snap.moveHistory.length - 1];
+            const matchedDetail =
+              detail && action.cue.uci && detail.uci === action.cue.uci ? detail : undefined;
+            audio.playCue(action.cue, matchedDetail);
+            break;
+          }
+
+          case 'SUBMIT_MOVE': {
+            const adapter = getActivePlatform();
+            void adapter.submitMove(action.uci).catch((err) => {
+              const reason = err instanceof Error ? err.message : String(err);
+              setPlatformError(`Failed to send ${action.move.san}: ${reason}`);
+              speakSystemError(`Move ${action.move.spokenShort} failed to send. ${reason}`);
+            });
+            break;
+          }
+
+          case 'REQUEST_REFERENCE_FRAME': {
+            captureRefNextFrameRef.current = true;
+            const engine = visionEngineRef.current;
+            if (engine instanceof SimulatedCameraEngine) {
+              engine.setReferenceFen(action.fen);
+              sm.acknowledgeReferenceFrame();
+              captureRefNextFrameRef.current = false;
+            } else if (engine instanceof RemotePythonEngine && engine.isReady()) {
+              engine.resetReference();
+            }
+            break;
+          }
+
+          case 'PHASE_CHANGED': {
+            break;
+          }
+        }
+      }
+    },
+    [getActivePlatform, speakSystemError]
+  );
+
+  // StrictMode-safe resource lifecycle:
+  // Re-creates AudioFeedbackManager if disposed during React dev double-mount, subscribes log
+  // updates, re-initializes any disposed vision engine (e.g. SimulatedCameraEngine), and cleans up.
+  useEffect(() => {
+    let cancelled = false;
+
+    if (audioDisposedRef.current || !audioManagerRef.current) {
+      audioManagerRef.current = new AudioFeedbackManager({ settings: audioSettingsRef.current });
+      audioDisposedRef.current = false;
+    }
+
+    const audio = audioManagerRef.current;
+    setAudioLog(audio.getLog());
+    const unsubAudioLog = audio.onLogUpdate((entries) => {
+      setAudioLog(entries);
+    });
+
+    const eng = visionEngineRef.current;
+    if (eng && eng.isReady && !eng.isReady()) {
+      void eng.init().then(() => {
+        if (!cancelled && visionEngineRef.current === eng) {
+          setEngineReady(true);
+        }
+      });
+    }
+
+    return () => {
+      cancelled = true;
+      unsubAudioLog();
+    };
+  }, []);
+
+  // Unlock Web Audio + TTS on first user tap anywhere
+  const unlockAudio = useCallback(async () => {
+    if (audioDisposedRef.current || !audioManagerRef.current) {
+      audioManagerRef.current = new AudioFeedbackManager({ settings: audioSettingsRef.current });
+      audioDisposedRef.current = false;
+    }
+    const audio = audioManagerRef.current;
+    const res = await audio.unlock();
+    setAudioUnlocked(res.audioUnlocked || res.speechUnlocked);
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleFirstGesture = () => {
+      void unlockAudio();
+    };
+    window.addEventListener('pointerdown', handleFirstGesture, { once: true, passive: true });
+    window.addEventListener('keydown', handleFirstGesture, { once: true, passive: true });
+    return () => {
+      window.removeEventListener('pointerdown', handleFirstGesture);
+      window.removeEventListener('keydown', handleFirstGesture);
+    };
+  }, [unlockAudio]);
+
+  // Platform event handlers (Maia-3 + Lichess)
+  useEffect(() => {
+    const maia = maiaAdapterRef.current!;
+    const lichess = lichessAdapterRef.current!;
+    const sm = stateMachineRef.current!;
+
+    const handlePlatformEvent = (source: PlatformId, event: PlatformEvent) => {
+      if (source !== platformIdRef.current) return;
+
+      if (event.type === 'connected') {
+        setPlatformConnected(true);
+        setPlatformError(null);
+        setPlatformStatusText(
+          event.username
+            ? `Connected as ${event.username}`
+            : source === 'maia3'
+              ? 'Maia-3 ready'
+              : 'Connected to Lichess'
+        );
+      } else if (event.type === 'disconnected') {
+        setPlatformConnected(false);
+        setPlatformStatusText(event.reason || 'Disconnected');
+        if (sm.getSnapshot().phase !== 'IDLE' && sm.getSnapshot().phase !== 'GAME_OVER') {
+          speakSystemError('Connection lost. Attempting to reconnect.', 'high');
+        }
+      } else if (event.type === 'error') {
+        setPlatformError(event.message);
+        if (event.code === 'MAIA3_LOAD_FAILED') {
+          setMaiaUsingFallback(maia.isUsingFallback());
+          if (!maia.isUsingFallback()) {
+            speakSystemError(`Maia 3 model could not load. ${event.message}`, 'high');
+          }
+        } else {
+          speakSystemError(event.message, 'urgent');
+        }
+      } else if (event.type === 'gameStart') {
+        setIsSeeking(false);
+        setPlatformError(null);
+        setTimeScrambleDismissedGameId(null);
+        const prevOrientation = orientationRef.current;
+        const nextOrientation: BoardOrientation = event.playerColor === 'b' ? 'black' : 'white';
+        orientationRef.current = nextOrientation;
+        setBoardOrientation(nextOrientation);
+
+        const nextCorners = transitionCanonicalCorners(
+          cornersRef.current,
+          prevOrientation,
+          nextOrientation
+        );
+        if (nextCorners !== cornersRef.current) {
+          cornersRef.current = nextCorners;
+          setCornersState(nextCorners);
+        }
+
+        const eng = visionEngineRef.current;
+        if (eng instanceof SimulatedCameraEngine) {
+          // Initialize simulated board to current position of started game
+          const startFen =
+            event.initialFen && event.initialFen !== 'startpos' ? event.initialFen : STARTING_FEN;
+          const chess = new Chess(startFen);
+          for (const uci of event.moves) {
+            chess.move({
+              from: uci.slice(0, 2),
+              to: uci.slice(2, 4),
+              promotion: uci.length >= 5 ? (uci[4] as 'q' | 'r' | 'b' | 'n') : undefined,
+            });
+          }
+          eng.reset(chess.fen());
+          setSimPhysicalFen(chess.fen());
+          setSimHandPresent(false);
+        } else {
+          syncEngineOrientationAndCorners(eng, nextCorners, nextOrientation);
+        }
+      }
+
+      if (source === 'maia3') {
+        setMaiaEval(maia.getEval());
+        setMaiaTopMoves(maia.getTopMoves(4));
+        setMaiaUsingFallback(maia.isUsingFallback());
+      } else {
+        setLichessOngoingGames(lichess.getOngoingGames());
+        setLichessChallenges(lichess.getIncomingChallenges());
+      }
+
+      const actions = sm.onPlatformEvent(event, Date.now());
+      executeSyncActions(actions);
+      syncSnapshot();
+    };
+
+    const unsubMaia = maia.onEvent((e) => handlePlatformEvent('maia3', e));
+    const unsubMaiaProg = maia.onLoadProgress((p) => {
+      setMaiaLoadProgress(p);
+      setMaiaUsingFallback(maia.isUsingFallback());
+    });
+    const unsubLichess = lichess.onEvent((e) => handlePlatformEvent('lichess', e));
+    const unsubLichessRich = lichess.onLichessEvent((ev) => {
+      setLichessOngoingGames(lichess.getOngoingGames());
+      setLichessChallenges(lichess.getIncomingChallenges());
+      if (ev.type === 'rateLimited') {
+        setLichessRateLimitSec(Math.ceil(ev.retryAfterMs / 1000));
+      } else if (ev.type === 'status' && platformIdRef.current === 'lichess') {
+        setPlatformStatusText(ev.message);
+      }
+    });
+
+    return () => {
+      unsubMaia();
+      unsubMaiaProg();
+      unsubLichess();
+      unsubLichessRich();
+    };
+  }, [executeSyncActions, speakSystemError, syncSnapshot]);
+
+  // Handle Lichess OAuth 2.0 PKCE callback URL (?code=...&state=...) on startup
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    if (!params.has('code') && !params.has('error')) return;
+
+    const callbackUrl = window.location.href;
+    const cleanUrl = `${window.location.origin}${window.location.pathname}${window.location.hash}`;
+    try {
+      window.history.replaceState({}, document.title, cleanUrl);
+    } catch {
+      // Ignore history errors in sandboxed iframes
+    }
+
+    const lichess = lichessAdapterRef.current!;
+    platformIdRef.current = 'lichess';
+    setPlatformIdState('lichess');
+    setPlatformStatusText('Completing Lichess OAuth sign-in...');
+
+    void lichess
+      .handleOAuthCallback(callbackUrl)
+      .then(async () => {
+        setLichessAuthenticated(true);
+        await lichess.connect();
+        const acct = await lichess.getAccountInfo();
+        setLichessAccount(acct);
+        setLichessOngoingGames(lichess.getOngoingGames());
+        setPlatformConnected(true);
+        setPlatformStatusText(`Signed in to Lichess as ${acct.username}`);
+        audioManagerRef.current!.playCue({
+          type: 'GAME_EVENT',
+          text: `Connected to Lichess as ${acct.username}.`,
+          priority: 'normal',
+          timestamp: Date.now(),
+        });
+      })
+      .catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        setPlatformError(msg);
+        speakSystemError(`Lichess sign in failed. ${msg}`);
+      });
+  }, [speakSystemError]);
+
+  // WakeLock management: keep screen awake while active game is running
+  const releaseWakeLock = useCallback(async () => {
+    const sentinel = wakeLockSentinelRef.current;
+    wakeLockSentinelRef.current = null;
+    if (sentinel && !sentinel.released) {
+      try {
+        await sentinel.release();
+      } catch {
+        // Ignore release errors
+      }
+    }
+    setWakeLockActive(false);
+  }, []);
+
+  const acquireWakeLock = useCallback(async () => {
+    if (!wakeLockSupported || typeof navigator === 'undefined') return;
+    if (!navigator.wakeLock) return;
+    if (wakeLockSentinelRef.current && !wakeLockSentinelRef.current.released) {
+      setWakeLockActive(true);
+      return;
+    }
+    try {
+      const sentinel = await navigator.wakeLock.request('screen');
+      wakeLockSentinelRef.current = sentinel;
+      setWakeLockActive(true);
+      sentinel.addEventListener?.('release', () => {
+        if (wakeLockSentinelRef.current === sentinel) {
+          wakeLockSentinelRef.current = null;
+          setWakeLockActive(false);
+        }
+      });
+    } catch {
+      setWakeLockActive(false);
+    }
+  }, [wakeLockSupported]);
+
+  const isGameActive =
+    snapshot.phase !== 'IDLE' &&
+    snapshot.phase !== 'GAME_OVER' &&
+    snapshot.phase !== 'CALIBRATING';
+
+  useEffect(() => {
+    if (wakeLockEnabled && (isGameActive || cameraActive)) {
+      void acquireWakeLock();
+    } else if (!wakeLockEnabled) {
+      void releaseWakeLock();
+    }
+  }, [wakeLockEnabled, isGameActive, cameraActive, acquireWakeLock, releaseWakeLock]);
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible' && wakeLockEnabled && (isGameActive || cameraActive)) {
+        void acquireWakeLock();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [wakeLockEnabled, isGameActive, cameraActive, acquireWakeLock]);
+
+  // Periodic tick loop (~150ms): drives GameSyncStateMachine timers + Lichess rate-limit countdown
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      const sm = stateMachineRef.current!;
+      const actions = sm.tick(now);
+      if (actions.length > 0) {
+        executeSyncActions(actions);
+        syncSnapshot();
+      } else {
+        const snap = sm.getSnapshot();
+        if (snap.phase === 'PENDING_SEND') {
+          setSnapshot(snap);
+        }
+        if (snap.phase === 'AWAITING_OPPONENT_EXECUTION' && snap.pendingOpponent) {
+          const cfg = sm.getConfig();
+          const elapsed = now - snap.pendingOpponent.lastAnnouncedAtMs;
+          setRepeatCountdownMs(Math.max(0, cfg.repeatOpponentMoveMs - elapsed));
+        } else {
+          setRepeatCountdownMs(0);
+        }
+      }
+
+      const lichess = lichessAdapterRef.current!;
+      const rlMs = lichess.getRateLimitRemainingMs();
+      setLichessRateLimitSec(rlMs > 0 ? Math.ceil(rlMs / 1000) : 0);
+    }, 150);
+
+    return () => window.clearInterval(timer);
+  }, [executeSyncActions, syncSnapshot]);
+
+  // Capture current video frame into an ImageData object (capped at 720p)
+  const captureCurrentFrameImageData = useCallback((): ImageData | null => {
+    const video = captureVideoRef.current;
+    if (!video || video.readyState < 2 || video.videoWidth <= 0 || video.videoHeight <= 0) {
+      return null;
+    }
+    const maxW = 1280;
+    const maxH = 720;
+    const scale = Math.min(1, maxW / video.videoWidth, maxH / video.videoHeight);
+    const w = Math.max(1, Math.round(video.videoWidth * scale));
+    const h = Math.max(1, Math.round(video.videoHeight * scale));
+
+    if (!captureCanvasRef.current && typeof document !== 'undefined') {
+      captureCanvasRef.current = document.createElement('canvas');
+    }
+    const canvas = captureCanvasRef.current;
+    if (!canvas) return null;
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+    }
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return null;
+    ctx.drawImage(video, 0, 0, w, h);
+    return ctx.getImageData(0, 0, w, h);
+  }, []);
+
+  // Vision processing loop: ~12 FPS (~85ms) for camera engines, ~150ms for Simulated dry-run
+  useEffect(() => {
+    const intervalMs = engineId === 'simulated' ? 150 : 85;
+
+    const timer = window.setInterval(() => {
+      if (inFlightFrameRef.current) return;
+      const engine = visionEngineRef.current;
+      if (!engine) return;
+      if (engine.isReady && !engine.isReady()) return;
+
+      const sm = stateMachineRef.current!;
+      const snap = sm.getSnapshot();
+      const shouldCaptureRef = captureRefNextFrameRef.current || snap.needsReferenceRefresh;
+
+      const frameCtx = {
+        timestamp: Date.now(),
+        fen: snap.currentFen,
+        expectedFen: snap.pendingOpponent?.move.fenAfter ?? null,
+        playerColor: snap.playerColor,
+        corners: cornersRef.current,
+        captureReference: shouldCaptureRef,
+      };
+
+      if (engine instanceof SimulatedCameraEngine) {
+        const obs = engine.generateObservation(frameCtx);
+        if (shouldCaptureRef) {
+          captureRefNextFrameRef.current = false;
+          sm.acknowledgeReferenceFrame();
+        }
+        setLastObservation(obs);
+        setLastHeatmap(extractSquareHeatmap(obs));
+        const actions = sm.onObservation(obs);
+        if (actions.length > 0) {
+          executeSyncActions(actions);
+        }
+        setSnapshot(sm.getSnapshot());
+        return;
+      }
+
+      if (!cameraActive) return;
+      const imageData = captureCurrentFrameImageData();
+      if (!imageData) return;
+
+      inFlightFrameRef.current = true;
+      void engine
+        .processFrame(imageData, frameCtx)
+        .then((obs) => {
+          if (shouldCaptureRef && !obs.isHandPresent) {
+            captureRefNextFrameRef.current = false;
+            sm.acknowledgeReferenceFrame();
+          }
+          setLastObservation(obs);
+          setLastHeatmap(extractSquareHeatmap(obs));
+          if (obs.detectedCorners && engineIdRef.current === 'neural-wasm') {
+            cornersRef.current = obs.detectedCorners;
+            setCornersState(obs.detectedCorners);
+          }
+          const actions = sm.onObservation(obs);
+          if (actions.length > 0) {
+            executeSyncActions(actions);
+          }
+          setSnapshot(sm.getSnapshot());
+        })
+        .catch((err) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          setEngineError(msg);
+        })
+        .finally(() => {
+          inFlightFrameRef.current = false;
+        });
+    }, intervalMs);
+
+    return () => window.clearInterval(timer);
+  }, [engineId, cameraActive, captureCurrentFrameImageData, executeSyncActions]);
+
+  // Camera controls (strictly stops previous tracks before requesting new camera!)
+  const refreshCameraDevices = useCallback(async () => {
+    const devs = await enumerateVideoDevices();
+    setCameraDevices(devs);
+  }, []);
+
+  const stopCamera = useCallback(() => {
+    stopMediaStreamTracks(streamRef.current);
+    streamRef.current = null;
+    if (captureVideoRef.current) {
+      captureVideoRef.current.srcObject = null;
+    }
+    setCameraStream(null);
+    setCameraActive(false);
+  }, []);
+
+  const startCamera = useCallback(
+    async (opts?: { deviceId?: string | null; facingMode?: 'environment' | 'user' }) => {
+      setCameraError(null);
+      const facing = opts?.facingMode ?? cameraFacingMode;
+      const devId = opts?.deviceId !== undefined ? opts.deviceId : selectedDeviceId;
+
+      try {
+        // CRITICAL: requestCameraStream always calls stopMediaStreamTracks(previousStream) first
+        const nextStream = await requestCameraStream(streamRef.current, {
+          deviceId: devId,
+          facingMode: facing,
+          width: 1280,
+          height: 720,
+          frameRate: 15,
+        });
+
+        streamRef.current = nextStream;
+        setCameraStream(nextStream);
+        setCameraFacingMode(facing);
+        if (devId) setSelectedDeviceId(devId);
+
+        if (typeof document !== 'undefined') {
+          if (!captureVideoRef.current) {
+            const v = document.createElement('video');
+            v.muted = true;
+            v.playsInline = true;
+            v.autoplay = true;
+            captureVideoRef.current = v;
+          }
+          captureVideoRef.current.srcObject = nextStream;
+          try {
+            await captureVideoRef.current.play();
+          } catch {
+            // Autoplay promise may resolve after metadata loads
+          }
+        }
+
+        setCameraActive(true);
+        await refreshCameraDevices();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setCameraError(msg);
+        setCameraActive(false);
+        speakSystemError(`Camera error: ${msg}`, 'high');
+      }
+    },
+    [cameraFacingMode, selectedDeviceId, refreshCameraDevices, speakSystemError]
+  );
+
+  const switchCameraFacing = useCallback(async () => {
+    const nextFacing = cameraFacingMode === 'environment' ? 'user' : 'environment';
+    setSelectedDeviceId(null);
+    await startCamera({ deviceId: null, facingMode: nextFacing });
+  }, [cameraFacingMode, startCamera]);
+
+  const selectCameraDevice = useCallback(
+    async (deviceId: string) => {
+      setSelectedDeviceId(deviceId);
+      await startCamera({ deviceId, facingMode: cameraFacingMode });
+    },
+    [cameraFacingMode, startCamera]
+  );
+
+  // Cleanup camera, engine, wake lock, and audio on unmount
+  useEffect(() => {
+    return () => {
+      stopMediaStreamTracks(streamRef.current);
+      void releaseWakeLock();
+      void visionEngineRef.current?.dispose();
+      audioManagerRef.current?.dispose();
+      audioDisposedRef.current = true;
+      void maiaAdapterRef.current?.disconnect();
+      void lichessAdapterRef.current?.disconnect();
+    };
+  }, [releaseWakeLock]);
+
+  // Vision Engine Switcher
+  const selectVisionEngine = useCallback(
+    async (nextId: VisionEngineId) => {
+      setEngineError(null);
+      setEngineLoading(true);
+      setEngineReady(false);
+
+      try {
+        await visionEngineRef.current?.dispose();
+      } catch {
+        // Ignore previous engine dispose errors
+      }
+
+      engineIdRef.current = nextId;
+      setEngineId(nextId);
+
+      try {
+        let nextEngine: BoardVisionEngine;
+
+        if (nextId === 'simulated') {
+          const sim = new SimulatedCameraEngine({
+            initialFen: stateMachineRef.current!.getSnapshot().currentFen,
+            outputMode: 'hybrid',
+          });
+          await sim.init();
+          setSimPhysicalFen(sim.getPhysicalFen());
+          setSimHandPresent(false);
+          nextEngine = sim;
+        } else if (nextId === 'classical-diff') {
+          const classical = new ClassicalDiffEngine({
+            corners: cornersRef.current,
+            orientation: orientationRef.current,
+          });
+          await classical.init();
+          nextEngine = classical;
+        } else if (nextId === 'neural-wasm') {
+          const neural = new NeuralWasmEngine({
+            orientation: orientationRef.current,
+            corners: cornersRef.current,
+            onProgress: (p) => setNeuralProgress(p),
+          });
+          visionEngineRef.current = neural;
+          await neural.init();
+          nextEngine = neural;
+        } else {
+          const cfg = remoteSettingsRef.current;
+          // Canonical corners already encode [a8, h8, h1, a1], so keep server orientation='white'
+          // to prevent classical_opencv.py from applying a second 180° rotation.
+          const remote = new RemotePythonEngine({
+            wsUrl: cfg.wsUrl,
+            serverEngine: cfg.serverEngine,
+            orientation: 'white',
+            corners: cornersRef.current,
+            includeDebugOverlay: cfg.includeDebugOverlay,
+          });
+          visionEngineRef.current = remote;
+          await remote.init();
+          nextEngine = remote;
+        }
+
+        visionEngineRef.current = nextEngine;
+        captureRefNextFrameRef.current = true;
+        setEngineReady(true);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setEngineError(msg);
+        setEngineReady(false);
+        speakSystemError(`Vision engine error: ${msg}`, 'high');
+      } finally {
+        setEngineLoading(false);
+      }
+    },
+    [speakSystemError]
+  );
+
+  const clearNeuralCache = useCallback(async () => {
+    await clearNeuralModelCache();
+    setNeuralProgress({
+      ...DEFAULT_NEURAL_PROGRESS,
+      message: 'Cached model cleared',
+    });
+  }, []);
+
+  const updateRemoteSettings = useCallback((patch: Partial<RemoteServerUiSettings>) => {
+    setRemoteSettings((prev) => {
+      const next = { ...prev, ...patch };
+      remoteSettingsRef.current = next;
+      const eng = visionEngineRef.current;
+      if (eng instanceof RemotePythonEngine) {
+        eng.setServerEngine(next.serverEngine);
+        eng.setIncludeDebugOverlay(next.includeDebugOverlay);
+      }
+      return next;
+    });
+  }, []);
+
+  const checkRemoteServerHealth = useCallback(async () => {
+    setRemoteHealthLoading(true);
+    setEngineError(null);
+    try {
+      const probe = new RemotePythonEngine({ wsUrl: remoteSettingsRef.current.wsUrl });
+      const res = await probe.checkHealth();
+      setRemoteHealth(res);
+    } catch (err) {
+      setRemoteHealth(null);
+      const msg = err instanceof Error ? err.message : String(err);
+      setEngineError(`Companion server unreachable: ${msg}`);
+    } finally {
+      setRemoteHealthLoading(false);
+    }
+  }, []);
+
+  // Calibration Actions
+  const setCorners = useCallback((next: BoardCorners) => {
+    cornersRef.current = next;
+    setCornersState(next);
+    const eng = visionEngineRef.current;
+    try {
+      eng?.setCorners?.(next);
+    } catch {
+      // Ignore non-convex transient drags while pointer is moving
+    }
+  }, []);
+
+  const flipBoardOrientation = useCallback(() => {
+    const prevOrient = orientationRef.current;
+    const nextOrient: BoardOrientation = prevOrient === 'white' ? 'black' : 'white';
+    orientationRef.current = nextOrient;
+    setBoardOrientation(nextOrient);
+
+    const rotated = transitionCanonicalCorners(cornersRef.current, prevOrient, nextOrient);
+    cornersRef.current = rotated;
+    setCornersState(rotated);
+
+    syncEngineOrientationAndCorners(visionEngineRef.current, rotated, nextOrient);
+  }, []);
+
+  const autoDetectCorners = useCallback(async () => {
+    setAutoDetectingCorners(true);
+    setEngineError(null);
+    try {
+      const img = captureCurrentFrameImageData();
+      if (!img) {
+        throw new Error('Start the camera first to auto-detect board corners.');
+      }
+
+      const eng = visionEngineRef.current;
+      if (eng instanceof RemotePythonEngine) {
+        const res = await eng.requestAutoCornersFromFrame(img, true);
+        if (res.detectedCorners) {
+          setCorners(res.detectedCorners);
+          return;
+        }
+      } else if (eng instanceof NeuralWasmEngine && eng.isReady()) {
+        const obs = await eng.processFrame(img, {
+          timestamp: Date.now(),
+          fen: stateMachineRef.current!.getSnapshot().currentFen,
+          playerColor: orientationRef.current === 'black' ? 'b' : 'w',
+        });
+        if (obs.detectedCorners) {
+          setCorners(obs.detectedCorners);
+          return;
+        }
+      }
+
+      const est = estimateBoardCorners(img);
+      if (est.corners) {
+        const nextCorners =
+          orientationRef.current === 'black' ? rotateCorners180(est.corners) : est.corners;
+        setCorners(nextCorners);
+      } else {
+        throw new Error('Could not detect board edges automatically — drag the 4 corner handles.');
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setEngineError(msg);
+    } finally {
+      setAutoDetectingCorners(false);
+    }
+  }, [captureCurrentFrameImageData, setCorners]);
+
+  const captureReferenceFrameNow = useCallback(() => {
+    const sm = stateMachineRef.current!;
+    const fen = sm.getSnapshot().currentFen;
+    const eng = visionEngineRef.current;
+
+    if (eng instanceof SimulatedCameraEngine) {
+      eng.setReferenceFen(fen);
+      sm.acknowledgeReferenceFrame();
+      return;
+    }
+
+    const img = captureCurrentFrameImageData();
+    if (img && eng?.setReferenceFrame) {
+      eng.setReferenceFrame(img, fen);
+      sm.acknowledgeReferenceFrame();
+      captureRefNextFrameRef.current = false;
+    } else {
+      captureRefNextFrameRef.current = true;
+    }
+  }, [captureCurrentFrameImageData]);
+
+  const runLightingDiagnostics = useCallback(() => {
+    const img = captureCurrentFrameImageData();
+    if (!img) {
+      setLightingDiagnostics({
+        glarePercent: 0,
+        darkShadowPercent: 0,
+        meanLuminance: 0,
+        contrastScore: 0,
+        evennessScore: 0,
+        status: 'poor',
+        tip: 'Start the camera to run live glare and contrast diagnostics.',
+      });
+      return;
+    }
+    const diag = analyzeBoardLighting(img, cornersRef.current);
+    setLightingDiagnostics(diag);
+  }, [captureCurrentFrameImageData]);
+
+  // Platform controls
+  const setPlatformId = useCallback((id: PlatformId) => {
+    platformIdRef.current = id;
+    setPlatformIdState(id);
+    setPlatformError(null);
+    if (id === 'maia3') {
+      setPlatformConnected(true);
+      setPlatformStatusText('Maia-3 local engine');
+    } else {
+      const lichess = lichessAdapterRef.current!;
+      setPlatformConnected(lichess.isConnected());
+      setPlatformStatusText(
+        lichess.isConnected() ? 'Connected to Lichess' : 'Sign in to Lichess to play online'
+      );
+    }
+  }, []);
+
+  const updateMaiaSettings = useCallback((patch: Partial<Maia3UiSettings>) => {
+    setMaiaSettings((prev) => {
+      const next = { ...prev, ...patch };
+      maiaAdapterRef.current!.configure({
+        maiaElo: next.maiaElo,
+        playerElo: next.playerElo,
+        modelTier: next.modelTier,
+        allowHeuristicFallback: next.allowHeuristicFallback,
+        temperature: next.temperature,
+      });
+      return next;
+    });
+  }, []);
+
+  const preloadMaiaModel = useCallback(async (tier?: Maia3ModelTier) => {
+    setPlatformError(null);
+    try {
+      await maiaAdapterRef.current!.preloadModel(tier);
+      setMaiaUsingFallback(maiaAdapterRef.current!.isUsingFallback());
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setPlatformError(msg);
+    }
+  }, []);
+
+  // Lichess Auth & Controls
+  const lichessSaveAndConnectToken = useCallback(
+    async (token: string) => {
+      setPlatformError(null);
+      const lichess = lichessAdapterRef.current!;
+      try {
+        lichess.setPersonalToken(token);
+        setLichessAuthenticated(lichess.isAuthenticated());
+        await lichess.connect({ token });
+        const acct = await lichess.getAccountInfo();
+        setLichessAccount(acct);
+        setLichessOngoingGames(lichess.getOngoingGames());
+        setLichessChallenges(lichess.getIncomingChallenges());
+        setPlatformConnected(true);
+        setPlatformStatusText(`Connected as ${acct.username}`);
+        setLichessTokenInput('');
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setPlatformError(msg);
+        speakSystemError(`Lichess connection failed. ${msg}`);
+      }
+    },
+    [speakSystemError]
+  );
+
+  const lichessStartOAuth = useCallback(
+    async (clientId: string) => {
+      setPlatformError(null);
+      const lichess = lichessAdapterRef.current!;
+      const redirectUri =
+        typeof window !== 'undefined'
+          ? `${window.location.origin}${window.location.pathname}`
+          : 'http://localhost:5173/';
+      try {
+        await lichess.startOAuthLogin(clientId.trim() || 'otb-chess-cam-pwa', redirectUri, {
+          redirect: true,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setPlatformError(msg);
+      }
+    },
+    []
+  );
+
+  const lichessLogout = useCallback(async () => {
+    const lichess = lichessAdapterRef.current!;
+    await lichess.logout(false);
+    setLichessAuthenticated(false);
+    setLichessAccount(null);
+    setLichessOngoingGames([]);
+    setLichessChallenges([]);
+    setPlatformConnected(false);
+    setPlatformStatusText('Signed out of Lichess');
+  }, []);
+
+  const lichessReconnectOngoing = useCallback(
+    async (gameId?: string) => {
+      setPlatformError(null);
+      try {
+        await lichessAdapterRef.current!.reconnectToOngoingGame(gameId);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setPlatformError(msg);
+        speakSystemError(msg, 'high');
+      }
+    },
+    [speakSystemError]
+  );
+
+  const lichessCancelSeek = useCallback(() => {
+    lichessAdapterRef.current!.cancelSeek();
+    setIsSeeking(false);
+    setPlatformStatusText('Seek canceled');
+  }, []);
+
+  const lichessAcceptChallenge = useCallback(
+    async (challengeId: string) => {
+      setPlatformError(null);
+      try {
+        await lichessAdapterRef.current!.acceptChallenge(challengeId);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setPlatformError(msg);
+        speakSystemError(msg, 'high');
+      }
+    },
+    [speakSystemError]
+  );
+
+  const lichessDeclineChallenge = useCallback(async (challengeId: string) => {
+    try {
+      await lichessAdapterRef.current!.declineChallenge(challengeId);
+      setLichessChallenges(lichessAdapterRef.current!.getIncomingChallenges());
+    } catch {
+      // Ignore
+    }
+  }, []);
+
+  // Start / Control Game
+  const startGame = useCallback(
+    async (config: StartGameConfig) => {
+      void unlockAudio();
+      setPlatformError(null);
+      const adapter = getActivePlatform();
+
+      if (platformIdRef.current === 'lichess' && config.mode === 'seek') {
+        setIsSeeking(true);
+        setPlatformStatusText('Seeking Lichess opponent...');
+      }
+
+      try {
+        if (platformIdRef.current === 'lichess') {
+          const lichess = lichessAdapterRef.current!;
+          if (!lichess.isConnected()) {
+            await lichess.connect();
+          }
+        } else {
+          const maia = maiaAdapterRef.current!;
+          maia.configure({
+            maiaElo: maiaSettings.maiaElo,
+            playerElo: maiaSettings.playerElo,
+            modelTier: maiaSettings.modelTier,
+            allowHeuristicFallback: maiaSettings.allowHeuristicFallback,
+            temperature: maiaSettings.temperature,
+          });
+        }
+
+        await adapter.startGame(config);
+      } catch (err) {
+        setIsSeeking(false);
+        const msg = err instanceof Error ? err.message : String(err);
+        setPlatformError(msg);
+        speakSystemError(`Could not start game. ${msg}`);
+      }
+    },
+    [getActivePlatform, maiaSettings, speakSystemError, unlockAudio]
+  );
+
+  const resignGame = useCallback(async () => {
+    try {
+      await getActivePlatform().resign();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setPlatformError(msg);
+      speakSystemError(msg, 'high');
+    }
+  }, [getActivePlatform, speakSystemError]);
+
+  const abortGame = useCallback(async () => {
+    try {
+      await getActivePlatform().abort();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setPlatformError(msg);
+      speakSystemError(msg, 'high');
+    }
+  }, [getActivePlatform, speakSystemError]);
+
+  const offerDraw = useCallback(async () => {
+    try {
+      await getActivePlatform().offerDraw();
+      audioManagerRef.current!.playCue({
+        type: 'GAME_EVENT',
+        text: 'Draw offer sent.',
+        priority: 'normal',
+        timestamp: Date.now(),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setPlatformError(msg);
+      speakSystemError(msg, 'high');
+    }
+  }, [getActivePlatform, speakSystemError]);
+
+  const resetGame = useCallback(() => {
+    const sm = stateMachineRef.current!;
+    const actions = sm.reset();
+    executeSyncActions(actions);
+    syncSnapshot();
+    setMaiaEval(null);
+    setMaiaTopMoves([]);
+    setIsSeeking(false);
+    const eng = visionEngineRef.current;
+    if (eng instanceof SimulatedCameraEngine) {
+      eng.reset(STARTING_FEN);
+      setSimPhysicalFen(STARTING_FEN);
+      setSimHandPresent(false);
+    }
+  }, [executeSyncActions, syncSnapshot]);
+
+  // Manual sync & voice controls
+  const repeatOpponentAnnouncement = useCallback(() => {
+    void unlockAudio();
+    const snap = stateMachineRef.current!.getSnapshot();
+    if (!snap.pendingOpponent) return;
+    const move = snap.pendingOpponent.move;
+    audioManagerRef.current!.playCue(
+      {
+        type: 'REPEAT_OPPONENT_MOVE',
+        text: move.spokenFull,
+        priority: 'high',
+        timestamp: Date.now(),
+        uci: move.uci,
+        san: move.san,
+      },
+      move
+    );
+  }, [unlockAudio]);
+
+  const confirmOpponentPlacedManually = useCallback(() => {
+    void unlockAudio();
+    const sm = stateMachineRef.current!;
+    const snapBefore = sm.getSnapshot();
+    const targetFen = snapBefore.pendingOpponent?.move.fenAfter;
+    const eng = visionEngineRef.current;
+    if (eng instanceof SimulatedCameraEngine && targetFen) {
+      eng.setPhysicalFen(targetFen);
+      eng.setReferenceFen(targetFen);
+      setSimPhysicalFen(targetFen);
+    }
+    const actions = sm.confirmOpponentMoveManually(Date.now());
+    executeSyncActions(actions);
+    syncSnapshot();
+  }, [executeSyncActions, syncSnapshot, unlockAudio]);
+
+  const cancelPendingSend = useCallback(() => {
+    void unlockAudio();
+    const sm = stateMachineRef.current!;
+    const eng = visionEngineRef.current;
+    if (eng instanceof SimulatedCameraEngine) {
+      eng.injectUndoToReference();
+      setSimPhysicalFen(eng.getPhysicalFen());
+    }
+    const actions = sm.cancelPendingSend(Date.now());
+    executeSyncActions(actions);
+    syncSnapshot();
+  }, [executeSyncActions, syncSnapshot, unlockAudio]);
+
+  const enterTimeScramble = useCallback(() => {
+    void unlockAudio();
+    const sm = stateMachineRef.current!;
+    const actions = sm.enterTimeScramble(Date.now());
+    executeSyncActions(actions);
+    syncSnapshot();
+  }, [executeSyncActions, syncSnapshot, unlockAudio]);
+
+  const exitTimeScramble = useCallback(() => {
+    const sm = stateMachineRef.current!;
+    const actions = sm.exitTimeScramble();
+    executeSyncActions(actions);
+    const snap = syncSnapshot();
+    const eng = visionEngineRef.current;
+    if (eng instanceof SimulatedCameraEngine) {
+      eng.reset(snap.currentFen);
+      setSimPhysicalFen(snap.currentFen);
+    }
+  }, [executeSyncActions, syncSnapshot]);
+
+  const submitManualBoardMove = useCallback(
+    (uci: string): { ok: boolean; error?: string } => {
+      void unlockAudio();
+      const sm = stateMachineRef.current!;
+      const { result, actions } = sm.submitManualMove(uci, Date.now());
+      if (actions.length > 0) {
+        executeSyncActions(actions);
+      }
+      const snap = syncSnapshot();
+      const eng = visionEngineRef.current;
+      if (result.ok && eng instanceof SimulatedCameraEngine) {
+        eng.reset(snap.currentFen);
+        setSimPhysicalFen(snap.currentFen);
+      }
+      return { ok: result.ok, error: result.error };
+    },
+    [executeSyncActions, syncSnapshot, unlockAudio]
+  );
+
+  // Audio settings controls
+  const updateAudioSettings = useCallback((patch: Partial<AudioFeedbackSettings>) => {
+    const updated = audioManagerRef.current!.updateSettings(patch);
+    audioSettingsRef.current = updated;
+    setAudioSettings(updated);
+  }, []);
+
+  const setRepeatIntervalMs = useCallback((ms: number) => {
+    const clamped = Math.min(15_000, Math.max(3000, Math.round(ms)));
+    setRepeatIntervalMsState(clamped);
+    stateMachineRef.current!.updateConfig({ repeatOpponentMoveMs: clamped });
+  }, []);
+
+  const testVoiceCue = useCallback(() => {
+    void unlockAudio();
+    audioManagerRef.current!.playCue({
+      type: 'ANNOUNCE_OPPONENT_MOVE',
+      text: 'Knight g8 to f6',
+      priority: 'high',
+      timestamp: Date.now(),
+      uci: 'g8f6',
+      san: 'Nf6',
+    });
+  }, [unlockAudio]);
+
+  const clearAudioLog = useCallback(() => {
+    audioManagerRef.current!.clearLog();
+  }, []);
+
+  const toggleWakeLock = useCallback(async () => {
+    const next = !wakeLockEnabled;
+    setWakeLockEnabled(next);
+    if (next) {
+      await acquireWakeLock();
+    } else {
+      await releaseWakeLock();
+    }
+  }, [wakeLockEnabled, acquireWakeLock, releaseWakeLock]);
+
+  // Simulated Camera Dry-Run controls
+  const simInjectPlayerMove = useCallback(
+    (uci: string): { ok: boolean; error?: string } => {
+      void unlockAudio();
+      const eng = visionEngineRef.current;
+      if (!(eng instanceof SimulatedCameraEngine)) {
+        return { ok: false, error: 'Switch CV Engine to Simulated to inject physical moves.' };
+      }
+      const snap = stateMachineRef.current!.getSnapshot();
+      const res = eng.injectMove(uci, snap.currentFen);
+      setSimPhysicalFen(eng.getPhysicalFen());
+      return { ok: res.ok, error: res.error };
+    },
+    [unlockAudio]
+  );
+
+  const simPlaceOpponentCorrectly = useCallback(() => {
+    void unlockAudio();
+    const eng = visionEngineRef.current;
+    const snap = stateMachineRef.current!.getSnapshot();
+    if (!(eng instanceof SimulatedCameraEngine) || !snap.pendingOpponent) return;
+    eng.setPhysicalFen(snap.pendingOpponent.move.fenAfter);
+    setSimPhysicalFen(eng.getPhysicalFen());
+  }, [unlockAudio]);
+
+  const simPlaceOpponentWrongSquare = useCallback(() => {
+    void unlockAudio();
+    const eng = visionEngineRef.current;
+    const snap = stateMachineRef.current!.getSnapshot();
+    if (!(eng instanceof SimulatedCameraEngine) || !snap.pendingOpponent) return;
+    const move = snap.pendingOpponent.move;
+    // Start from currentFen so the wrong move is unmistakably wrong (shifted by 1 file or rank)
+    eng.setPhysicalFen(snap.currentFen);
+    const toFile = move.to.charCodeAt(0) - 97;
+    const toRank = Number(move.to[1]);
+    const altFile = toFile < 7 ? toFile + 1 : toFile - 1;
+    const altRank = toRank > 1 && altFile === toFile ? toRank - 1 : toRank;
+    const wrongTo = `${String.fromCharCode(97 + altFile)}${altRank}`;
+    const finalWrongTo = wrongTo === move.from ? `${String.fromCharCode(97 + altFile)}${toRank === 8 ? 7 : toRank + 1}` : wrongTo;
+    eng.injectWrongMove(move.from, finalWrongTo);
+    setSimPhysicalFen(eng.getPhysicalFen());
+  }, [unlockAudio]);
+
+  const simHalfCompleteCastling = useCallback(() => {
+    void unlockAudio();
+    const eng = visionEngineRef.current;
+    const snap = stateMachineRef.current!.getSnapshot();
+    if (!(eng instanceof SimulatedCameraEngine)) return;
+
+    if (snap.pendingOpponent) {
+      const m = snap.pendingOpponent.move;
+      eng.setPhysicalFen(snap.currentFen);
+      if (m.flags.includes('k') || m.flags.includes('q')) {
+        const side = m.flags.includes('k') ? 'k' : 'q';
+        eng.injectPartialCastle(side, m.color, 'king');
+        setSimPhysicalFen(eng.getPhysicalFen());
+        return;
+      }
+      // Even if opponent didn't castle, demonstrate partial-castle state cleanly if king is on e1/e8
+      const color: PlayerColor = m.color;
+      const res = eng.injectPartialCastle('k', color, 'king');
+      if (!res.ok) {
+        eng.injectWrongMove(m.from, m.to === 'e4' ? 'e3' : 'd5');
+      }
+      setSimPhysicalFen(eng.getPhysicalFen());
+      return;
+    }
+
+    // During player turn: move player's king e1->g1 (or e8->g8) without moving rook
+    eng.setPhysicalFen(snap.currentFen);
+    const res = eng.injectPartialCastle('k', snap.playerColor, 'king');
+    if (res.ok) {
+      setSimPhysicalFen(eng.getPhysicalFen());
+    }
+  }, [unlockAudio]);
+
+  const simToggleHand = useCallback((present: boolean) => {
+    const eng = visionEngineRef.current;
+    if (!(eng instanceof SimulatedCameraEngine)) return;
+    eng.setHandPresent(present);
+    setSimHandPresent(present);
+  }, []);
+
+  const simUndoToReference = useCallback(() => {
+    const eng = visionEngineRef.current;
+    if (!(eng instanceof SimulatedCameraEngine)) return;
+    eng.injectUndoToReference();
+    setSimPhysicalFen(eng.getPhysicalFen());
+  }, []);
+
+  const simSyncPhysicalToLogical = useCallback(() => {
+    const eng = visionEngineRef.current;
+    if (!(eng instanceof SimulatedCameraEngine)) return;
+    const fen = stateMachineRef.current!.getSnapshot().currentFen;
+    eng.reset(fen);
+    setSimPhysicalFen(fen);
+    setSimHandPresent(false);
+  }, []);
+
+  // Derived legal moves for current position
+  const legalMoves = useMemo(() => {
+    try {
+      return enumerateLegalMoves(snapshot.currentFen);
+    } catch {
+      return [];
+    }
+  }, [snapshot.currentFen]);
+
+  // Auto-offer Time Scramble banner when player clock < 60s
+  const playerRemainingMs =
+    snapshot.clock === null
+      ? null
+      : snapshot.playerColor === 'w'
+        ? snapshot.clock.wtimeMs
+        : snapshot.clock.btimeMs;
+
+  const shouldOfferTimeScramble = Boolean(
+    isGameActive &&
+      snapshot.phase !== 'TIME_SCRAMBLE' &&
+      playerRemainingMs !== null &&
+      playerRemainingMs > 0 &&
+      playerRemainingMs < 60_000 &&
+      timeScrambleDismissedGameId !== snapshot.gameId
+  );
+
+  const dismissTimeScrambleOffer = useCallback(() => {
+    setTimeScrambleDismissedGameId(snapshot.gameId ?? 'dismissed');
+  }, [snapshot.gameId]);
+
+  return {
+    snapshot,
+    repeatCountdownMs,
+    repeatIntervalMs,
+    setRepeatIntervalMs,
+    legalMoves,
+    shouldOfferTimeScramble,
+    dismissTimeScrambleOffer,
+
+    platformId,
+    setPlatformId,
+    platformConnected,
+    platformStatusText,
+    platformError,
+    clearPlatformError: () => setPlatformError(null),
+    isSeeking,
+
+    maiaSettings,
+    updateMaiaSettings,
+    maiaLoadProgress,
+    maiaEval,
+    maiaTopMoves,
+    maiaUsingFallback,
+    preloadMaiaModel,
+
+    lichessAuthenticated,
+    lichessAccount,
+    lichessOngoingGames,
+    lichessChallenges,
+    lichessRateLimitSec,
+    lichessTokenInput,
+    setLichessTokenInput,
+    lichessSaveAndConnectToken,
+    lichessStartOAuth,
+    lichessLogout,
+    lichessReconnectOngoing,
+    lichessCancelSeek,
+    lichessAcceptChallenge,
+    lichessDeclineChallenge,
+
+    startGame,
+    resignGame,
+    abortGame,
+    offerDraw,
+    resetGame,
+    repeatOpponentAnnouncement,
+    confirmOpponentPlacedManually,
+    cancelPendingSend,
+    enterTimeScramble,
+    exitTimeScramble,
+    submitManualBoardMove,
+
+    audioUnlocked,
+    audioSettings,
+    audioLog,
+    unlockAudio,
+    updateAudioSettings,
+    testVoiceCue,
+    clearAudioLog,
+
+    wakeLockSupported,
+    wakeLockActive,
+    wakeLockEnabled,
+    toggleWakeLock,
+
+    engineId,
+    selectVisionEngine,
+    engineReady,
+    engineLoading,
+    engineError,
+    neuralProgress,
+    clearNeuralCache,
+    remoteSettings,
+    updateRemoteSettings,
+    remoteHealth,
+    remoteHealthLoading,
+    checkRemoteServerHealth,
+
+    cameraActive,
+    cameraError,
+    cameraFacingMode,
+    cameraDevices,
+    selectedDeviceId,
+    cameraStream,
+    startCamera,
+    stopCamera,
+    switchCameraFacing,
+    selectCameraDevice,
+    refreshCameraDevices,
+
+    corners,
+    setCorners,
+    boardOrientation,
+    flipBoardOrientation,
+    autoDetectingCorners,
+    autoDetectCorners,
+    captureReferenceFrameNow,
+    lightingDiagnostics,
+    runLightingDiagnostics,
+    lastObservation,
+    lastHeatmap,
+    captureCurrentFrameImageData,
+
+    simPhysicalFen,
+    simHandPresent,
+    simInjectPlayerMove,
+    simPlaceOpponentCorrectly,
+    simPlaceOpponentWrongSquare,
+    simHalfCompleteCastling,
+    simToggleHand,
+    simUndoToReference,
+    simSyncPhysicalToLogical,
+  };
+}

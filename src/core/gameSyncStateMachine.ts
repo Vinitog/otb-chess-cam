@@ -1,0 +1,1147 @@
+import { Chess } from 'chess.js';
+import {
+  type AudioCue,
+  type BoardObservation,
+  type GameClock,
+  type GameStatus,
+  type GameSyncConfig,
+  type GameSyncListeners,
+  type GameSyncOutputAction,
+  type GameSyncSnapshot,
+  type MismatchDiagnostics,
+  type MoveDetail,
+  type PendingOpponentMove,
+  type PendingOutgoingMove,
+  type PlatformEvent,
+  type PlayerColor,
+  type SyncPhase,
+} from '../types/index.ts';
+import {
+  LegalMoveTracker,
+  STARTING_FEN,
+  resolveUciMove,
+} from './legalMoveTracker.ts';
+
+export const DEFAULT_SYNC_CONFIG: GameSyncConfig = {
+  outgoingStabilityMs: 1000,
+  undoWindowMs: 1500,
+  pauseUndoTimerOnHand: true,
+  repeatOpponentMoveMs: 6000,
+  opponentVerifyStabilityMs: 350,
+  mismatchSettleMs: 1500,
+  mismatchRepeatMs: 8000,
+};
+
+export interface StartGameParams {
+  gameId: string;
+  playerColor: PlayerColor;
+  initialFen?: string;
+  opponentName?: string;
+  opponentRating?: number;
+  clock?: GameClock;
+  moves?: string[];
+  nowMs?: number;
+}
+
+export interface ManualMoveResult {
+  ok: boolean;
+  move?: MoveDetail;
+  error?: string;
+}
+
+const TERMINAL_STATUSES = new Set<GameStatus>([
+  'aborted',
+  'mate',
+  'resign',
+  'stalemate',
+  'timeout',
+  'draw',
+  'outoftime',
+  'cheat',
+  'noStart',
+  'unknownFinish',
+  'variantEnd',
+]);
+
+function describeGameOver(status: GameStatus, winner?: PlayerColor): string {
+  const winnerLabel = winner === 'w' ? 'White' : winner === 'b' ? 'Black' : null;
+  switch (status) {
+    case 'mate':
+      return winnerLabel ? `Checkmate. ${winnerLabel} wins.` : 'Checkmate.';
+    case 'resign':
+      return winnerLabel ? `Resignation. ${winnerLabel} wins.` : 'Game ended by resignation.';
+    case 'timeout':
+    case 'outoftime':
+      return winnerLabel ? `Time out. ${winnerLabel} wins.` : 'Game ended on time.';
+    case 'stalemate':
+      return 'Stalemate. Game drawn.';
+    case 'draw':
+      return 'Game drawn.';
+    case 'aborted':
+      return 'Game aborted.';
+    default:
+      return winnerLabel ? `Game over. ${winnerLabel} wins.` : 'Game over.';
+  }
+}
+
+/**
+ * Deterministic Over-The-Board (OTB) Chess Sync & Verification State Machine.
+ *
+ * Orchestrates:
+ * - Hands-free outgoing move detection (~1s steady frame) -> PENDING_SEND readout -> 1.5s physical undo window -> UCI commit
+ * - Incoming opponent move callout -> periodic repeat (default 6s) -> strict outgoing lock until S_expected verified -> confirmation chime
+ * - Mismatch detection (>=1.5s settled non-prev/non-expected board) -> targeted square / castling hint -> stays locked until fixed or manually overridden
+ * - TIME_SCRAMBLE manual 2D board escape hatch bypassing CV locks cleanly
+ */
+export class GameSyncStateMachine {
+  private config: GameSyncConfig;
+  private tracker: LegalMoveTracker;
+  private listeners: GameSyncListeners;
+
+  private phase: SyncPhase = 'IDLE';
+  private gameId: string | null = null;
+  private playerColor: PlayerColor = 'w';
+  private opponentName: string | null = null;
+  private opponentRating?: number;
+  private initialFen: string = STARTING_FEN;
+  private currentFen: string = STARTING_FEN;
+  private moveHistory: MoveDetail[] = [];
+  private clock: GameClock | null = null;
+  private status: GameStatus | null = null;
+  private winner?: PlayerColor;
+
+  private pendingOutgoing: PendingOutgoingMove | null = null;
+  private undoAccumulatedMs = 0;
+  private lastUndoTickMs = 0;
+  private lastCommittedBeforeFen: string | null = null;
+
+  private pendingOpponent: PendingOpponentMove | null = null;
+  private mismatch: MismatchDiagnostics | null = null;
+  private mismatchSettledSinceMs: number | null = null;
+  private lastMismatchWarnAtMs: number | null = null;
+
+  private needsReferenceRefresh = false;
+  private stabilityProgress = 0;
+  private candidateMove: MoveDetail | null = null;
+  private lastObservation: GameSyncSnapshot['lastObservation'] = null;
+
+  constructor(config?: Partial<GameSyncConfig>, listeners?: GameSyncListeners) {
+    this.config = { ...DEFAULT_SYNC_CONFIG, ...config };
+    this.tracker = new LegalMoveTracker(STARTING_FEN, {
+      stabilityMs: this.config.outgoingStabilityMs,
+      ...this.config.tracker,
+    });
+    this.listeners = listeners ?? {};
+  }
+
+  public setListeners(listeners: GameSyncListeners): void {
+    this.listeners = listeners;
+  }
+
+  public getConfig(): GameSyncConfig {
+    return { ...this.config };
+  }
+
+  public updateConfig(patch: Partial<GameSyncConfig>): void {
+    this.config = { ...this.config, ...patch };
+    if (patch.outgoingStabilityMs !== undefined || patch.tracker) {
+      this.tracker.updateConfig({
+        stabilityMs: this.config.outgoingStabilityMs,
+        ...patch.tracker,
+      });
+    }
+  }
+
+  public getTracker(): LegalMoveTracker {
+    return this.tracker;
+  }
+
+  public getSnapshot(): GameSyncSnapshot {
+    return {
+      phase: this.phase,
+      gameId: this.gameId,
+      playerColor: this.playerColor,
+      opponentName: this.opponentName,
+      opponentRating: this.opponentRating,
+      currentFen: this.currentFen,
+      initialFen: this.initialFen,
+      moveHistory: this.moveHistory.slice(),
+      clock: this.clock ? { ...this.clock } : null,
+      status: this.status,
+      winner: this.winner,
+      pendingOutgoing: this.pendingOutgoing ? { ...this.pendingOutgoing } : null,
+      pendingOpponent: this.pendingOpponent ? { ...this.pendingOpponent } : null,
+      mismatch: this.mismatch ? { ...this.mismatch } : null,
+      needsReferenceRefresh: this.needsReferenceRefresh,
+      stabilityProgress: this.stabilityProgress,
+      candidateMove: this.candidateMove,
+      lastObservation: this.lastObservation ? { ...this.lastObservation } : null,
+      isTimeScramble: this.phase === 'TIME_SCRAMBLE',
+    };
+  }
+
+  /* ==========================================================================
+   * Lifecycle & Calibration Controls
+   * ======================================================================== */
+
+  public reset(): GameSyncOutputAction[] {
+    const actions: GameSyncOutputAction[] = [];
+    const prev = this.phase;
+    this.phase = 'IDLE';
+    this.gameId = null;
+    this.opponentName = null;
+    this.opponentRating = undefined;
+    this.initialFen = STARTING_FEN;
+    this.currentFen = STARTING_FEN;
+    this.moveHistory = [];
+    this.clock = null;
+    this.status = null;
+    this.winner = undefined;
+    this.pendingOutgoing = null;
+    this.undoAccumulatedMs = 0;
+    this.lastCommittedBeforeFen = null;
+    this.pendingOpponent = null;
+    this.mismatch = null;
+    this.mismatchSettledSinceMs = null;
+    this.lastMismatchWarnAtMs = null;
+    this.needsReferenceRefresh = false;
+    this.stabilityProgress = 0;
+    this.candidateMove = null;
+    this.lastObservation = null;
+    this.tracker.setFen(STARTING_FEN);
+
+    if (prev !== 'IDLE') {
+      actions.push({ type: 'PHASE_CHANGED', from: prev, to: 'IDLE' });
+    }
+    this.notifyStateChange();
+    return actions;
+  }
+
+  public startCalibration(): GameSyncOutputAction[] {
+    const actions: GameSyncOutputAction[] = [];
+    this.transitionTo('CALIBRATING', actions);
+    this.notifyStateChange();
+    return actions;
+  }
+
+  public completeCalibration(): GameSyncOutputAction[] {
+    const actions: GameSyncOutputAction[] = [];
+    if (this.phase === 'CALIBRATING') {
+      if (this.gameId && this.status === 'started') {
+        const turn = new Chess(this.currentFen).turn() as PlayerColor;
+        this.transitionTo(
+          turn === this.playerColor ? 'YOUR_TURN' : 'WAITING_OPPONENT_ONLINE',
+          actions
+        );
+        this.requestReferenceFrame(actions);
+      } else {
+        this.transitionTo('IDLE', actions);
+      }
+      this.notifyStateChange();
+    }
+    return actions;
+  }
+
+  public acknowledgeReferenceFrame(): void {
+    if (this.needsReferenceRefresh) {
+      this.needsReferenceRefresh = false;
+      this.notifyStateChange();
+    }
+  }
+
+  /**
+   * Initialize or resume a game (also called automatically by onPlatformEvent('gameStart')).
+   */
+  public startGame(params: StartGameParams): GameSyncOutputAction[] {
+    const actions: GameSyncOutputAction[] = [];
+    const nowMs = params.nowMs ?? Date.now();
+    const initialFen =
+      params.initialFen && params.initialFen !== 'startpos'
+        ? params.initialFen
+        : STARTING_FEN;
+
+    this.gameId = params.gameId;
+    this.playerColor = params.playerColor;
+    this.opponentName = params.opponentName ?? 'Opponent';
+    this.opponentRating = params.opponentRating;
+    this.initialFen = initialFen;
+    this.clock = params.clock ? { ...params.clock } : null;
+    this.status = 'started';
+    this.winner = undefined;
+    this.pendingOutgoing = null;
+    this.undoAccumulatedMs = 0;
+    this.lastCommittedBeforeFen = null;
+    this.pendingOpponent = null;
+    this.mismatch = null;
+    this.mismatchSettledSinceMs = null;
+    this.lastMismatchWarnAtMs = null;
+    this.stabilityProgress = 0;
+    this.candidateMove = null;
+
+    // Replay any existing moves cleanly
+    const history: MoveDetail[] = [];
+    let fenCursor = initialFen;
+    for (const uci of params.moves ?? []) {
+      const detail = resolveUciMove(fenCursor, uci);
+      if (!detail) break;
+      history.push(detail);
+      fenCursor = detail.fenAfter;
+    }
+
+    this.moveHistory = history;
+    this.currentFen = fenCursor;
+    this.tracker.setFen(this.currentFen);
+
+    const chess = new Chess(this.currentFen);
+    if (chess.isGameOver()) {
+      const inferred = this.inferLocalGameOver(chess);
+      this.finishGame(inferred.status, inferred.winner, nowMs, actions);
+    } else {
+      const turn = chess.turn() as PlayerColor;
+      this.transitionTo(
+        turn === this.playerColor ? 'YOUR_TURN' : 'WAITING_OPPONENT_ONLINE',
+        actions
+      );
+      this.requestReferenceFrame(actions);
+      this.emitAudio(
+        {
+          type: 'GAME_EVENT',
+          text: `Game started against ${this.opponentName}. You are playing ${
+            this.playerColor === 'w' ? 'White' : 'Black'
+          }.`,
+          priority: 'normal',
+          timestamp: nowMs,
+          details: { gameId: this.gameId, playerColor: this.playerColor },
+        },
+        actions
+      );
+    }
+
+    this.notifyStateChange();
+    return actions;
+  }
+
+  /* ==========================================================================
+   * Platform Events & Opponent Move Ingestion
+   * ======================================================================== */
+
+  public onPlatformEvent(event: PlatformEvent, nowMs = Date.now()): GameSyncOutputAction[] {
+    const actions: GameSyncOutputAction[] = [];
+
+    switch (event.type) {
+      case 'gameStart': {
+        return this.startGame({
+          gameId: event.gameId,
+          playerColor: event.playerColor,
+          initialFen: event.initialFen,
+          opponentName: event.opponentName,
+          opponentRating: event.opponentRating,
+          clock: event.clock,
+          moves: event.moves,
+          nowMs,
+        });
+      }
+
+      case 'gameState': {
+        if (this.gameId && event.gameId !== this.gameId) return actions;
+        if (event.clock) this.clock = { ...event.clock };
+        this.status = event.status;
+        if (event.winner) this.winner = event.winner;
+
+        const knownCount = this.moveHistory.length + (this.pendingOpponent ? 1 : 0);
+        if (event.moves.length > knownCount) {
+          let cursorFen = this.pendingOpponent
+            ? this.pendingOpponent.move.fenAfter
+            : this.currentFen;
+
+          for (let i = knownCount; i < event.moves.length; i++) {
+            const uci = event.moves[i];
+            const detail = resolveUciMove(cursorFen, uci);
+            if (!detail) break;
+
+            if (detail.color !== this.playerColor) {
+              // If game ended on this opponent move (e.g. opponent checkmated us), announce and finish
+              if (TERMINAL_STATUSES.has(event.status)) {
+                this.currentFen = detail.fenAfter;
+                this.moveHistory.push(detail);
+                this.tracker.setFen(this.currentFen);
+                this.emitAudio(
+                  {
+                    type: 'ANNOUNCE_OPPONENT_MOVE',
+                    text: detail.spokenFull,
+                    priority: 'high',
+                    timestamp: nowMs,
+                    uci: detail.uci,
+                    san: detail.san,
+                  },
+                  actions
+                );
+              } else {
+                this.ingestOpponentMoveDetail(detail, nowMs, actions);
+              }
+            } else {
+              // Own move mirrored from another client / reconnect
+              this.currentFen = detail.fenAfter;
+              this.moveHistory.push(detail);
+              this.tracker.setFen(this.currentFen);
+              if (this.phase === 'YOUR_TURN' || this.phase === 'PENDING_SEND') {
+                this.pendingOutgoing = null;
+                this.transitionTo('WAITING_OPPONENT_ONLINE', actions);
+              }
+              this.requestReferenceFrame(actions);
+            }
+            cursorFen = detail.fenAfter;
+          }
+        }
+
+        if (TERMINAL_STATUSES.has(event.status) && this.phase !== 'GAME_OVER') {
+          this.finishGame(event.status, event.winner, nowMs, actions);
+        }
+
+        this.notifyStateChange();
+        return actions;
+      }
+
+      case 'moveRejected': {
+        if (this.lastCommittedBeforeFen) {
+          this.currentFen = this.lastCommittedBeforeFen;
+          this.lastCommittedBeforeFen = null;
+          if (this.moveHistory.length > 0) {
+            this.moveHistory.pop();
+          }
+          this.tracker.setFen(this.currentFen);
+          this.requestReferenceFrame(actions);
+          if (this.phase !== 'TIME_SCRAMBLE' && this.phase !== 'GAME_OVER') {
+            this.transitionTo('YOUR_TURN', actions);
+          }
+        }
+        this.emitAudio(
+          {
+            type: 'MISMATCH_WARNING',
+            text: `Move ${event.uci} rejected: ${event.reason}`,
+            priority: 'urgent',
+            timestamp: nowMs,
+            uci: event.uci,
+          },
+          actions
+        );
+        this.notifyStateChange();
+        return actions;
+      }
+
+      case 'gameOver': {
+        if (this.phase !== 'GAME_OVER') {
+          this.finishGame(event.status, event.winner, nowMs, actions);
+          this.notifyStateChange();
+        }
+        return actions;
+      }
+
+      default:
+        return actions;
+    }
+  }
+
+  /**
+   * Convenience method to inject an opponent's UCI move directly (useful for local engines & tests).
+   */
+  public receiveOpponentMove(uci: string, nowMs = Date.now()): GameSyncOutputAction[] {
+    const actions: GameSyncOutputAction[] = [];
+    if (this.phase === 'IDLE' || this.phase === 'GAME_OVER') return actions;
+
+    const baseFen = this.pendingOpponent ? this.pendingOpponent.move.fenAfter : this.currentFen;
+    const detail = resolveUciMove(baseFen, uci);
+    if (!detail) {
+      throw new Error(`Illegal opponent UCI move "${uci}" for FEN "${baseFen}"`);
+    }
+
+    this.ingestOpponentMoveDetail(detail, nowMs, actions);
+    this.notifyStateChange();
+    return actions;
+  }
+
+  /* ==========================================================================
+   * Camera Observation & Time Tick Processing
+   * ======================================================================== */
+
+  public onObservation(observation: BoardObservation): GameSyncOutputAction[] {
+    const actions: GameSyncOutputAction[] = [];
+    const nowMs = observation.timestamp;
+
+    this.lastObservation = {
+      timestamp: observation.timestamp,
+      isHandPresent: observation.isHandPresent,
+      motionScore: observation.motionScore,
+      confidence: observation.confidence,
+      latencyMs: observation.latencyMs,
+      engineId: observation.engineId,
+    };
+
+    switch (this.phase) {
+      case 'YOUR_TURN': {
+        const evaluation = this.tracker.evaluateFrame(observation);
+
+        if (evaluation.kind === 'MOVE_CANDIDATE' && evaluation.bestCandidate) {
+          this.candidateMove = evaluation.bestCandidate.move;
+          this.stabilityProgress = Math.min(
+            1,
+            evaluation.stableDurationMs / Math.max(1, this.config.outgoingStabilityMs)
+          );
+
+          if (evaluation.stableDurationMs >= this.config.outgoingStabilityMs) {
+            this.enterPendingSend(evaluation.bestCandidate.move, nowMs, actions);
+          }
+        } else {
+          this.candidateMove = null;
+          this.stabilityProgress = 0;
+        }
+        break;
+      }
+
+      case 'PENDING_SEND': {
+        if (!this.pendingOutgoing) {
+          this.transitionTo('YOUR_TURN', actions);
+          break;
+        }
+
+        const motionThreshold = this.tracker.getConfig().motionThreshold;
+        if (observation.isHandPresent || observation.motionScore > motionThreshold) {
+          if (this.config.pauseUndoTimerOnHand) {
+            this.pendingOutgoing.pausedByHand = true;
+            this.lastUndoTickMs = nowMs;
+          }
+          break;
+        }
+
+        const evaluation = this.tracker.evaluateFrame(observation);
+
+        // Board physically returned to S_curr -> cancel outgoing move!
+        if (evaluation.kind === 'STAY') {
+          const canceledMove = this.pendingOutgoing.move;
+          this.pendingOutgoing = null;
+          this.undoAccumulatedMs = 0;
+          this.candidateMove = null;
+          this.stabilityProgress = 0;
+          this.tracker.resetStability();
+          this.transitionTo('YOUR_TURN', actions);
+          this.emitAudio(
+            {
+              type: 'SEND_CANCELED',
+              text: `Canceled ${canceledMove.spokenShort}`,
+              priority: 'high',
+              timestamp: nowMs,
+              uci: canceledMove.uci,
+              san: canceledMove.san,
+            },
+            actions
+          );
+          break;
+        }
+
+        // Player changed board to a different legal move during undo window -> cancel old pending send
+        if (
+          evaluation.kind === 'MOVE_CANDIDATE' &&
+          evaluation.bestCandidate &&
+          evaluation.bestCandidate.move.uci !== this.pendingOutgoing.move.uci
+        ) {
+          const canceledMove = this.pendingOutgoing.move;
+          this.pendingOutgoing = null;
+          this.undoAccumulatedMs = 0;
+          this.candidateMove = evaluation.bestCandidate.move;
+          this.stabilityProgress = 0;
+          this.transitionTo('YOUR_TURN', actions);
+          this.emitAudio(
+            {
+              type: 'SEND_CANCELED',
+              text: `Canceled ${canceledMove.spokenShort}`,
+              priority: 'high',
+              timestamp: nowMs,
+              uci: canceledMove.uci,
+              san: canceledMove.san,
+            },
+            actions
+          );
+          break;
+        }
+
+        // Advance physical undo countdown
+        const delta = Math.max(0, nowMs - this.lastUndoTickMs);
+        this.undoAccumulatedMs += delta;
+        this.lastUndoTickMs = nowMs;
+        this.pendingOutgoing.pausedByHand = false;
+        this.pendingOutgoing.remainingUndoMs = Math.max(
+          0,
+          this.config.undoWindowMs - this.undoAccumulatedMs
+        );
+
+        if (this.undoAccumulatedMs >= this.config.undoWindowMs) {
+          this.commitOutgoingMove(this.pendingOutgoing.move, nowMs, actions);
+        }
+        break;
+      }
+
+      case 'AWAITING_OPPONENT_EXECUTION':
+      case 'MISMATCH_RECOVERY': {
+        if (!this.pendingOpponent) break;
+
+        // Check periodic repeat while waiting in AWAITING_OPPONENT_EXECUTION
+        if (this.phase === 'AWAITING_OPPONENT_EXECUTION') {
+          this.maybeEmitOpponentRepeat(nowMs, actions);
+        }
+
+        const verify = this.tracker.verifyOpponentMove(
+          observation,
+          this.currentFen,
+          this.pendingOpponent.move,
+          this.pendingOpponent.move.fenAfter
+        );
+
+        if (verify.kind === 'HAND_OCCLUDED' || verify.kind === 'NO_DATA') {
+          this.mismatchSettledSinceMs = null;
+          break;
+        }
+
+        if (verify.kind === 'MATCH_PREV') {
+          this.mismatchSettledSinceMs = null;
+          if (this.phase === 'MISMATCH_RECOVERY') {
+            this.mismatch = null;
+            this.lastMismatchWarnAtMs = null;
+            this.transitionTo('AWAITING_OPPONENT_EXECUTION', actions);
+          }
+          break;
+        }
+
+        if (verify.kind === 'MATCH_EXPECTED') {
+          this.mismatchSettledSinceMs = null;
+          if (verify.stableDurationMs >= this.config.opponentVerifyStabilityMs) {
+            this.confirmOpponentPlaced(nowMs, actions);
+          }
+          break;
+        }
+
+        // MISMATCH or PARTIAL_CASTLE: board settled in neither S_prev nor S_expected
+        if (this.mismatchSettledSinceMs === null) {
+          this.mismatchSettledSinceMs = nowMs;
+        }
+        const settledMs = nowMs - this.mismatchSettledSinceMs;
+
+        if (settledMs >= this.config.mismatchSettleMs) {
+          const diagnostics: MismatchDiagnostics = verify.mismatch ?? {
+            hint: `Board does not match ${this.pendingOpponent.move.spokenFull}.`,
+            wrongSquares: [],
+            discrepancies: [],
+            isPartialCastle: verify.kind === 'PARTIAL_CASTLE',
+          };
+          this.mismatch = diagnostics;
+
+          if (this.phase === 'AWAITING_OPPONENT_EXECUTION') {
+            this.transitionTo('MISMATCH_RECOVERY', actions);
+            this.lastMismatchWarnAtMs = nowMs;
+            this.emitAudio(
+              {
+                type: 'MISMATCH_WARNING',
+                text: diagnostics.hint,
+                priority: 'urgent',
+                timestamp: nowMs,
+                uci: this.pendingOpponent.move.uci,
+                san: this.pendingOpponent.move.san,
+                details: {
+                  wrongSquares: diagnostics.wrongSquares,
+                  isPartialCastle: diagnostics.isPartialCastle,
+                },
+              },
+              actions
+            );
+          } else if (
+            this.lastMismatchWarnAtMs !== null &&
+            nowMs - this.lastMismatchWarnAtMs >= this.config.mismatchRepeatMs
+          ) {
+            this.lastMismatchWarnAtMs = nowMs;
+            this.emitAudio(
+              {
+                type: 'MISMATCH_WARNING',
+                text: diagnostics.hint,
+                priority: 'urgent',
+                timestamp: nowMs,
+                uci: this.pendingOpponent.move.uci,
+                san: this.pendingOpponent.move.san,
+                details: {
+                  wrongSquares: diagnostics.wrongSquares,
+                  isPartialCastle: diagnostics.isPartialCastle,
+                },
+              },
+              actions
+            );
+          }
+        }
+        break;
+      }
+
+      case 'IDLE':
+      case 'CALIBRATING':
+      case 'WAITING_OPPONENT_ONLINE':
+      case 'TIME_SCRAMBLE':
+      case 'GAME_OVER':
+      default:
+        break;
+    }
+
+    this.notifyStateChange();
+    return actions;
+  }
+
+  /**
+   * Periodic deterministic time tick for countdowns & voice repeats even between camera frames.
+   */
+  public tick(nowMs: number): GameSyncOutputAction[] {
+    const actions: GameSyncOutputAction[] = [];
+
+    if (this.phase === 'PENDING_SEND' && this.pendingOutgoing) {
+      if (!this.pendingOutgoing.pausedByHand) {
+        const delta = Math.max(0, nowMs - this.lastUndoTickMs);
+        this.undoAccumulatedMs += delta;
+        this.lastUndoTickMs = nowMs;
+        this.pendingOutgoing.remainingUndoMs = Math.max(
+          0,
+          this.config.undoWindowMs - this.undoAccumulatedMs
+        );
+        if (this.undoAccumulatedMs >= this.config.undoWindowMs) {
+          this.commitOutgoingMove(this.pendingOutgoing.move, nowMs, actions);
+        }
+      }
+      this.notifyStateChange();
+      return actions;
+    }
+
+    if (this.phase === 'AWAITING_OPPONENT_EXECUTION' && this.pendingOpponent) {
+      this.maybeEmitOpponentRepeat(nowMs, actions);
+      if (actions.length > 0) this.notifyStateChange();
+      return actions;
+    }
+
+    return actions;
+  }
+
+  /* ==========================================================================
+   * Manual Overrides & TIME_SCRAMBLE Escape Hatch
+   * ======================================================================== */
+
+  /**
+   * Manual override to confirm opponent's move on the board (resyncs out of MISMATCH_RECOVERY or AWAITING_OPPONENT_EXECUTION).
+   */
+  public confirmOpponentMoveManually(nowMs = Date.now()): GameSyncOutputAction[] {
+    const actions: GameSyncOutputAction[] = [];
+    if (
+      (this.phase === 'AWAITING_OPPONENT_EXECUTION' || this.phase === 'MISMATCH_RECOVERY') &&
+      this.pendingOpponent
+    ) {
+      this.confirmOpponentPlaced(nowMs, actions);
+      this.notifyStateChange();
+    }
+    return actions;
+  }
+
+  /**
+   * Cancel an active PENDING_SEND manually (e.g. tap "Cancel" button on HUD).
+   */
+  public cancelPendingSend(nowMs = Date.now()): GameSyncOutputAction[] {
+    const actions: GameSyncOutputAction[] = [];
+    if (this.phase === 'PENDING_SEND' && this.pendingOutgoing) {
+      const move = this.pendingOutgoing.move;
+      this.pendingOutgoing = null;
+      this.undoAccumulatedMs = 0;
+      this.candidateMove = null;
+      this.stabilityProgress = 0;
+      this.tracker.resetStability();
+      this.transitionTo('YOUR_TURN', actions);
+      this.emitAudio(
+        {
+          type: 'SEND_CANCELED',
+          text: `Canceled ${move.spokenShort}`,
+          priority: 'high',
+          timestamp: nowMs,
+          uci: move.uci,
+          san: move.san,
+        },
+        actions
+      );
+      this.notifyStateChange();
+    }
+    return actions;
+  }
+
+  /**
+   * Enter TIME_SCRAMBLE escape hatch: disables CV verification lock and allows immediate 2D board move submission.
+   */
+  public enterTimeScramble(nowMs = Date.now()): GameSyncOutputAction[] {
+    const actions: GameSyncOutputAction[] = [];
+    if (
+      this.phase === 'IDLE' ||
+      this.phase === 'CALIBRATING' ||
+      this.phase === 'GAME_OVER' ||
+      this.phase === 'TIME_SCRAMBLE'
+    ) {
+      return actions;
+    }
+
+    // Cancel pending outgoing CV detection
+    this.pendingOutgoing = null;
+    this.undoAccumulatedMs = 0;
+    this.candidateMove = null;
+    this.stabilityProgress = 0;
+
+    // If opponent's move was awaiting physical board placement, advance logical board immediately
+    if (this.pendingOpponent) {
+      this.currentFen = this.pendingOpponent.move.fenAfter;
+      this.moveHistory.push(this.pendingOpponent.move);
+      this.pendingOpponent = null;
+      this.mismatch = null;
+      this.mismatchSettledSinceMs = null;
+      this.lastMismatchWarnAtMs = null;
+      this.tracker.setFen(this.currentFen);
+    }
+
+    this.transitionTo('TIME_SCRAMBLE', actions);
+    this.emitAudio(
+      {
+        type: 'GAME_EVENT',
+        text: 'Time scramble mode active. Use the on-screen board.',
+        priority: 'normal',
+        timestamp: nowMs,
+      },
+      actions
+    );
+    this.notifyStateChange();
+    return actions;
+  }
+
+  /**
+   * Exit TIME_SCRAMBLE back to normal CV-tracked OTB play (requests a fresh reference frame).
+   */
+  public exitTimeScramble(): GameSyncOutputAction[] {
+    const actions: GameSyncOutputAction[] = [];
+    if (this.phase !== 'TIME_SCRAMBLE') return actions;
+
+    const chess = new Chess(this.currentFen);
+    if (chess.isGameOver()) {
+      const inferred = this.inferLocalGameOver(chess);
+      this.finishGame(inferred.status, inferred.winner, Date.now(), actions);
+    } else {
+      const turn = chess.turn() as PlayerColor;
+      this.tracker.setFen(this.currentFen);
+      this.transitionTo(
+        turn === this.playerColor ? 'YOUR_TURN' : 'WAITING_OPPONENT_ONLINE',
+        actions
+      );
+      this.requestReferenceFrame(actions);
+    }
+
+    this.notifyStateChange();
+    return actions;
+  }
+
+  /**
+   * Submit a manual move from the 2D board UI.
+   * - In TIME_SCRAMBLE: bypasses CV lock completely and submits immediately.
+   * - In YOUR_TURN / PENDING_SEND: also allows immediate manual submission.
+   * - In AWAITING_OPPONENT_EXECUTION / MISMATCH_RECOVERY: blocked unless user enters TIME_SCRAMBLE or confirms opponent move first!
+   */
+  public submitManualMove(
+    uci: string,
+    nowMs = Date.now()
+  ): { result: ManualMoveResult; actions: GameSyncOutputAction[] } {
+    const actions: GameSyncOutputAction[] = [];
+
+    if (
+      this.phase !== 'TIME_SCRAMBLE' &&
+      this.phase !== 'YOUR_TURN' &&
+      this.phase !== 'PENDING_SEND'
+    ) {
+      return {
+        result: {
+          ok: false,
+          error: `Cannot submit manual move during phase ${this.phase}.`,
+        },
+        actions,
+      };
+    }
+
+    const chess = new Chess(this.currentFen);
+    if (chess.turn() !== this.playerColor) {
+      return {
+        result: {
+          ok: false,
+          error: 'Not your turn.',
+        },
+        actions,
+      };
+    }
+
+    const detail = resolveUciMove(this.currentFen, uci);
+    if (!detail) {
+      return {
+        result: {
+          ok: false,
+          error: `Illegal move "${uci}".`,
+        },
+        actions,
+      };
+    }
+
+    const stayInTimeScramble = this.phase === 'TIME_SCRAMBLE';
+    this.pendingOutgoing = null;
+    this.undoAccumulatedMs = 0;
+    this.commitOutgoingMove(detail, nowMs, actions, stayInTimeScramble);
+    this.notifyStateChange();
+
+    return {
+      result: { ok: true, move: detail },
+      actions,
+    };
+  }
+
+  /* ==========================================================================
+   * Internal State Transition Helpers
+   * ======================================================================== */
+
+  private enterPendingSend(
+    move: MoveDetail,
+    nowMs: number,
+    actions: GameSyncOutputAction[]
+  ): void {
+    this.pendingOutgoing = {
+      move,
+      enteredAtMs: nowMs,
+      remainingUndoMs: this.config.undoWindowMs,
+      pausedByHand: false,
+    };
+    this.undoAccumulatedMs = 0;
+    this.lastUndoTickMs = nowMs;
+    this.stabilityProgress = 1;
+    this.candidateMove = move;
+
+    this.transitionTo('PENDING_SEND', actions);
+    this.emitAudio(
+      {
+        type: 'PENDING_SEND_READOUT',
+        text: `Sending ${move.spokenShort}`,
+        priority: 'high',
+        timestamp: nowMs,
+        uci: move.uci,
+        san: move.san,
+      },
+      actions
+    );
+  }
+
+  private commitOutgoingMove(
+    move: MoveDetail,
+    nowMs: number,
+    actions: GameSyncOutputAction[],
+    stayInTimeScramble = false
+  ): void {
+    this.lastCommittedBeforeFen = this.currentFen;
+    this.currentFen = move.fenAfter;
+    this.moveHistory.push(move);
+    this.pendingOutgoing = null;
+    this.undoAccumulatedMs = 0;
+    this.candidateMove = null;
+    this.stabilityProgress = 0;
+    this.tracker.setFen(this.currentFen);
+
+    actions.push({ type: 'SUBMIT_MOVE', uci: move.uci, move });
+    this.listeners.onSubmitMove?.(move.uci, move);
+
+    this.emitAudio(
+      {
+        type: 'MOVE_SENT',
+        text: `${move.spokenShort} sent`,
+        priority: 'normal',
+        timestamp: nowMs,
+        uci: move.uci,
+        san: move.san,
+      },
+      actions
+    );
+
+    if (!stayInTimeScramble) {
+      this.requestReferenceFrame(actions);
+    }
+
+    const chess = new Chess(this.currentFen);
+    if (chess.isGameOver()) {
+      const inferred = this.inferLocalGameOver(chess);
+      this.finishGame(inferred.status, inferred.winner, nowMs, actions);
+    } else if (!stayInTimeScramble) {
+      this.transitionTo('WAITING_OPPONENT_ONLINE', actions);
+    }
+  }
+
+  private ingestOpponentMoveDetail(
+    detail: MoveDetail,
+    nowMs: number,
+    actions: GameSyncOutputAction[]
+  ): void {
+    if (this.phase === 'TIME_SCRAMBLE') {
+      this.currentFen = detail.fenAfter;
+      this.moveHistory.push(detail);
+      this.tracker.setFen(this.currentFen);
+      this.emitAudio(
+        {
+          type: 'ANNOUNCE_OPPONENT_MOVE',
+          text: detail.spokenFull,
+          priority: 'high',
+          timestamp: nowMs,
+          uci: detail.uci,
+          san: detail.san,
+        },
+        actions
+      );
+
+      const chess = new Chess(this.currentFen);
+      if (chess.isGameOver()) {
+        const inferred = this.inferLocalGameOver(chess);
+        this.finishGame(inferred.status, inferred.winner, nowMs, actions);
+      }
+      return;
+    }
+
+    this.pendingOpponent = {
+      move: detail,
+      receivedAtMs: nowMs,
+      lastAnnouncedAtMs: nowMs,
+      announceCount: 1,
+    };
+    this.mismatch = null;
+    this.mismatchSettledSinceMs = null;
+    this.lastMismatchWarnAtMs = null;
+    this.tracker.resetStability();
+
+    this.transitionTo('AWAITING_OPPONENT_EXECUTION', actions);
+    this.emitAudio(
+      {
+        type: 'ANNOUNCE_OPPONENT_MOVE',
+        text: detail.spokenFull,
+        priority: 'high',
+        timestamp: nowMs,
+        uci: detail.uci,
+        san: detail.san,
+      },
+      actions
+    );
+  }
+
+  private maybeEmitOpponentRepeat(nowMs: number, actions: GameSyncOutputAction[]): void {
+    if (!this.pendingOpponent) return;
+    if (nowMs - this.pendingOpponent.lastAnnouncedAtMs >= this.config.repeatOpponentMoveMs) {
+      this.pendingOpponent.lastAnnouncedAtMs = nowMs;
+      this.pendingOpponent.announceCount += 1;
+      this.emitAudio(
+        {
+          type: 'REPEAT_OPPONENT_MOVE',
+          text: this.pendingOpponent.move.spokenFull,
+          priority: 'normal',
+          timestamp: nowMs,
+          uci: this.pendingOpponent.move.uci,
+          san: this.pendingOpponent.move.san,
+          details: { announceCount: this.pendingOpponent.announceCount },
+        },
+        actions
+      );
+    }
+  }
+
+  private confirmOpponentPlaced(nowMs: number, actions: GameSyncOutputAction[]): void {
+    if (!this.pendingOpponent) return;
+    const move = this.pendingOpponent.move;
+    this.currentFen = move.fenAfter;
+    this.moveHistory.push(move);
+    this.pendingOpponent = null;
+    this.mismatch = null;
+    this.mismatchSettledSinceMs = null;
+    this.lastMismatchWarnAtMs = null;
+    this.tracker.setFen(this.currentFen);
+    this.requestReferenceFrame(actions);
+
+    this.emitAudio(
+      {
+        type: 'CONFIRM_OPPONENT_PLACED',
+        text: `Confirmed ${move.spokenShort}`,
+        priority: 'normal',
+        timestamp: nowMs,
+        uci: move.uci,
+        san: move.san,
+      },
+      actions
+    );
+
+    const chess = new Chess(this.currentFen);
+    if (chess.isGameOver()) {
+      const inferred = this.inferLocalGameOver(chess);
+      this.finishGame(inferred.status, inferred.winner, nowMs, actions);
+    } else {
+      this.transitionTo('YOUR_TURN', actions);
+    }
+  }
+
+  private inferLocalGameOver(chess: Chess): { status: GameStatus; winner?: PlayerColor } {
+    if (chess.isCheckmate()) {
+      const winner: PlayerColor = chess.turn() === 'w' ? 'b' : 'w';
+      return { status: 'mate', winner };
+    }
+    if (chess.isStalemate()) {
+      return { status: 'stalemate' };
+    }
+    return { status: 'draw' };
+  }
+
+  private finishGame(
+    status: GameStatus,
+    winner: PlayerColor | undefined,
+    nowMs: number,
+    actions: GameSyncOutputAction[]
+  ): void {
+    this.status = status;
+    this.winner = winner;
+    this.pendingOutgoing = null;
+    this.pendingOpponent = null;
+    this.mismatch = null;
+    this.mismatchSettledSinceMs = null;
+    this.candidateMove = null;
+    this.stabilityProgress = 0;
+
+    this.transitionTo('GAME_OVER', actions);
+    this.emitAudio(
+      {
+        type: 'GAME_EVENT',
+        text: describeGameOver(status, winner),
+        priority: 'high',
+        timestamp: nowMs,
+        details: { status, winner },
+      },
+      actions
+    );
+  }
+
+  private transitionTo(next: SyncPhase, actions: GameSyncOutputAction[]): void {
+    if (this.phase === next) return;
+    const prev = this.phase;
+    this.phase = next;
+    actions.push({ type: 'PHASE_CHANGED', from: prev, to: next });
+  }
+
+  private emitAudio(cue: AudioCue, actions: GameSyncOutputAction[]): void {
+    actions.push({ type: 'AUDIO_CUE', cue });
+    this.listeners.onAudioCue?.(cue);
+  }
+
+  private requestReferenceFrame(actions: GameSyncOutputAction[]): void {
+    this.needsReferenceRefresh = true;
+    actions.push({ type: 'REQUEST_REFERENCE_FRAME', fen: this.currentFen });
+    this.listeners.onRequestReferenceFrame?.(this.currentFen);
+  }
+
+  private notifyStateChange(): void {
+    this.listeners.onStateChange?.(this.getSnapshot());
+  }
+}

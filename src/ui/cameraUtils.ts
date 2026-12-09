@@ -1,0 +1,667 @@
+import { Chess } from 'chess.js';
+import {
+  PieceClassIndex,
+  type BoardCorners,
+  type BoardObservation,
+  type BoardOrientation,
+  type BoardVisionEngine,
+  type MoveDetail,
+  type NormalizedPoint,
+  type PieceClassId,
+  type SyncPhase,
+} from '../types/index.ts';
+import {
+  applyHomography,
+  computeHomography,
+  rotateCorners180,
+  type Point2D,
+} from '../cv/homography.ts';
+import { ClassicalDiffEngine } from '../cv/classicalDiffEngine.ts';
+import { NeuralWasmEngine } from '../cv/neuralWasmEngine.ts';
+import { RemotePythonEngine } from '../cv/remotePythonEngine.ts';
+import { fenToBoardClasses, STARTING_FEN } from '../core/legalMoveTracker.ts';
+
+export interface CameraDeviceOption {
+  deviceId: string;
+  label: string;
+}
+
+export interface RequestCameraOptions {
+  deviceId?: string | null;
+  facingMode?: 'environment' | 'user';
+  width?: number;
+  height?: number;
+  frameRate?: number;
+}
+
+/**
+ * CRITICAL camera-switch fix (per Pbatch/ChessCam#159):
+ * Always stop all active MediaStreamTracks BEFORE requesting a new camera lens/device
+ * to prevent 10-second mobile hardware lockups and black frames.
+ */
+export function stopMediaStreamTracks(stream: MediaStream | null | undefined): void {
+  if (!stream) return;
+  const tracks = stream.getTracks();
+  for (const track of tracks) {
+    try {
+      track.stop();
+    } catch {
+      // Ignore already-stopped track errors
+    }
+  }
+}
+
+/**
+ * Safely enumerate available video input devices.
+ */
+export async function enumerateVideoDevices(): Promise<CameraDeviceOption[]> {
+  if (typeof navigator === 'undefined' || !navigator.mediaDevices?.enumerateDevices) {
+    return [];
+  }
+  try {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    const cameras = devices.filter((d) => d.kind === 'videoinput');
+    return cameras.map((cam, idx) => ({
+      deviceId: cam.deviceId,
+      label: cam.label || `Camera ${idx + 1}`,
+    }));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Request a 720p @ ~15 FPS camera stream after stopping any previous stream's tracks.
+ */
+export async function requestCameraStream(
+  previousStream: MediaStream | null | undefined,
+  options: RequestCameraOptions = {}
+): Promise<MediaStream> {
+  stopMediaStreamTracks(previousStream);
+
+  if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+    throw new Error('Camera access (getUserMedia) is unavailable in this browser context.');
+  }
+
+  const maxW = Math.min(1280, options.width ?? 1280);
+  const maxH = Math.min(720, options.height ?? 720);
+  const fps = Math.min(15, Math.max(5, options.frameRate ?? 15));
+
+  const videoConstraints: MediaTrackConstraints = {
+    width: { ideal: maxW, max: 1280 },
+    height: { ideal: maxH, max: 720 },
+    frameRate: { ideal: fps, max: 15 },
+  };
+
+  if (options.deviceId) {
+    videoConstraints.deviceId = { exact: options.deviceId };
+  } else {
+    videoConstraints.facingMode = { ideal: options.facingMode ?? 'environment' };
+  }
+
+  try {
+    return await navigator.mediaDevices.getUserMedia({
+      video: videoConstraints,
+      audio: false,
+    });
+  } catch (err) {
+    // Fallback if exact deviceId or ideal facingMode fails on constrained desktop webcams
+    if (options.deviceId || options.facingMode) {
+      return navigator.mediaDevices.getUserMedia({
+        video: {
+          width: { ideal: maxW, max: 1280 },
+          height: { ideal: maxH, max: 720 },
+        },
+        audio: false,
+      });
+    }
+    throw err;
+  }
+}
+
+/* ============================================================================
+ * Default Board Corners & Geometry Helpers
+ * ========================================================================== */
+
+export const DEFAULT_BOARD_CORNERS: BoardCorners = [
+  [0.14, 0.14], // a8
+  [0.86, 0.14], // h8
+  [0.86, 0.86], // h1
+  [0.14, 0.86], // a1
+];
+
+export const CORNER_LABELS: readonly ['a8', 'h8', 'h1', 'a1'] = ['a8', 'h8', 'h1', 'a1'];
+
+export function clampNormalized(v: number): number {
+  return Math.min(0.99, Math.max(0.01, v));
+}
+
+/**
+ * Draw an 8x8 perspective-warped chessboard grid + corner labels onto a 2D canvas.
+ */
+export function drawPerspectiveGridOverlay(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  corners: BoardCorners,
+  options?: {
+    heatmap?: number[] | null;
+    heatmapMode?: 'confidence' | 'diff';
+    showHeatmap?: boolean;
+  }
+): void {
+  ctx.clearRect(0, 0, width, height);
+
+  const srcBoard: [Point2D, Point2D, Point2D, Point2D] = [
+    [0, 0],
+    [8, 0],
+    [8, 8],
+    [0, 8],
+  ];
+  const dstImg: [Point2D, Point2D, Point2D, Point2D] = [
+    [corners[0][0] * width, corners[0][1] * height],
+    [corners[1][0] * width, corners[1][1] * height],
+    [corners[2][0] * width, corners[2][1] * height],
+    [corners[3][0] * width, corners[3][1] * height],
+  ];
+
+  const H = computeHomography(srcBoard, dstImg);
+
+  // Outer board quad highlight
+  ctx.save();
+  ctx.beginPath();
+  ctx.moveTo(dstImg[0][0], dstImg[0][1]);
+  ctx.lineTo(dstImg[1][0], dstImg[1][1]);
+  ctx.lineTo(dstImg[2][0], dstImg[2][1]);
+  ctx.lineTo(dstImg[3][0], dstImg[3][1]);
+  ctx.closePath();
+  ctx.strokeStyle = 'rgba(56, 189, 248, 0.92)';
+  ctx.lineWidth = 2.5;
+  ctx.stroke();
+
+  if (H) {
+    // Optional per-square heatmap fill
+    if (options?.showHeatmap && options.heatmap && options.heatmap.length === 64) {
+      const mode = options.heatmapMode ?? 'diff';
+      for (let sq = 0; sq < 64; sq++) {
+        const row = sq >> 3;
+        const col = sq & 7;
+        const val = Math.min(1, Math.max(0, options.heatmap[sq] ?? 0));
+        const p0 = applyHomography(H, [col, row]);
+        const p1 = applyHomography(H, [col + 1, row]);
+        const p2 = applyHomography(H, [col + 1, row + 1]);
+        const p3 = applyHomography(H, [col, row + 1]);
+
+        ctx.beginPath();
+        ctx.moveTo(p0[0], p0[1]);
+        ctx.lineTo(p1[0], p1[1]);
+        ctx.lineTo(p2[0], p2[1]);
+        ctx.lineTo(p3[0], p3[1]);
+        ctx.closePath();
+
+        if (mode === 'diff') {
+          ctx.fillStyle =
+            val >= 0.35
+              ? `rgba(245, 158, 11, ${0.22 + val * 0.45})`
+              : `rgba(16, 185, 129, ${0.06 + val * 0.16})`;
+        } else {
+          // Confidence: green high, amber medium, rose low
+          ctx.fillStyle =
+            val >= 0.75
+              ? `rgba(16, 185, 129, 0.24)`
+              : val >= 0.45
+                ? `rgba(245, 158, 11, 0.34)`
+                : `rgba(244, 63, 94, 0.46)`;
+        }
+        ctx.fill();
+      }
+    }
+
+    // Internal 8x8 perspective grid lines
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.52)';
+    ctx.lineWidth = 1.25;
+    for (let i = 1; i < 8; i++) {
+      const top = applyHomography(H, [i, 0]);
+      const bot = applyHomography(H, [i, 8]);
+      ctx.beginPath();
+      ctx.moveTo(top[0], top[1]);
+      ctx.lineTo(bot[0], bot[1]);
+      ctx.stroke();
+
+      const left = applyHomography(H, [0, i]);
+      const right = applyHomography(H, [8, i]);
+      ctx.beginPath();
+      ctx.moveTo(left[0], left[1]);
+      ctx.lineTo(right[0], right[1]);
+      ctx.stroke();
+    }
+
+    // File & rank coordinate labels inside edge squares for unmistakable orientation
+    const files = 'abcdefgh';
+    ctx.font = `600 ${Math.max(10, Math.round(Math.min(width, height) * 0.024))}px Inter, system-ui, sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+
+    for (let f = 0; f < 8; f++) {
+      const pt = applyHomography(H, [f + 0.5, 7.62]);
+      drawBadgeText(ctx, files[f], pt[0], pt[1]);
+    }
+    for (let r = 0; r < 8; r++) {
+      const rankLabel = String(8 - r);
+      const pt = applyHomography(H, [0.32, r + 0.5]);
+      drawBadgeText(ctx, rankLabel, pt[0], pt[1]);
+    }
+  }
+
+  // Corner labels near each handle
+  const cornerColors = ['#38bdf8', '#a78bfa', '#34d399', '#fbbf24'];
+  for (let i = 0; i < 4; i++) {
+    const [cx, cy] = dstImg[i];
+    ctx.beginPath();
+    ctx.arc(cx, cy, 7, 0, Math.PI * 2);
+    ctx.fillStyle = cornerColors[i];
+    ctx.fill();
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = '#020617';
+    ctx.stroke();
+  }
+
+  ctx.restore();
+}
+
+function drawBadgeText(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  x: number,
+  y: number
+): void {
+  ctx.fillStyle = 'rgba(2, 6, 23, 0.72)';
+  ctx.beginPath();
+  ctx.roundRect(x - 9, y - 8, 18, 16, 4);
+  ctx.fill();
+  ctx.fillStyle = '#e2e8f0';
+  ctx.fillText(text, x, y + 0.5);
+}
+
+/* ============================================================================
+ * Heatmap & Telemetry Helpers
+ * ========================================================================== */
+
+export interface ExtractedHeatmap {
+  values: number[];
+  mode: 'confidence' | 'diff';
+}
+
+/**
+ * Extract a 64-element heatmap (a8..h1) from any BoardObservation.
+ * Prefers `diffScores` for diff engines and max-class probability for probabilistic engines.
+ */
+export function extractSquareHeatmap(
+  obs: BoardObservation | null | undefined
+): ExtractedHeatmap | null {
+  if (!obs) return null;
+  if (obs.probs && obs.probs.length === 64) {
+    const values = obs.probs.map((row) => {
+      let maxP = 0;
+      for (let i = 0; i < row.length; i++) {
+        if (row[i] > maxP) maxP = row[i];
+      }
+      return maxP;
+    });
+    return { values, mode: 'confidence' };
+  }
+  if (obs.diffScores && obs.diffScores.length === 64) {
+    return { values: obs.diffScores.slice(), mode: 'diff' };
+  }
+  return null;
+}
+
+/* ============================================================================
+ * Clocks, PGN & Phase Formatting
+ * ========================================================================== */
+
+export function formatClockMs(ms: number | null | undefined): string {
+  if (ms === null || ms === undefined || !Number.isFinite(ms)) return '--:--';
+  const clamped = Math.max(0, ms);
+  if (clamped < 10_000) {
+    const secs = clamped / 1000;
+    return `0:0${secs.toFixed(1)}`.replace('0:010.0', '0:10.0');
+  }
+  const totalSecs = Math.ceil(clamped / 1000);
+  const mins = Math.floor(totalSecs / 60);
+  const secs = totalSecs % 60;
+  return `${mins}:${secs.toString().padStart(2, '0')}`;
+}
+
+export function buildPgnFromHistory(
+  moves: readonly MoveDetail[],
+  options?: {
+    whiteName?: string;
+    blackName?: string;
+    result?: string;
+  }
+): string {
+  const headers: string[] = [
+    `[Event "OTB Chess Cam"]`,
+    `[White "${options?.whiteName ?? 'White'}"]`,
+    `[Black "${options?.blackName ?? 'Black'}"]`,
+    `[Result "${options?.result ?? '*'}"]`,
+  ];
+
+  const moveTokens: string[] = [];
+  for (let i = 0; i < moves.length; i++) {
+    if (i % 2 === 0) {
+      moveTokens.push(`${Math.floor(i / 2) + 1}. ${moves[i].san}`);
+    } else {
+      moveTokens.push(moves[i].san);
+    }
+  }
+  if (options?.result && options.result !== '*') {
+    moveTokens.push(options.result);
+  }
+  return `${headers.join('\n')}\n\n${moveTokens.join(' ')}`.trim();
+}
+
+export function getPhaseDisplay(phase: SyncPhase): {
+  label: string;
+  shortLabel: string;
+  tone: 'idle' | 'emerald' | 'cyan' | 'amber' | 'rose' | 'purple' | 'indigo';
+} {
+  switch (phase) {
+    case 'IDLE':
+      return { label: 'Ready', shortLabel: 'IDLE', tone: 'idle' };
+    case 'CALIBRATING':
+      return { label: 'Calibrating Board', shortLabel: 'CALIBRATE', tone: 'cyan' };
+    case 'YOUR_TURN':
+      return { label: 'Your Turn', shortLabel: 'YOUR TURN', tone: 'emerald' };
+    case 'PENDING_SEND':
+      return { label: 'Sending Move', shortLabel: 'PENDING', tone: 'cyan' };
+    case 'WAITING_OPPONENT_ONLINE':
+      return { label: 'Opponent Thinking', shortLabel: 'WAITING', tone: 'indigo' };
+    case 'AWAITING_OPPONENT_EXECUTION':
+      return { label: 'Place Opponent Move', shortLabel: 'PLACE MOVE', tone: 'amber' };
+    case 'MISMATCH_RECOVERY':
+      return { label: 'Board Mismatch', shortLabel: 'MISMATCH', tone: 'rose' };
+    case 'TIME_SCRAMBLE':
+      return { label: 'Time Scramble', shortLabel: 'SCRAMBLE', tone: 'purple' };
+    case 'GAME_OVER':
+      return { label: 'Game Over', shortLabel: 'FINISHED', tone: 'idle' };
+  }
+}
+
+/* ============================================================================
+ * Synthetic Test Frame Generator for CV Lab
+ * ========================================================================== */
+
+export interface SyntheticPreset {
+  id: string;
+  label: string;
+  description: string;
+  referenceFen: string;
+  testFen: string;
+  expectedUci: string | null;
+}
+
+function deriveFenAfterMoves(ucis: string[], startFen = STARTING_FEN): string {
+  const chess = new Chess(startFen);
+  for (const uci of ucis) {
+    chess.move({
+      from: uci.slice(0, 2),
+      to: uci.slice(2, 4),
+      promotion: uci.length >= 5 ? (uci[4] as 'q' | 'r' | 'b' | 'n') : undefined,
+    });
+  }
+  return chess.fen();
+}
+
+export const SYNTHETIC_TEST_PRESETS: readonly SyntheticPreset[] = [
+  {
+    id: 'startpos',
+    label: 'Start Position (No Move)',
+    description: 'Clean starting board matching reference — tests zero false-positives.',
+    referenceFen: STARTING_FEN,
+    testFen: STARTING_FEN,
+    expectedUci: null,
+  },
+  {
+    id: 'e2e4',
+    label: '1. e4 (Pawn Push)',
+    description: 'Standard two-square king pawn opening from starting position.',
+    referenceFen: STARTING_FEN,
+    testFen: deriveFenAfterMoves(['e2e4']),
+    expectedUci: 'e2e4',
+  },
+  {
+    id: 'nf3',
+    label: '2. Nf3 (Knight Development)',
+    description: 'Knight jumps g1 → f3 after 1. e4 e5.',
+    referenceFen: deriveFenAfterMoves(['e2e4', 'e7e5']),
+    testFen: deriveFenAfterMoves(['e2e4', 'e7e5', 'g1f3']),
+    expectedUci: 'g1f3',
+  },
+  {
+    id: 'castle-oo',
+    label: 'Kingside Castling (O-O)',
+    description: 'Four-square simultaneous change (e1, g1, h1, f1) from Italian position.',
+    referenceFen: deriveFenAfterMoves(['e2e4', 'e7e5', 'g1f3', 'b8c6', 'f1c4', 'f8c5']),
+    testFen: deriveFenAfterMoves(['e2e4', 'e7e5', 'g1f3', 'b8c6', 'f1c4', 'f8c5', 'e1g1']),
+    expectedUci: 'e1g1',
+  },
+];
+
+export interface SyntheticFrameOptions {
+  width?: number;
+  height?: number;
+  /** Perspective keystone tilt in [0, 0.2] (pinches top edge inward). Default: 0.05. */
+  tilt?: number;
+  /** Additive global brightness shift in [-55, 55]. Default: 0. */
+  brightnessShift?: number;
+  /** Optional synthetic hand blob occluding center squares. Default: false. */
+  withHand?: boolean;
+}
+
+export interface SyntheticFrameResult {
+  imageData: ImageData;
+  corners: BoardCorners;
+}
+
+function makeImageData(data: Uint8ClampedArray, width: number, height: number): ImageData {
+  if (typeof ImageData !== 'undefined') {
+    return new ImageData(new Uint8ClampedArray(data), width, height);
+  }
+  return { data, width, height, colorSpace: 'srgb' } as ImageData;
+}
+
+/**
+ * Pure software renderer creating realistic perspective-projected chessboard ImageData frames
+ * for CV Lab benchmarking (works in both browser and Node/Vitest without DOM canvas).
+ */
+export function renderSyntheticChessboardFrame(
+  fen: string,
+  options: SyntheticFrameOptions = {}
+): SyntheticFrameResult {
+  const width = options.width ?? 320;
+  const height = options.height ?? 320;
+  const tilt = Math.min(0.2, Math.max(0, options.tilt ?? 0.05));
+  const brightness = Math.min(60, Math.max(-60, options.brightnessShift ?? 0));
+  const withHand = Boolean(options.withHand);
+
+  const corners: BoardCorners = [
+    [0.12 + tilt * 0.7, 0.12 + tilt * 0.3],
+    [0.88 - tilt * 0.7, 0.12 + tilt * 0.3],
+    [0.88, 0.88],
+    [0.12, 0.88],
+  ];
+
+  const classes: PieceClassId[] = fenToBoardClasses(fen);
+  const data = new Uint8ClampedArray(width * height * 4);
+
+  // Dark matte table backdrop
+  for (let i = 0; i < width * height; i++) {
+    const p = i * 4;
+    data[p] = clampByte(24 + brightness * 0.5);
+    data[p + 1] = clampByte(28 + brightness * 0.5);
+    data[p + 2] = clampByte(36 + brightness * 0.5);
+    data[p + 3] = 255;
+  }
+
+  // Inverse homography maps image pixel (x, y) -> board coordinate (u, v) in [0..8]x[0..8]
+  const imgQuad: [Point2D, Point2D, Point2D, Point2D] = [
+    [corners[0][0] * width, corners[0][1] * height],
+    [corners[1][0] * width, corners[1][1] * height],
+    [corners[2][0] * width, corners[2][1] * height],
+    [corners[3][0] * width, corners[3][1] * height],
+  ];
+  const boardQuad: [Point2D, Point2D, Point2D, Point2D] = [
+    [0, 0],
+    [8, 0],
+    [8, 8],
+    [0, 8],
+  ];
+  const Hinv = computeHomography(imgQuad, boardQuad);
+
+  if (Hinv) {
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const [u, v] = applyHomography(Hinv, [x + 0.5, y + 0.5]);
+
+        // Subtle wooden board border
+        if (u >= -0.35 && u <= 8.35 && v >= -0.35 && v <= 8.35) {
+          const p = (y * width + x) * 4;
+          if (u < 0 || u >= 8 || v < 0 || v >= 8) {
+            data[p] = clampByte(72 + brightness);
+            data[p + 1] = clampByte(52 + brightness);
+            data[p + 2] = clampByte(36 + brightness);
+            continue;
+          }
+
+          const col = Math.min(7, Math.floor(u));
+          const row = Math.min(7, Math.floor(v));
+          const isLight = (row + col) % 2 === 0;
+
+          // Subtle illumination gradient across the board (leaves headroom for brightness shifts)
+          const grad = (u / 8 - 0.5) * 10 + (v / 8 - 0.5) * 8;
+          let r = isLight ? 202 : 102;
+          let g = isLight ? 186 : 134;
+          let b = isLight ? 158 : 96;
+
+          const cls = classes[row * 8 + col];
+          if (cls !== PieceClassIndex.Empty) {
+            const fx = u - col - 0.5;
+            const fy = v - row - 0.5;
+            const dist = Math.hypot(fx, fy);
+            const isWhite = cls >= PieceClassIndex.wP && cls <= PieceClassIndex.wK;
+            const pieceKind = isWhite ? cls - 1 : cls - 7; // 0=P,1=N,2=B,3=R,4=Q,5=K
+            const radius = 0.27 + pieceKind * 0.018;
+
+            if (dist <= radius) {
+              // Crisp outer collar & contrasting piece body so Sobel & chroma clearly see white-on-light
+              const outerRim = dist > radius - 0.065;
+              if (isWhite) {
+                r = outerRim ? 82 : 236;
+                g = outerRim ? 74 : 230;
+                b = outerRim ? 62 : 212;
+              } else {
+                r = outerRim ? 70 : 28;
+                g = outerRim ? 64 : 28;
+                b = outerRim ? 62 : 34;
+              }
+              // Center top detail differentiating pieces
+              if (dist < 0.095) {
+                r = isWhite ? 148 : 88;
+                g = isWhite ? 132 : 82;
+                b = isWhite ? 108 : 78;
+              }
+            } else if (dist <= radius + 0.05) {
+              // Cast shadow halo
+              r *= 0.74;
+              g *= 0.74;
+              b *= 0.74;
+            }
+          }
+
+          data[p] = clampByte(r + grad + brightness * 0.7);
+          data[p + 1] = clampByte(g + grad + brightness * 0.7);
+          data[p + 2] = clampByte(b + grad + brightness * 0.7);
+        }
+      }
+    }
+  }
+
+  // Optional synthetic hand occluding the lower-right / center region
+  if (withHand) {
+    for (let y = Math.floor(height * 0.35); y < height; y++) {
+      for (let x = Math.floor(width * 0.38); x < Math.floor(width * 0.82); x++) {
+        const dx = (x - width * 0.6) / (width * 0.22);
+        const dy = (y - height * 0.68) / (height * 0.36);
+        if (dx * dx + dy * dy <= 1.0) {
+          const p = (y * width + x) * 4;
+          data[p] = clampByte(206 + brightness * 0.6);
+          data[p + 1] = clampByte(154 + brightness * 0.6);
+          data[p + 2] = clampByte(122 + brightness * 0.6);
+        }
+      }
+    }
+  }
+
+  return {
+    imageData: makeImageData(data, width, height),
+    corners,
+  };
+}
+
+function clampByte(v: number): number {
+  return v < 0 ? 0 : v > 255 ? 255 : Math.round(v);
+}
+
+export function cornersToPoints(corners: BoardCorners): NormalizedPoint[] {
+  return [corners[0], corners[1], corners[2], corners[3]];
+}
+
+/**
+ * Rotate canonical [a8, h8, h1, a1] corners by 180° when switching between
+ * White-at-bottom and Black-at-bottom perspectives.
+ */
+export function transitionCanonicalCorners(
+  currentCorners: BoardCorners,
+  prevOrientation: BoardOrientation,
+  nextOrientation: BoardOrientation
+): BoardCorners {
+  if (prevOrientation === nextOrientation) {
+    return currentCorners;
+  }
+  return rotateCorners180(currentCorners);
+}
+
+/**
+ * Synchronize canonical [a8, h8, h1, a1] corners and board orientation across all
+ * pluggable CV engines consistently:
+ * - ClassicalDiffEngine: warps `corners` directly assuming canonical [a8, h8, h1, a1].
+ * - RemotePythonEngine: server applies an extra 180° `np.rot90` when `orientation === 'black'`,
+ *   so because `canonicalCorners` already encode [a8, h8, h1, a1], we always send
+ *   `orientation: 'white'` with canonical corners to avoid a double 180° (360°) flip.
+ * - NeuralWasmEngine: uses `orientation` to lock rank-8 vertical symmetry disambiguation.
+ */
+export function syncEngineOrientationAndCorners(
+  engine: BoardVisionEngine | null | undefined,
+  canonicalCorners: BoardCorners,
+  boardOrientation: BoardOrientation
+): void {
+  if (!engine) return;
+
+  if (engine instanceof RemotePythonEngine) {
+    engine.setOrientation('white');
+    engine.setCorners(canonicalCorners);
+    return;
+  }
+
+  if (engine instanceof ClassicalDiffEngine || engine instanceof NeuralWasmEngine) {
+    engine.setOrientation(boardOrientation);
+  }
+
+  try {
+    engine.setCorners?.(canonicalCorners);
+  } catch {
+    // Ignore non-convex transient quads during live pointer drag
+  }
+}

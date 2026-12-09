@@ -1,0 +1,423 @@
+import { describe, expect, it } from 'vitest';
+import {
+  LegalMoveTracker,
+  STARTING_FEN,
+  fenToBoardClasses,
+  indexToSquare,
+  resolveUciMove,
+  squareToIndex,
+} from '../legalMoveTracker.ts';
+import {
+  PieceClassIndex,
+  type BoardObservation,
+  type PieceClassId,
+  type SquareChangeMap,
+  type SquareName,
+  type SquareProbabilities,
+} from '../../types/index.ts';
+
+/**
+ * Helper: build a clean 64x13 probability distribution from a FEN,
+ * with optional per-square overrides.
+ */
+function probsFromFen(
+  fen: string,
+  confidence = 0.96,
+  overrides?: Partial<Record<SquareName, Partial<Record<PieceClassId, number>>>>
+): SquareProbabilities {
+  const classes = fenToBoardClasses(fen);
+  const bg = (1 - confidence) / 12;
+
+  const matrix: SquareProbabilities = classes.map((cls) => {
+    const row = new Array<number>(13).fill(bg);
+    row[cls] = confidence;
+    return row;
+  });
+
+  if (overrides) {
+    for (const [sq, custom] of Object.entries(overrides)) {
+      if (!custom) continue;
+      const idx = squareToIndex(sq);
+      const row = new Array<number>(13).fill(0.001);
+      for (const [clsStr, p] of Object.entries(custom)) {
+        row[Number(clsStr)] = p ?? 0;
+      }
+      const sum = row.reduce((a, b) => a + b, 0);
+      matrix[idx] = row.map((v) => v / sum);
+    }
+  }
+
+  return matrix;
+}
+
+/**
+ * Helper: build a 64-square diff map with low noise everywhere except specified changed squares.
+ */
+function diffMapForSquares(
+  changed: Partial<Record<SquareName, number>>,
+  noise = 0.03
+): SquareChangeMap {
+  const map = new Array<number>(64).fill(noise);
+  for (const [sq, val] of Object.entries(changed)) {
+    map[squareToIndex(sq)] = val ?? 0;
+  }
+  return map;
+}
+
+function makeProbObs(
+  timestamp: number,
+  probs: SquareProbabilities,
+  opts: Partial<BoardObservation> = {}
+): BoardObservation {
+  return {
+    timestamp,
+    isHandPresent: false,
+    motionScore: 0.02,
+    probs,
+    confidence: 0.95,
+    latencyMs: 12,
+    engineId: 'test-prob',
+    ...opts,
+  };
+}
+
+function makeDiffObs(
+  timestamp: number,
+  diffScores: SquareChangeMap,
+  opts: Partial<BoardObservation> = {}
+): BoardObservation {
+  return {
+    timestamp,
+    isHandPresent: false,
+    motionScore: 0.02,
+    diffScores,
+    confidence: 0.9,
+    latencyMs: 5,
+    engineId: 'test-diff',
+    ...opts,
+  };
+}
+
+describe('LegalMoveTracker — Board helpers', () => {
+  it('maps square names <-> canonical 0..63 indices consistently', () => {
+    expect(squareToIndex('a8')).toBe(0);
+    expect(squareToIndex('h8')).toBe(7);
+    expect(squareToIndex('a1')).toBe(56);
+    expect(squareToIndex('h1')).toBe(63);
+    expect(squareToIndex('e4')).toBe(36);
+    expect(indexToSquare(0)).toBe('a8');
+    expect(indexToSquare(63)).toBe('h1');
+    expect(indexToSquare(36)).toBe('e4');
+  });
+
+  it('formats natural spoken phrasing for normal moves, captures, castling, en passant, and promotions', () => {
+    const nf3 = resolveUciMove(STARTING_FEN, 'g1f3')!;
+    expect(nf3.spokenShort).toBe('Knight f3');
+    expect(nf3.spokenFull).toBe('Knight from g1 to f3');
+
+    const epFen = 'rnbqkbnr/ppp1p1pp/8/3pPp2/8/8/PPPP1PPP/RNBQKBNR w KQkq d6 0 3';
+    const ep = resolveUciMove(epFen, 'e5d6')!;
+    expect(ep.changedSquares).toHaveLength(3);
+    expect(ep.spokenFull).toContain('en passant');
+
+    const castleFen = 'r3k2r/pppppppp/8/8/8/8/PPPPPPPP/R3K2R w KQkq - 0 1';
+    const oo = resolveUciMove(castleFen, 'e1g1')!;
+    expect(oo.changedSquares).toHaveLength(4);
+    expect(oo.spokenFull).toBe('Castles kingside: King from e1 to g1, Rook from h1 to f1');
+  });
+});
+
+describe('LegalMoveTracker — Probabilistic (64x13) mode', () => {
+  it('detects a normal opening move with multi-frame stability debounce and hand-occlusion reset', () => {
+    const tracker = new LegalMoveTracker(STARTING_FEN, { stabilityMs: 900 });
+    const nf3 = resolveUciMove(STARTING_FEN, 'g1f3')!;
+
+    // Still at starting position -> STAY
+    const stayEval = tracker.evaluateFrame(makeProbObs(0, probsFromFen(STARTING_FEN)));
+    expect(stayEval.kind).toBe('STAY');
+    expect(stayEval.isStable).toBe(false);
+
+    // Move made at t=1000, not yet stable
+    const e1 = tracker.evaluateFrame(makeProbObs(1000, probsFromFen(nf3.fenAfter)));
+    expect(e1.kind).toBe('MOVE_CANDIDATE');
+    expect(e1.bestCandidate?.move.uci).toBe('g1f3');
+    expect(e1.isStable).toBe(false);
+
+    // Hand enters frame at t=1500 -> resets stability timer!
+    const handEval = tracker.evaluateFrame(
+      makeProbObs(1500, probsFromFen(nf3.fenAfter), { isHandPresent: true })
+    );
+    expect(handEval.kind).toBe('HAND_OCCLUDED');
+    expect(handEval.stableDurationMs).toBe(0);
+
+    // Steady again from t=2000 -> at t=2600 (600ms) not yet stable
+    tracker.evaluateFrame(makeProbObs(2000, probsFromFen(nf3.fenAfter)));
+    const eMid = tracker.evaluateFrame(makeProbObs(2600, probsFromFen(nf3.fenAfter)));
+    expect(eMid.isStable).toBe(false);
+    expect(eMid.stableDurationMs).toBe(600);
+
+    // At t=2950 (950ms >= 900ms) -> stable!
+    const eDone = tracker.evaluateFrame(makeProbObs(2950, probsFromFen(nf3.fenAfter)));
+    expect(eDone.kind).toBe('MOVE_CANDIDATE');
+    expect(eDone.bestCandidate?.move.uci).toBe('g1f3');
+    expect(eDone.isStable).toBe(true);
+  });
+
+  it('detects captures cleanly', () => {
+    const fen = 'rnbqkbnr/ppp1pppp/8/3p4/4P3/8/PPPP1PPP/RNBQKBNR w KQkq d6 0 2';
+    const tracker = new LegalMoveTracker(fen, { stabilityMs: 500 });
+    const exd5 = resolveUciMove(fen, 'e4d5')!;
+
+    tracker.evaluateFrame(makeProbObs(100, probsFromFen(exd5.fenAfter)));
+    const res = tracker.evaluateFrame(makeProbObs(700, probsFromFen(exd5.fenAfter)));
+    expect(res.kind).toBe('MOVE_CANDIDATE');
+    expect(res.bestCandidate?.move.uci).toBe('e4d5');
+    expect(res.isStable).toBe(true);
+  });
+
+  it('detects en passant (3 changed squares)', () => {
+    const fen = 'rnbqkbnr/ppp1p1pp/8/3pPp2/8/8/PPPP1PPP/RNBQKBNR w KQkq d6 0 3';
+    const tracker = new LegalMoveTracker(fen, { stabilityMs: 500 });
+    const ep = resolveUciMove(fen, 'e5d6')!;
+
+    tracker.evaluateFrame(makeProbObs(100, probsFromFen(ep.fenAfter)));
+    const res = tracker.evaluateFrame(makeProbObs(700, probsFromFen(ep.fenAfter)));
+    expect(res.kind).toBe('MOVE_CANDIDATE');
+    expect(res.bestCandidate?.move.uci).toBe('e5d6');
+    expect(res.isStable).toBe(true);
+  });
+
+  it('tolerates king-first partial castling and detects completed castling (kingside & queenside)', () => {
+    const fen = 'r3k2r/pppppppp/8/8/8/8/PPPPPPPP/R3K2R w KQkq - 0 1';
+    const tracker = new LegalMoveTracker(fen, { stabilityMs: 500 });
+    const oo = resolveUciMove(fen, 'e1g1')!;
+
+    // Mid-castle: King moved e1->g1, Rook still on h1
+    const kingOnlyProbs = probsFromFen(fen, 0.96, {
+      e1: { [PieceClassIndex.Empty]: 0.96 },
+      g1: { [PieceClassIndex.wK]: 0.96 },
+    });
+    const midRes = tracker.evaluateFrame(makeProbObs(100, kingOnlyProbs));
+    expect(midRes.kind).toBe('PARTIAL_CASTLE');
+    expect(midRes.partialCastle?.movedPart).toBe('king');
+    expect(midRes.partialCastle?.hint).toContain('h1');
+
+    // Rook completed h1->f1 -> full kingside castle detected
+    tracker.evaluateFrame(makeProbObs(300, probsFromFen(oo.fenAfter)));
+    const doneRes = tracker.evaluateFrame(makeProbObs(900, probsFromFen(oo.fenAfter)));
+    expect(doneRes.kind).toBe('MOVE_CANDIDATE');
+    expect(doneRes.bestCandidate?.move.uci).toBe('e1g1');
+    expect(doneRes.isStable).toBe(true);
+
+    // Also verify queenside castle
+    const ooo = resolveUciMove(fen, 'e1c1')!;
+    tracker.resetStability();
+    tracker.evaluateFrame(makeProbObs(1000, probsFromFen(ooo.fenAfter)));
+    const qRes = tracker.evaluateFrame(makeProbObs(1600, probsFromFen(ooo.fenAfter)));
+    expect(qRes.kind).toBe('MOVE_CANDIDATE');
+    expect(qRes.bestCandidate?.move.uci).toBe('e1c1');
+    expect(qRes.isStable).toBe(true);
+  });
+
+  it('defaults promotion to Queen unless a non-Queen piece class clearly wins', () => {
+    const fen = '8/4P2k/8/8/8/8/8/4K3 w - - 0 1';
+    const tracker = new LegalMoveTracker(fen, { stabilityMs: 300 });
+    const promoQ = resolveUciMove(fen, 'e7e8q')!;
+    const promoN = resolveUciMove(fen, 'e7e8n')!;
+
+    // Slight Rook confusion (e.g. wR=0.45, wQ=0.42 -> margin < 0.8) -> still auto-Queen!
+    const ambiguousPromoProbs = probsFromFen(promoQ.fenAfter, 0.96, {
+      e8: { [PieceClassIndex.wQ]: 0.42, [PieceClassIndex.wR]: 0.48 },
+    });
+    tracker.evaluateFrame(makeProbObs(100, ambiguousPromoProbs));
+    const qRes = tracker.evaluateFrame(makeProbObs(500, ambiguousPromoProbs));
+    expect(qRes.kind).toBe('MOVE_CANDIDATE');
+    expect(qRes.bestCandidate?.move.uci).toBe('e7e8q');
+
+    // Clear Knight underpromotion (wN=0.95, wQ=0.01) -> chooses Knight!
+    tracker.resetStability();
+    tracker.evaluateFrame(makeProbObs(1000, probsFromFen(promoN.fenAfter)));
+    const nRes = tracker.evaluateFrame(makeProbObs(1400, probsFromFen(promoN.fenAfter)));
+    expect(nRes.kind).toBe('MOVE_CANDIDATE');
+    expect(nRes.bestCandidate?.move.uci).toBe('e7e8n');
+    expect(nRes.isStable).toBe(true);
+  });
+
+  it('verifies opponent castling in both king-first and rook-first orders and flags mismatches', () => {
+    const prevFen = 'r3k2r/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1';
+    const expected = resolveUciMove(prevFen, 'e8g8')!;
+    const tracker = new LegalMoveTracker(prevFen);
+
+    // Still at S_prev
+    expect(
+      tracker.verifyOpponentMove(makeProbObs(100, probsFromFen(prevFen)), prevFen, expected, expected.fenAfter).kind
+    ).toBe('MATCH_PREV');
+
+    // King-first partial castle
+    const kingFirst = probsFromFen(prevFen, 0.96, {
+      e8: { [PieceClassIndex.Empty]: 0.96 },
+      g8: { [PieceClassIndex.bK]: 0.96 },
+    });
+    const resKing = tracker.verifyOpponentMove(
+      makeProbObs(200, kingFirst),
+      prevFen,
+      expected,
+      expected.fenAfter
+    );
+    expect(resKing.kind).toBe('PARTIAL_CASTLE');
+    expect(resKing.partialCastle?.movedPart).toBe('king');
+    expect(resKing.partialCastle?.hint).toContain('Rook from h8 to f8');
+
+    // Rook-first partial castle
+    const rookFirst = probsFromFen(prevFen, 0.96, {
+      h8: { [PieceClassIndex.Empty]: 0.96 },
+      f8: { [PieceClassIndex.bR]: 0.96 },
+    });
+    const resRook = tracker.verifyOpponentMove(
+      makeProbObs(300, rookFirst),
+      prevFen,
+      expected,
+      expected.fenAfter
+    );
+    expect(resRook.kind).toBe('PARTIAL_CASTLE');
+    expect(resRook.partialCastle?.movedPart).toBe('rook');
+    expect(resRook.partialCastle?.hint).toContain('King from e8 to g8');
+
+    // Wrong square placed (King placed on f8 instead of g8)
+    const wrongBoard = probsFromFen(prevFen, 0.96, {
+      e8: { [PieceClassIndex.Empty]: 0.96 },
+      f8: { [PieceClassIndex.bK]: 0.96 },
+    });
+    const resWrong = tracker.verifyOpponentMove(
+      makeProbObs(400, wrongBoard),
+      prevFen,
+      expected,
+      expected.fenAfter
+    );
+    expect(resWrong.kind).toBe('MISMATCH');
+    expect(resWrong.mismatch?.wrongSquares).toContain('g8');
+
+    // Fully executed castling -> MATCH_EXPECTED
+    const resDone = tracker.verifyOpponentMove(
+      makeProbObs(500, probsFromFen(expected.fenAfter)),
+      prevFen,
+      expected,
+      expected.fenAfter
+    );
+    expect(resDone.kind).toBe('MATCH_EXPECTED');
+  });
+});
+
+describe('LegalMoveTracker — Classical Diff-Map (64-square) mode', () => {
+  it('matches normal moves, captures, and rejects single-square lift or noisy extraneous squares', () => {
+    const tracker = new LegalMoveTracker(STARTING_FEN, { stabilityMs: 500 });
+
+    // Only e2 lifted (e4 not placed yet) -> must NOT match e2e4!
+    const lifted = tracker.evaluateFrame(makeDiffObs(100, diffMapForSquares({ e2: 0.85 })));
+    expect(lifted.kind).toBe('MISMATCH');
+
+    // Normal move e2 -> e4
+    tracker.evaluateFrame(makeDiffObs(200, diffMapForSquares({ e2: 0.85, e4: 0.82 })));
+    const e4Res = tracker.evaluateFrame(makeDiffObs(800, diffMapForSquares({ e2: 0.86, e4: 0.81 })));
+    expect(e4Res.kind).toBe('MOVE_CANDIDATE');
+    expect(e4Res.bestCandidate?.move.uci).toBe('e2e4');
+    expect(e4Res.isStable).toBe(true);
+
+    // Extraneous changed square a1 penalized -> rejected as MISMATCH
+    const noisy = tracker.evaluateFrame(
+      makeDiffObs(1200, diffMapForSquares({ e2: 0.8, e4: 0.8, a1: 0.9 }))
+    );
+    expect(noisy.kind).toBe('MISMATCH');
+  });
+
+  it('matches 4-square castling (tolerating king-first mid-action) and 3-square en passant', () => {
+    const castleFen = 'r3k2r/pppppppp/8/8/8/8/PPPPPPPP/R3K2R w KQkq - 0 1';
+    const tracker = new LegalMoveTracker(castleFen, { stabilityMs: 400 });
+
+    // King moved first: e1 & g1 changed only -> PARTIAL_CASTLE
+    const partial = tracker.evaluateFrame(makeDiffObs(100, diffMapForSquares({ e1: 0.85, g1: 0.85 })));
+    expect(partial.kind).toBe('PARTIAL_CASTLE');
+    expect(partial.partialCastle?.movedPart).toBe('king');
+
+    // All 4 castling squares changed -> wins cleanly over 2-square rook move h1f1
+    tracker.evaluateFrame(
+      makeDiffObs(200, diffMapForSquares({ e1: 0.85, g1: 0.84, h1: 0.86, f1: 0.82 }))
+    );
+    const castled = tracker.evaluateFrame(
+      makeDiffObs(700, diffMapForSquares({ e1: 0.85, g1: 0.84, h1: 0.86, f1: 0.82 }))
+    );
+    expect(castled.kind).toBe('MOVE_CANDIDATE');
+    expect(castled.bestCandidate?.move.uci).toBe('e1g1');
+    expect(castled.isStable).toBe(true);
+
+    // En passant: 3 squares (e5, d6, d5)
+    const epFen = 'rnbqkbnr/ppp1p1pp/8/3pPp2/8/8/PPPP1PPP/RNBQKBNR w KQkq d6 0 3';
+    tracker.setFen(epFen);
+    tracker.evaluateFrame(makeDiffObs(1000, diffMapForSquares({ e5: 0.85, d6: 0.84, d5: 0.83 })));
+    const epRes = tracker.evaluateFrame(
+      makeDiffObs(1500, diffMapForSquares({ e5: 0.85, d6: 0.84, d5: 0.83 }))
+    );
+    expect(epRes.kind).toBe('MOVE_CANDIDATE');
+    expect(epRes.bestCandidate?.move.uci).toBe('e5d6');
+    expect(epRes.isStable).toBe(true);
+  });
+
+  it('auto-defaults promotions to Queen in diff mode', () => {
+    const fen = '8/4P2k/8/8/8/8/8/4K3 w - - 0 1';
+    const tracker = new LegalMoveTracker(fen, { stabilityMs: 300 });
+
+    tracker.evaluateFrame(makeDiffObs(100, diffMapForSquares({ e7: 0.85, e8: 0.85 })));
+    const res = tracker.evaluateFrame(makeDiffObs(500, diffMapForSquares({ e7: 0.85, e8: 0.85 })));
+    expect(res.kind).toBe('MOVE_CANDIDATE');
+    expect(res.bestCandidate?.move.uci).toBe('e7e8q');
+    expect(res.isStable).toBe(true);
+  });
+
+  it('verifies opponent castling (both orders) and wrong-square mismatch in diff mode', () => {
+    const prevFen = 'r3k2r/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1';
+    const expected = resolveUciMove(prevFen, 'e8c8')!;
+    const tracker = new LegalMoveTracker(prevFen);
+
+    // Rook moved first (a8 -> d8)
+    const rookFirst = tracker.verifyOpponentMove(
+      makeDiffObs(100, diffMapForSquares({ a8: 0.85, d8: 0.85 })),
+      prevFen,
+      expected,
+      expected.fenAfter
+    );
+    expect(rookFirst.kind).toBe('PARTIAL_CASTLE');
+    expect(rookFirst.partialCastle?.movedPart).toBe('rook');
+    expect(rookFirst.partialCastle?.hint).toContain('King from e8 to c8');
+
+    // King moved first (e8 -> c8)
+    const kingFirst = tracker.verifyOpponentMove(
+      makeDiffObs(200, diffMapForSquares({ e8: 0.85, c8: 0.85 })),
+      prevFen,
+      expected,
+      expected.fenAfter
+    );
+    expect(kingFirst.kind).toBe('PARTIAL_CASTLE');
+    expect(kingFirst.partialCastle?.movedPart).toBe('king');
+    expect(kingFirst.partialCastle?.hint).toContain('Rook from a8 to d8');
+
+    // Wrong square changed (e8 -> f8)
+    const mismatch = tracker.verifyOpponentMove(
+      makeDiffObs(300, diffMapForSquares({ e8: 0.85, f8: 0.85 })),
+      prevFen,
+      expected,
+      expected.fenAfter
+    );
+    expect(mismatch.kind).toBe('MISMATCH');
+    expect(mismatch.mismatch?.wrongSquares).toContain('f8');
+    expect(mismatch.mismatch?.wrongSquares).toContain('c8');
+
+    // All 4 queenside castling squares changed -> MATCH_EXPECTED
+    const ok = tracker.verifyOpponentMove(
+      makeDiffObs(400, diffMapForSquares({ e8: 0.85, c8: 0.85, a8: 0.85, d8: 0.85 })),
+      prevFen,
+      expected,
+      expected.fenAfter
+    );
+    expect(ok.kind).toBe('MATCH_EXPECTED');
+  });
+});

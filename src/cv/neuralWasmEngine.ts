@@ -1,0 +1,974 @@
+import type {
+  BoardCorners,
+  BoardObservation,
+  BoardOrientation,
+  BoardVisionEngine,
+  NormalizedPoint,
+  SquareProbabilities,
+  VisionFrameContext,
+} from '../types/index.ts';
+import {
+  fitBoardFromSquareCenters,
+  isConvexQuad,
+  rotateCorners180,
+  type BoardFitOptions,
+  type BoardFitResult,
+} from './homography.ts';
+import {
+  WakeOnMotionGate,
+  type ImageDataLike,
+  type WakeOnMotionConfig,
+  type WakeOnMotionStats,
+} from './wakeOnMotion.ts';
+
+/** Verified pinned MIT-licensed ChessCam MobileNetV4-320 v5 FP16 LiteRT artifact (#11). */
+export const CHESSCAM_MODEL_V5_URL =
+  'https://huggingface.co/PBatch23888/chesscam-mobilenetv4/resolve/32f77664af84a98363d0b6e9988ebb3535fe59c2/chesscam-mobilenetv4-320-v5-cal-fp16.tflite';
+
+export const CHESSCAM_MODEL_V5_SHA256 =
+  '3cff3a3fb69d2143551b17987d9cfbed1716346e3dc3cbd4973644010e9adf3d';
+
+export const CHESSCAM_MODEL_V5_SIZE_BYTES = 21_784_640;
+
+/** Same-origin directory holding @litertjs/core@2.6.0 WASM + JS pthread assets. */
+export const DEFAULT_LITERT_WASM_PATH = '/litert/2.6.0/';
+
+export const NEURAL_INPUT_SIZE = 320;
+const EXPECTED_PROBS_LEN = 64 * 13; // 832
+const EXPECTED_POSITIONS_LEN = 64 * 3; // 192
+const EXPECTED_CENTROIDS_LEN = 64 * 2; // 128
+
+const CACHE_NAME = 'otb-chess-cam-models-v1';
+const IDB_NAME = 'otb-chess-cam-models';
+const IDB_STORE = 'weights';
+
+export type NeuralLoadStage =
+  | 'idle'
+  | 'checking-cache'
+  | 'downloading'
+  | 'loading-wasm'
+  | 'compiling'
+  | 'ready'
+  | 'error';
+
+export interface NeuralDownloadProgress {
+  stage: NeuralLoadStage;
+  loadedBytes: number;
+  totalBytes: number;
+  /** 0..100 */
+  percent: number;
+  message: string;
+  cached: boolean;
+  threaded: boolean;
+}
+
+export interface ParsedNeuralOutputs {
+  probs: SquareProbabilities;
+  positions: Float32Array | null;
+  centroids: Float32Array | null;
+}
+
+export interface NeuralInferenceRunner {
+  init(onProgress?: (progress: NeuralDownloadProgress) => void): Promise<{ threaded: boolean }>;
+  run(inputRgba320: Uint8Array): Promise<Float32Array[]>;
+  dispose(): Promise<void> | void;
+}
+
+export interface NeuralWasmEngineOptions {
+  /** Override model URL (defaults to pinned MIT chesscam-mobilenetv4-320-v5-cal-fp16.tflite). */
+  modelUrl?: string;
+  /** Same-origin path to @litertjs/core@2.6.0 WASM assets. Default: '/litert/2.6.0/'. */
+  wasmBasePath?: string;
+  /** Initial board orientation lock ('white' | 'black' at bottom of frame). Default: 'white'. */
+  orientation?: BoardOrientation;
+  /** Enforce orientation against 180-degree symmetric-endgame flips. Default: true. */
+  lockOrientation?: boolean;
+  /** Initial manual 4-corner fallback [a8, h8, h1, a1] in normalized [0..1] coords. */
+  corners?: BoardCorners | null;
+  /** Padding around known corners when loosely cropping input to 320x320. Default: 0.14. */
+  cropPadding?: number;
+  /** Wake-on-Motion stillness gate tuning. */
+  wakeOnMotion?: Partial<WakeOnMotionConfig>;
+  /** IRLS square-center homography fit tuning. */
+  boardFit?: BoardFitOptions;
+  /** Progress listener invoked during model cache check, download, WASM init, and compile. */
+  onProgress?: (progress: NeuralDownloadProgress) => void;
+  /** Optional custom runner for dependency injection in tests or Web Worker wrappers. */
+  runner?: NeuralInferenceRunner;
+}
+
+export interface NeuralTelemetry {
+  wakeOnMotion: WakeOnMotionStats;
+  lastFit: BoardFitResult | null;
+  loadProgress: NeuralDownloadProgress;
+  threaded: boolean;
+  orientation: BoardOrientation;
+  usingCropFallback: boolean;
+}
+
+interface CropRect {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+}
+
+function clamp01(v: number): number {
+  return v < 0 ? 0 : v > 1 ? 1 : v;
+}
+
+/**
+ * Resize an RGBA frame (or normalized sub-crop) directly to 320x320 uint8 NHWC RGBA
+ * using bilinear interpolation. No pixel normalization is applied because
+ * RGBANormalize is baked into the chesscam-mobilenetv4 .tflite graph (#11).
+ */
+export function resizeRgbaTo320(
+  imageData: ImageDataLike,
+  crop?: CropRect | null,
+  targetSize = NEURAL_INPUT_SIZE
+): Uint8Array {
+  const { data: src, width, height } = imageData;
+  const dst = new Uint8Array(targetSize * targetSize * 4);
+  if (width <= 0 || height <= 0 || src.length < width * height * 4) {
+    return dst;
+  }
+
+  const x0 = crop ? clamp01(crop.x0) * width : 0;
+  const y0 = crop ? clamp01(crop.y0) * height : 0;
+  const x1 = crop ? clamp01(crop.x1) * width : width;
+  const y1 = crop ? clamp01(crop.y1) * height : height;
+  const cropW = Math.max(1, x1 - x0);
+  const cropH = Math.max(1, y1 - y0);
+  const maxX = width - 1;
+  const maxY = height - 1;
+
+  let outIdx = 0;
+  for (let y = 0; y < targetSize; y++) {
+    const sy = y0 + ((y + 0.5) / targetSize) * cropH - 0.5;
+    const cy = sy < 0 ? 0 : sy > maxY ? maxY : sy;
+    const iy0 = Math.floor(cy);
+    const iy1 = iy0 < maxY ? iy0 + 1 : maxY;
+    const fy = cy - iy0;
+
+    for (let x = 0; x < targetSize; x++) {
+      const sx = x0 + ((x + 0.5) / targetSize) * cropW - 0.5;
+      const cx = sx < 0 ? 0 : sx > maxX ? maxX : sx;
+      const ix0 = Math.floor(cx);
+      const ix1 = ix0 < maxX ? ix0 + 1 : maxX;
+      const fx = cx - ix0;
+
+      const w00 = (1 - fx) * (1 - fy);
+      const w10 = fx * (1 - fy);
+      const w01 = (1 - fx) * fy;
+      const w11 = fx * fy;
+
+      const p00 = (iy0 * width + ix0) * 4;
+      const p10 = (iy0 * width + ix1) * 4;
+      const p01 = (iy1 * width + ix0) * 4;
+      const p11 = (iy1 * width + ix1) * 4;
+
+      dst[outIdx] = Math.round(
+        w00 * src[p00] + w10 * src[p10] + w01 * src[p01] + w11 * src[p11]
+      );
+      dst[outIdx + 1] = Math.round(
+        w00 * src[p00 + 1] + w10 * src[p10 + 1] + w01 * src[p01 + 1] + w11 * src[p11 + 1]
+      );
+      dst[outIdx + 2] = Math.round(
+        w00 * src[p00 + 2] + w10 * src[p10 + 2] + w01 * src[p01 + 2] + w11 * src[p11 + 2]
+      );
+      dst[outIdx + 3] = 255;
+      outIdx += 4;
+    }
+  }
+  return dst;
+}
+
+/**
+ * Select model output tensors strictly by flat length (NEVER by tensor index, per #11):
+ * - 832 -> probs (64x13 calibrated softmax probabilities, FEN order a8..h1)
+ * - 192 -> positions (64x3 [x, y, sigma] in [0, 1])
+ * - 128 -> centroids (64x2 attention [x, y] in [0, 1])
+ */
+export function parseModelOutputs(
+  tensors: readonly (Float32Array | readonly number[])[]
+): ParsedNeuralOutputs {
+  let rawProbs: Float32Array | readonly number[] | null = null;
+  let positions: Float32Array | null = null;
+  let centroids: Float32Array | null = null;
+
+  for (const t of tensors) {
+    if (t.length === EXPECTED_PROBS_LEN) {
+      rawProbs = t;
+    } else if (t.length === EXPECTED_POSITIONS_LEN) {
+      positions = t instanceof Float32Array ? t : Float32Array.from(t);
+    } else if (t.length === EXPECTED_CENTROIDS_LEN) {
+      centroids = t instanceof Float32Array ? t : Float32Array.from(t);
+    }
+  }
+
+  if (!rawProbs) {
+    throw new Error(
+      `Expected probs output tensor of flat length ${EXPECTED_PROBS_LEN}; received lengths [${tensors
+        .map((t) => t.length)
+        .join(', ')}]`
+    );
+  }
+
+  const probs: SquareProbabilities = new Array(64);
+  for (let sq = 0; sq < 64; sq++) {
+    const row = new Array<number>(13);
+    const base = sq * 13;
+    let sum = 0;
+    for (let c = 0; c < 13; c++) {
+      const v = Math.max(0, Number(rawProbs[base + c]) || 0);
+      row[c] = v;
+      sum += v;
+    }
+    if (sum > 1e-6 && Math.abs(sum - 1) > 1e-3) {
+      for (let c = 0; c < 13; c++) row[c] /= sum;
+    }
+    probs[sq] = row;
+  }
+
+  return { probs, positions, centroids };
+}
+
+/**
+ * Check if the model's predicted rank-8 vs rank-1 vertical axis is inverted relative to
+ * the locked player orientation ('white' => rank 8 nearer top; 'black' => rank 8 nearer bottom).
+ * If inverted, flips the 64 squares by 180 degrees and rotates corners accordingly.
+ */
+export function enforceBoardOrientation(
+  probs: SquareProbabilities,
+  positions: Float32Array | null,
+  centroids: Float32Array | null,
+  corners: BoardCorners | null,
+  orientation: BoardOrientation
+): { probs: SquareProbabilities; corners: BoardCorners | null; flipped180: boolean } {
+  let rank8Y = 0;
+  let rank1Y = 0;
+  let count = 0;
+
+  if (positions && positions.length >= EXPECTED_POSITIONS_LEN) {
+    for (let f = 0; f < 8; f++) {
+      const y8 = positions[f * 3 + 1];
+      const y1 = positions[(56 + f) * 3 + 1];
+      if (Number.isFinite(y8) && Number.isFinite(y1)) {
+        rank8Y += y8;
+        rank1Y += y1;
+        count++;
+      }
+    }
+  } else if (centroids && centroids.length >= EXPECTED_CENTROIDS_LEN) {
+    for (let f = 0; f < 8; f++) {
+      const y8 = centroids[f * 2 + 1];
+      const y1 = centroids[(56 + f) * 2 + 1];
+      if (Number.isFinite(y8) && Number.isFinite(y1)) {
+        rank8Y += y8;
+        rank1Y += y1;
+        count++;
+      }
+    }
+  }
+
+  if (count < 4) {
+    return { probs, corners, flipped180: false };
+  }
+
+  rank8Y /= count;
+  rank1Y /= count;
+  const dy = rank1Y - rank8Y; // positive when rank 8 is above rank 1 in the image
+
+  // Only flip when vertical separation is unambiguous (ignore side-on edge case where |dy| < 0.06)
+  const shouldFlip =
+    (orientation === 'white' && dy < -0.06) || (orientation === 'black' && dy > 0.06);
+
+  if (!shouldFlip) {
+    return { probs, corners, flipped180: false };
+  }
+
+  const flippedProbs: SquareProbabilities = new Array(64);
+  for (let i = 0; i < 64; i++) {
+    flippedProbs[i] = probs[63 - i];
+  }
+  const flippedCorners = corners ? rotateCorners180(corners) : null;
+  return { probs: flippedProbs, corners: flippedCorners, flipped180: true };
+}
+
+/* ============================================================================
+ * Browser Model Caching (Cache Storage + IndexedDB fallback)
+ * ========================================================================== */
+
+function openModelIdb(): Promise<IDBDatabase | null> {
+  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+  return new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(IDB_STORE)) {
+          db.createObjectStore(IDB_STORE);
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function readFromIdb(key: string): Promise<Uint8Array | null> {
+  const db = await openModelIdb();
+  if (!db) return null;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, 'readonly');
+      const req = tx.objectStore(IDB_STORE).get(key);
+      req.onsuccess = () => {
+        const val = req.result;
+        db.close();
+        if (val instanceof ArrayBuffer) resolve(new Uint8Array(val));
+        else if (val instanceof Uint8Array) resolve(val);
+        else resolve(null);
+      };
+      req.onerror = () => {
+        db.close();
+        resolve(null);
+      };
+    } catch {
+      db.close();
+      resolve(null);
+    }
+  });
+}
+
+async function writeToIdb(key: string, bytes: Uint8Array): Promise<void> {
+  const db = await openModelIdb();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, 'readwrite');
+      // Copy into plain ArrayBuffer for broad Safari IDB compatibility
+      const copy = new Uint8Array(bytes.byteLength);
+      copy.set(bytes);
+      tx.objectStore(IDB_STORE).put(copy.buffer, key);
+      tx.oncomplete = () => {
+        db.close();
+        resolve();
+      };
+      tx.onerror = () => {
+        db.close();
+        resolve();
+      };
+    } catch {
+      db.close();
+      resolve();
+    }
+  });
+}
+
+async function readCachedModelBytes(url: string): Promise<Uint8Array | null> {
+  if (typeof caches !== 'undefined') {
+    try {
+      const cache = await caches.open(CACHE_NAME);
+      const match = await cache.match(url);
+      if (match && match.ok) {
+        return new Uint8Array(await match.arrayBuffer());
+      }
+    } catch {
+      // Fall through to IndexedDB
+    }
+  }
+  return readFromIdb(url);
+}
+
+async function writeCachedModelBytes(url: string, bytes: Uint8Array): Promise<void> {
+  let storedInCacheApi = false;
+  if (typeof caches !== 'undefined') {
+    try {
+      const cache = await caches.open(CACHE_NAME);
+      const copy = new Uint8Array(bytes.byteLength);
+      copy.set(bytes);
+      await cache.put(
+        url,
+        new Response(copy.buffer, {
+          headers: {
+            'Content-Type': 'application/octet-stream',
+            'Content-Length': String(bytes.byteLength),
+          },
+        })
+      );
+      storedInCacheApi = true;
+    } catch {
+      // Fall back to IndexedDB
+    }
+  }
+  if (!storedInCacheApi) {
+    await writeToIdb(url, bytes);
+  }
+}
+
+export async function clearNeuralModelCache(url = CHESSCAM_MODEL_V5_URL): Promise<void> {
+  if (typeof caches !== 'undefined') {
+    try {
+      const cache = await caches.open(CACHE_NAME);
+      await cache.delete(url);
+    } catch {
+      // Ignore cache delete failures
+    }
+  }
+  const db = await openModelIdb();
+  if (db) {
+    await new Promise<void>((resolve) => {
+      try {
+        const tx = db.transaction(IDB_STORE, 'readwrite');
+        tx.objectStore(IDB_STORE).delete(url);
+        tx.oncomplete = () => {
+          db.close();
+          resolve();
+        };
+        tx.onerror = () => {
+          db.close();
+          resolve();
+        };
+      } catch {
+        db.close();
+        resolve();
+      }
+    });
+  }
+}
+
+async function fetchModelBytesWithProgress(
+  url: string,
+  onProgress?: (loadedBytes: number, totalBytes: number) => void
+): Promise<Uint8Array> {
+  const response = await fetch(url, { mode: 'cors' });
+  if (!response.ok) {
+    throw new Error(`Failed to fetch neural model (${response.status} ${response.statusText})`);
+  }
+
+  const headerTotal = Number(response.headers.get('content-length') ?? '0');
+  const totalBytes = headerTotal > 0 ? headerTotal : CHESSCAM_MODEL_V5_SIZE_BYTES;
+
+  if (!response.body) {
+    const buf = new Uint8Array(await response.arrayBuffer());
+    onProgress?.(buf.byteLength, buf.byteLength);
+    return buf;
+  }
+
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let loaded = 0;
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value) {
+      chunks.push(value);
+      loaded += value.byteLength;
+      onProgress?.(loaded, Math.max(totalBytes, loaded));
+    }
+  }
+
+  const combined = new Uint8Array(loaded);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return combined;
+}
+
+/* ============================================================================
+ * Default LiteRT.js 2.6.0 WASM Runner
+ * ========================================================================== */
+
+class LiteRtWasmRunner implements NeuralInferenceRunner {
+  private readonly modelUrl: string;
+  private readonly wasmBasePath: string;
+  private compiledModel: import('@litertjs/core').CompiledModel | null = null;
+  private litertModule: typeof import('@litertjs/core') | null = null;
+  private threaded = false;
+
+  constructor(modelUrl: string, wasmBasePath: string) {
+    this.modelUrl = modelUrl;
+    this.wasmBasePath = wasmBasePath.endsWith('/') ? wasmBasePath : `${wasmBasePath}/`;
+  }
+
+  async init(
+    onProgress?: (progress: NeuralDownloadProgress) => void
+  ): Promise<{ threaded: boolean }> {
+    const emit = (p: NeuralDownloadProgress) => onProgress?.(p);
+
+    emit({
+      stage: 'checking-cache',
+      loadedBytes: 0,
+      totalBytes: CHESSCAM_MODEL_V5_SIZE_BYTES,
+      percent: 0,
+      message: 'Checking local cache for MobileNetV4 weights…',
+      cached: false,
+      threaded: false,
+    });
+
+    let modelBytes = await readCachedModelBytes(this.modelUrl);
+    let cached = Boolean(modelBytes);
+
+    if (!modelBytes) {
+      emit({
+        stage: 'downloading',
+        loadedBytes: 0,
+        totalBytes: CHESSCAM_MODEL_V5_SIZE_BYTES,
+        percent: 0,
+        message: 'Downloading MobileNetV4-320 FP16 (21.8 MB)…',
+        cached: false,
+        threaded: false,
+      });
+
+      modelBytes = await fetchModelBytesWithProgress(this.modelUrl, (loaded, total) => {
+        const pct = total > 0 ? Math.min(99, Math.round((loaded / total) * 100)) : 0;
+        emit({
+          stage: 'downloading',
+          loadedBytes: loaded,
+          totalBytes: total,
+          percent: pct,
+          message: `Downloading MobileNetV4-320 FP16 (${(loaded / 1_048_576).toFixed(1)} / ${(
+            total / 1_048_576
+          ).toFixed(1)} MB)…`,
+          cached: false,
+          threaded: false,
+        });
+      });
+
+      await writeCachedModelBytes(this.modelUrl, modelBytes);
+      cached = false;
+    }
+
+    const canUseThreads =
+      typeof globalThis !== 'undefined' &&
+      Boolean((globalThis as { crossOriginIsolated?: boolean }).crossOriginIsolated) &&
+      typeof SharedArrayBuffer !== 'undefined';
+
+    emit({
+      stage: 'loading-wasm',
+      loadedBytes: modelBytes.byteLength,
+      totalBytes: modelBytes.byteLength,
+      percent: 100,
+      message: canUseThreads
+        ? 'Initializing LiteRT.js WASM (multi-threaded)…'
+        : 'Initializing LiteRT.js WASM (single-threaded fallback)…',
+      cached,
+      threaded: canUseThreads,
+    });
+
+    const litert = await import('@litertjs/core');
+    this.litertModule = litert;
+
+    const existingPromise = litert.getGlobalLiteRtPromise();
+    if (!existingPromise) {
+      if (canUseThreads) {
+        try {
+          await litert.loadLiteRt(this.wasmBasePath, { threads: true });
+          this.threaded = true;
+        } catch {
+          // Automatic single-threaded fallback if pthreads/COOP/COEP fail
+          await litert.loadLiteRt(this.wasmBasePath, { threads: false });
+          this.threaded = false;
+        }
+      } else {
+        await litert.loadLiteRt(this.wasmBasePath, { threads: false });
+        this.threaded = false;
+      }
+    } else {
+      await existingPromise;
+      this.threaded = canUseThreads;
+    }
+
+    emit({
+      stage: 'compiling',
+      loadedBytes: modelBytes.byteLength,
+      totalBytes: modelBytes.byteLength,
+      percent: 100,
+      message: 'Compiling MobileNetV4 LiteRT model…',
+      cached,
+      threaded: this.threaded,
+    });
+
+    this.compiledModel = await litert.loadAndCompile(modelBytes, { accelerator: 'wasm' });
+
+    emit({
+      stage: 'ready',
+      loadedBytes: modelBytes.byteLength,
+      totalBytes: modelBytes.byteLength,
+      percent: 100,
+      message: this.threaded
+        ? 'Neural engine ready (LiteRT WASM multi-threaded).'
+        : 'Neural engine ready (LiteRT WASM single-threaded).',
+      cached,
+      threaded: this.threaded,
+    });
+
+    return { threaded: this.threaded };
+  }
+
+  async run(inputRgba320: Uint8Array): Promise<Float32Array[]> {
+    if (!this.compiledModel || !this.litertModule) {
+      throw new Error('LiteRT model not initialized; call init() first');
+    }
+    const { Tensor } = this.litertModule;
+    const inputTensor = new Tensor(inputRgba320, [1, NEURAL_INPUT_SIZE, NEURAL_INPUT_SIZE, 4]);
+    let outputTensors: import('@litertjs/core').Tensor[] = [];
+    try {
+      outputTensors = await this.compiledModel.run(inputTensor);
+      return outputTensors.map((t) => {
+        const arr = t.toTypedArray();
+        if (arr instanceof Float32Array) {
+          return new Float32Array(arr);
+        }
+        const out = new Float32Array(arr.length);
+        for (let i = 0; i < arr.length; i++) {
+          out[i] = Number(arr[i]);
+        }
+        return out;
+      });
+    } finally {
+      inputTensor.delete();
+      for (const out of outputTensors) {
+        out.delete();
+      }
+    }
+  }
+
+  dispose(): void {
+    if (this.compiledModel && !this.compiledModel.deleted) {
+      this.compiledModel.delete();
+    }
+    this.compiledModel = null;
+  }
+}
+
+/* ============================================================================
+ * NeuralWasmEngine
+ * ========================================================================== */
+
+/**
+ * On-device neural square-query engine running MIT-licensed `chesscam-mobilenetv4-320-v5-cal-fp16.tflite`
+ * via `@litertjs/core@2.6.0` WASM with:
+ * - Same-origin `/litert/2.6.0/` WASM assets & automatic single-threaded fallback
+ * - Local Cache Storage / IndexedDB caching with streaming download progress
+ * - Wake-on-Motion stillness gate (skips ~85-90% of static frames, returning cached probs)
+ * - Strict output tensor selection by flat length (`832 -> probs`, `192 -> positions`, `128 -> centroids`)
+ * - IRLS square-center homography auto-corner detection (`inliers >= 40`, `medianSigma <= 0.6`)
+ * - Orientation lock (`white` / `black` bottom) + loose 4-corner crop fallback
+ */
+export class NeuralWasmEngine implements BoardVisionEngine {
+  readonly id = 'neural-wasm';
+  readonly name = 'Browser Neural (MobileNetV4 LiteRT)';
+  readonly description =
+    'On-device MobileNetV4-320 FP16 square-query model via LiteRT.js WASM (21.8 MB MIT weights, cached locally).';
+  readonly mode = 'probabilistic' as const;
+
+  private readonly modelUrl: string;
+  private readonly wasmBasePath: string;
+  private readonly cropPadding: number;
+  private readonly lockOrientation: boolean;
+  private readonly boardFitOptions: BoardFitOptions;
+  private readonly wakeOnMotion: WakeOnMotionGate;
+  private readonly runner: NeuralInferenceRunner;
+  private readonly progressListeners = new Set<(progress: NeuralDownloadProgress) => void>();
+
+  private ready = false;
+  private initPromise: Promise<void> | null = null;
+  private threaded = false;
+  private orientation: BoardOrientation;
+  private manualCorners: BoardCorners | null;
+  private lastDetectedCorners: BoardCorners | null = null;
+  private lastProbs: SquareProbabilities | null = null;
+  private lastConfidence = 0;
+  private lastFit: BoardFitResult | null = null;
+  private consecutiveCropMisses = 0;
+
+  private loadProgress: NeuralDownloadProgress = {
+    stage: 'idle',
+    loadedBytes: 0,
+    totalBytes: CHESSCAM_MODEL_V5_SIZE_BYTES,
+    percent: 0,
+    message: 'Not loaded',
+    cached: false,
+    threaded: false,
+  };
+
+  constructor(options?: NeuralWasmEngineOptions) {
+    this.modelUrl = options?.modelUrl ?? CHESSCAM_MODEL_V5_URL;
+    this.wasmBasePath = options?.wasmBasePath ?? DEFAULT_LITERT_WASM_PATH;
+    this.orientation = options?.orientation ?? 'white';
+    this.lockOrientation = options?.lockOrientation ?? true;
+    this.manualCorners = options?.corners ?? null;
+    this.cropPadding = options?.cropPadding ?? 0.14;
+    this.boardFitOptions = options?.boardFit ?? {};
+    this.wakeOnMotion = new WakeOnMotionGate(options?.wakeOnMotion);
+    this.runner = options?.runner ?? new LiteRtWasmRunner(this.modelUrl, this.wasmBasePath);
+    if (options?.onProgress) {
+      this.progressListeners.add(options.onProgress);
+    }
+  }
+
+  onProgress(cb: (progress: NeuralDownloadProgress) => void): () => void {
+    this.progressListeners.add(cb);
+    cb(this.loadProgress);
+    return () => {
+      this.progressListeners.delete(cb);
+    };
+  }
+
+  private emitProgress(progress: NeuralDownloadProgress): void {
+    this.loadProgress = progress;
+    for (const cb of this.progressListeners) {
+      cb(progress);
+    }
+  }
+
+  async init(): Promise<void> {
+    if (this.ready) return;
+    if (this.initPromise) return this.initPromise;
+
+    this.initPromise = (async () => {
+      try {
+        const { threaded } = await this.runner.init((p) => this.emitProgress(p));
+        this.threaded = threaded;
+        this.ready = true;
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        this.emitProgress({
+          ...this.loadProgress,
+          stage: 'error',
+          message,
+        });
+        this.initPromise = null;
+        throw err;
+      }
+    })();
+
+    return this.initPromise;
+  }
+
+  async dispose(): Promise<void> {
+    this.ready = false;
+    this.initPromise = null;
+    this.lastProbs = null;
+    this.lastFit = null;
+    this.lastDetectedCorners = null;
+    this.wakeOnMotion.reset();
+    await this.runner.dispose();
+  }
+
+  isReady(): boolean {
+    return this.ready;
+  }
+
+  setCorners(corners: BoardCorners): void {
+    if (!isConvexQuad(corners)) {
+      throw new Error('Invalid board corners: quadrilateral must be convex');
+    }
+    this.manualCorners = corners;
+    this.consecutiveCropMisses = 0;
+    this.wakeOnMotion.forceNextInference();
+  }
+
+  clearManualCorners(): void {
+    this.manualCorners = null;
+    this.wakeOnMotion.forceNextInference();
+  }
+
+  setOrientation(orientation: BoardOrientation): void {
+    if (this.orientation !== orientation) {
+      this.orientation = orientation;
+      this.wakeOnMotion.forceNextInference();
+    }
+  }
+
+  getOrientation(): BoardOrientation {
+    return this.orientation;
+  }
+
+  getLoadProgress(): NeuralDownloadProgress {
+    return { ...this.loadProgress };
+  }
+
+  getWakeOnMotionStats(): WakeOnMotionStats {
+    return this.wakeOnMotion.getStats();
+  }
+
+  getTelemetry(): NeuralTelemetry {
+    return {
+      wakeOnMotion: this.wakeOnMotion.getStats(),
+      lastFit: this.lastFit,
+      loadProgress: this.getLoadProgress(),
+      threaded: this.threaded,
+      orientation: this.orientation,
+      usingCropFallback: this.manualCorners !== null,
+    };
+  }
+
+  private computeLooseCrop(corners: BoardCorners | null): CropRect | null {
+    if (!corners || !isConvexQuad(corners)) return null;
+    let minX = 1;
+    let minY = 1;
+    let maxX = 0;
+    let maxY = 0;
+    for (const [x, y] of corners) {
+      if (x < minX) minX = x;
+      if (y < minY) minY = y;
+      if (x > maxX) maxX = x;
+      if (y > maxY) maxY = y;
+    }
+    const w = maxX - minX;
+    const h = maxY - minY;
+    if (w < 0.12 || h < 0.12) return null;
+    const padX = Math.max(this.cropPadding * w, 0.04);
+    const padY = Math.max(this.cropPadding * h, 0.04);
+    const rect: CropRect = {
+      x0: clamp01(minX - padX),
+      y0: clamp01(minY - padY),
+      x1: clamp01(maxX + padX),
+      y1: clamp01(maxY + padY),
+    };
+    // If loose crop is nearly the whole frame, skip cropping overhead
+    if (rect.x0 <= 0.02 && rect.y0 <= 0.02 && rect.x1 >= 0.98 && rect.y1 >= 0.98) {
+      return null;
+    }
+    return rect;
+  }
+
+  private mapCropCornersToFullFrame(corners: BoardCorners, crop: CropRect | null): BoardCorners {
+    if (!crop) return corners;
+    const cw = crop.x1 - crop.x0;
+    const ch = crop.y1 - crop.y0;
+    return corners.map(
+      ([x, y]) => [crop.x0 + x * cw, crop.y0 + y * ch] as NormalizedPoint
+    ) as BoardCorners;
+  }
+
+  async processFrame(imageData: ImageData, ctx: VisionFrameContext): Promise<BoardObservation> {
+    return this.processFrameLike(imageData, ctx);
+  }
+
+  /** Accepts either browser ImageData or plain ImageDataLike. */
+  async processFrameLike(
+    imageData: ImageDataLike,
+    ctx: VisionFrameContext
+  ): Promise<BoardObservation> {
+    const start = performance.now();
+    if (!this.ready) {
+      await this.init();
+    }
+
+    const activeOrientation: BoardOrientation =
+      this.orientation ?? (ctx.playerColor === 'b' ? 'black' : 'white');
+    const roiCorners = ctx.corners ?? this.manualCorners ?? this.lastDetectedCorners;
+
+    // 1. Cheap Wake-on-Motion stillness gate
+    const gate = this.wakeOnMotion.evaluate(imageData, ctx.timestamp, roiCorners);
+
+    if (gate.isHandPresent) {
+      return {
+        timestamp: ctx.timestamp,
+        isHandPresent: true,
+        motionScore: gate.motionScore,
+        probs: null,
+        detectedCorners: this.lastDetectedCorners,
+        confidence: 0,
+        latencyMs: performance.now() - start,
+        engineId: this.id,
+      };
+    }
+
+    // 2. Skip neural compute when board is static and we already have cached probs
+    if (!gate.shouldRunInference && this.lastProbs) {
+      return {
+        timestamp: ctx.timestamp,
+        isHandPresent: false,
+        motionScore: gate.motionScore,
+        probs: this.lastProbs,
+        detectedCorners: this.lastDetectedCorners,
+        confidence: this.lastConfidence,
+        latencyMs: performance.now() - start,
+        engineId: this.id,
+      };
+    }
+
+    // 3. Prepare 320x320 uint8 RGBA tensor (using loose corner crop if locked & healthy)
+    const cropSource =
+      this.consecutiveCropMisses >= 2 ? null : ctx.corners ?? this.manualCorners ?? this.lastDetectedCorners;
+    const crop = this.computeLooseCrop(cropSource);
+    const inputRgba = resizeRgbaTo320(imageData, crop, NEURAL_INPUT_SIZE);
+
+    // 4. Execute neural inference & select outputs strictly by flat length
+    const rawOutputs = await this.runner.run(inputRgba);
+    const parsed = parseModelOutputs(rawOutputs);
+
+    // 5. Fit board outer corners via IRLS square-center homography
+    let detectedCorners: BoardCorners | null = null;
+    if (parsed.positions) {
+      const fit = fitBoardFromSquareCenters(parsed.positions, this.boardFitOptions);
+      this.lastFit = fit;
+      if (fit.valid && fit.corners) {
+        detectedCorners = this.mapCropCornersToFullFrame(fit.corners, crop);
+        this.consecutiveCropMisses = 0;
+      } else if (crop) {
+        this.consecutiveCropMisses++;
+      }
+    }
+
+    // 6. Enforce locked orientation (prevents 180-degree symmetric-endgame flips)
+    let probs = parsed.probs;
+    if (this.lockOrientation) {
+      const oriented = enforceBoardOrientation(
+        probs,
+        parsed.positions,
+        parsed.centroids,
+        detectedCorners,
+        activeOrientation
+      );
+      probs = oriented.probs;
+      detectedCorners = oriented.corners;
+    }
+
+    if (detectedCorners) {
+      const firstLock = this.lastDetectedCorners === null && this.manualCorners === null;
+      this.lastDetectedCorners = detectedCorners;
+      if (firstLock) {
+        this.wakeOnMotion.updateBaseline(imageData, detectedCorners);
+      }
+    }
+
+    // Compute overall confidence from mean max-class probability & board fit inlier ratio
+    let maxProbSum = 0;
+    for (let sq = 0; sq < 64; sq++) {
+      let bestP = 0;
+      const row = probs[sq];
+      for (let c = 0; c < 13; c++) {
+        if (row[c] > bestP) bestP = row[c];
+      }
+      maxProbSum += bestP;
+    }
+    const meanMaxProb = maxProbSum / 64;
+    const fitBoost = this.lastFit?.valid ? 0.5 + 0.5 * (this.lastFit.inliers / 64) : 0.85;
+    const confidence = clamp01(meanMaxProb * fitBoost);
+
+    this.lastProbs = probs;
+    this.lastConfidence = confidence;
+
+    return {
+      timestamp: ctx.timestamp,
+      isHandPresent: false,
+      motionScore: gate.motionScore,
+      probs,
+      detectedCorners: detectedCorners ?? this.manualCorners ?? this.lastDetectedCorners,
+      confidence,
+      latencyMs: performance.now() - start,
+      engineId: this.id,
+    };
+  }
+}

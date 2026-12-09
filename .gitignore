@@ -1,0 +1,33 @@
+# Dependencies
+node_modules/
+
+# Build & bundler outputs
+dist/
+.vite/
+*.tsbuildinfo
+
+# Generated LiteRT WASM assets (copied from node_modules/@litertjs/core via postinstall)
+public/litert/
+
+# Optional Python CV server
+server/.venv/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+server/models/*.onnx
+server/models/*.tflite
+server/models/*.pt
+
+# Firebase Hosting CLI
+.firebase/
+firebase-debug.log*
+ui-debug.log*
+
+# Environment & secrets
+.env
+.env.local
+.env.*.local
+
+# OS & editor junk
+.DS_Store
+Thumbs.db

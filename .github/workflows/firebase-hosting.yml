@@ -1,0 +1,80 @@
+name: Build, Test, and Deploy to Firebase Hosting
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  checks: write
+  pull-requests: write
+
+jobs:
+  build_test_and_deploy:
+    name: Build, Test & Firebase Hosting
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies (runs postinstall copy:litert)
+        run: npm ci
+
+      - name: Verify LiteRT WASM assets exist
+        run: |
+          ls -lh public/litert/2.6.0/
+          test -f public/litert/2.6.0/litert_wasm_internal.wasm
+          test -f public/litert/2.6.0/litert_wasm_threaded_internal.wasm
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Run unit & integration tests
+        run: npm test
+
+      - name: Build production PWA bundle
+        run: |
+          npm run build
+          test -f dist/index.html
+          test -f dist/sw.js
+          test -f dist/litert/2.6.0/litert_wasm_internal.wasm
+
+      - name: Check Firebase deployment configuration
+        id: firebase-config
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          FIREBASE_PROJECT_ID: ${{ vars.FIREBASE_PROJECT_ID }}
+        run: |
+          if [ -n "$FIREBASE_SERVICE_ACCOUNT" ] && [ -n "$FIREBASE_PROJECT_ID" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping Firebase Hosting deploy: set repository variable FIREBASE_PROJECT_ID and secret FIREBASE_SERVICE_ACCOUNT to enable."
+          fi
+
+      - name: Deploy to Firebase Hosting (live)
+        if: steps.firebase-config.outputs.configured == 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        uses: FirebaseExtended/action-hosting-deploy@v0
+        with:
+          repoToken: ${{ secrets.GITHUB_TOKEN }}
+          firebaseServiceAccount: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          channelId: live
+          projectId: ${{ vars.FIREBASE_PROJECT_ID }}
+
+      - name: Deploy Firebase Hosting preview channel (PR)
+        if: steps.firebase-config.outputs.configured == 'true' && github.event_name == 'pull_request'
+        uses: FirebaseExtended/action-hosting-deploy@v0
+        with:
+          repoToken: ${{ secrets.GITHUB_TOKEN }}
+          firebaseServiceAccount: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          projectId: ${{ vars.FIREBASE_PROJECT_ID }}

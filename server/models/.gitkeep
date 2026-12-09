@@ -1,0 +1,2 @@
+# Place downloaded .onnx, .tflite, or .pt chess vision weights in this directory.
+# Run `python server/download_models.py --list` to see supported pretrained models.

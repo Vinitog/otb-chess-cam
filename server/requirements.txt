@@ -1,0 +1,20 @@
+# Core FastAPI + WebSocket CV server dependencies (Python 3.12+ manylinux wheels)
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+python-multipart>=0.0.12
+pydantic>=2.9.0
+
+# Classical & neural CV runtimes
+numpy>=1.26.0
+pillow>=10.4.0
+opencv-python-headless>=4.10.0
+onnxruntime>=1.19.0
+
+# Testing
+pytest>=8.3.0
+httpx>=0.27.0
+
+# Optional runtimes (install separately as needed):
+#   ai-edge-litert>=2.0.0   # For MIT chesscam-mobilenetv4 .tflite weights
+#   onnxruntime-gpu>=1.19.0 # Swap for onnxruntime on NVIDIA CUDA machines
+#   ultralytics>=8.3.0      # For custom YOLO .pt models (~2 GB with PyTorch)

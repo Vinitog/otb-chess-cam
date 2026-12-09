@@ -1,0 +1,1194 @@
+import { Chess, type Move } from 'chess.js';
+import {
+  PIECE_CLASSES,
+  PieceClassIndex,
+  type BoardObservation,
+  type FrameEvaluation,
+  type LegalMoveTrackerConfig,
+  type MismatchDiagnostics,
+  type MoveDetail,
+  type OpponentVerificationEvaluation,
+  type OpponentVerificationKind,
+  type PartialCastleInfo,
+  type PieceClassId,
+  type PieceClassLabel,
+  type PieceType,
+  type PlayerColor,
+  type PromotionPiece,
+  type ScoredMoveCandidate,
+  type SquareChangeMap,
+  type SquareDiscrepancy,
+  type SquareIndex,
+  type SquareName,
+  type SquareProbabilities,
+} from '../types/index.ts';
+
+export const STARTING_FEN =
+  'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
+
+const EPS = 1e-6;
+
+const PIECE_NAMES: Record<PieceType, string> = {
+  p: 'Pawn',
+  n: 'Knight',
+  b: 'Bishop',
+  r: 'Rook',
+  q: 'Queen',
+  k: 'King',
+};
+
+const FILES = 'abcdefgh';
+
+export const DEFAULT_TRACKER_CONFIG: LegalMoveTrackerConfig = {
+  stabilityMs: 900,
+  motionThreshold: 0.25,
+  probMinDeltaLL: 2.0,
+  probMinMoveMargin: 1.0,
+  probMinChangedSquareProb: 0.55,
+  probUnchangedMismatchThreshold: 0.75,
+  promotionNonQueenMargin: 0.8,
+  diffSquareThreshold: 0.35,
+  diffNoiseFloor: 0.15,
+  diffMinMatchScore: 0.35,
+  diffMinMoveMargin: 0.12,
+  diffOutSquarePenaltyWeight: 1.35,
+};
+
+/**
+ * Convert algebraic square (e.g. 'a8', 'e4', 'h1') to canonical 0..63 index (0=a8 .. 63=h1).
+ */
+export function squareToIndex(square: SquareName): SquareIndex {
+  const file = square.charCodeAt(0) - 97; // 'a' = 97
+  const rank = Number(square[1]);
+  if (file < 0 || file > 7 || rank < 1 || rank > 8 || Number.isNaN(rank)) {
+    throw new Error(`Invalid square name: "${square}"`);
+  }
+  return (8 - rank) * 8 + file;
+}
+
+/**
+ * Convert canonical 0..63 index (0=a8 .. 63=h1) to algebraic square name.
+ */
+export function indexToSquare(index: SquareIndex): SquareName {
+  if (index < 0 || index > 63 || !Number.isInteger(index)) {
+    throw new Error(`Invalid square index: ${index}`);
+  }
+  const rank = 8 - Math.floor(index / 8);
+  const file = FILES[index % 8];
+  return `${file}${rank}`;
+}
+
+/**
+ * Map a chess.js color + piece type to canonical PieceClassId (1..12).
+ */
+export function pieceToClassId(color: PlayerColor, piece: PieceType): PieceClassId {
+  const offset = color === 'w' ? 1 : 7;
+  switch (piece) {
+    case 'p':
+      return (offset + 0) as PieceClassId;
+    case 'n':
+      return (offset + 1) as PieceClassId;
+    case 'b':
+      return (offset + 2) as PieceClassId;
+    case 'r':
+      return (offset + 3) as PieceClassId;
+    case 'q':
+      return (offset + 4) as PieceClassId;
+    case 'k':
+      return (offset + 5) as PieceClassId;
+  }
+}
+
+export function classIdToLabel(id: PieceClassId): PieceClassLabel {
+  return PIECE_CLASSES[id];
+}
+
+export function classIdToSpokenName(id: PieceClassId): string {
+  if (id === PieceClassIndex.Empty) return 'Empty';
+  const label = PIECE_CLASSES[id];
+  const color = label[0] === 'w' ? 'White' : 'Black';
+  const piece = PIECE_NAMES[label[1].toLowerCase() as PieceType];
+  return `${color} ${piece}`;
+}
+
+const FEN_CHAR_TO_CLASS: Record<string, PieceClassId> = {
+  P: PieceClassIndex.wP,
+  N: PieceClassIndex.wN,
+  B: PieceClassIndex.wB,
+  R: PieceClassIndex.wR,
+  Q: PieceClassIndex.wQ,
+  K: PieceClassIndex.wK,
+  p: PieceClassIndex.bP,
+  n: PieceClassIndex.bN,
+  b: PieceClassIndex.bB,
+  r: PieceClassIndex.bR,
+  q: PieceClassIndex.bQ,
+  k: PieceClassIndex.bK,
+};
+
+/**
+ * Parse the board placement field of a FEN string into a 64-element array of PieceClassId (a8..h1).
+ */
+export function fenToBoardClasses(fen: string): PieceClassId[] {
+  const placement = fen.trim().split(/\s+/)[0];
+  const result: PieceClassId[] = new Array<PieceClassId>(64).fill(PieceClassIndex.Empty);
+  let idx = 0;
+  for (let i = 0; i < placement.length; i++) {
+    const ch = placement[i];
+    if (ch === '/') continue;
+    const digit = Number(ch);
+    if (digit >= 1 && digit <= 8) {
+      idx += digit;
+    } else {
+      const cls = FEN_CHAR_TO_CLASS[ch];
+      if (cls === undefined) {
+        throw new Error(`Invalid FEN character "${ch}" in "${fen}"`);
+      }
+      result[idx++] = cls;
+    }
+  }
+  if (idx !== 64) {
+    throw new Error(`FEN placement did not resolve to 64 squares (got ${idx}): "${fen}"`);
+  }
+  return result;
+}
+
+/**
+ * Get castling square tuples [kingFrom, kingTo, rookFrom, rookTo] if move is a castle.
+ */
+export function getCastlingSquares(move: {
+  color: PlayerColor;
+  flags: string;
+}): [SquareName, SquareName, SquareName, SquareName] | null {
+  const rank = move.color === 'w' ? '1' : '8';
+  if (move.flags.includes('k')) {
+    return [`e${rank}`, `g${rank}`, `h${rank}`, `f${rank}`];
+  }
+  if (move.flags.includes('q')) {
+    return [`e${rank}`, `c${rank}`, `a${rank}`, `d${rank}`];
+  }
+  return null;
+}
+
+/**
+ * Compute canonical indices (0..63) expected to visually change for a legal chess move.
+ * - Normal move / capture: 2 squares [from, to]
+ * - En passant: 3 squares [from, to, capturedPawnSquare]
+ * - Castling: 4 squares [kingFrom, kingTo, rookFrom, rookTo]
+ */
+export function getExpectedChangedSquares(move: {
+  from: SquareName;
+  to: SquareName;
+  color: PlayerColor;
+  flags: string;
+}): SquareIndex[] {
+  const castle = getCastlingSquares(move);
+  if (castle) {
+    return castle.map(squareToIndex);
+  }
+  if (move.flags.includes('e')) {
+    const capturedSq = `${move.to[0]}${move.from[1]}`;
+    return [squareToIndex(move.from), squareToIndex(move.to), squareToIndex(capturedSq)];
+  }
+  return [squareToIndex(move.from), squareToIndex(move.to)];
+}
+
+/**
+ * Format a chess.js verbose Move into natural spoken phrasing.
+ * - `short`: concise readout for PENDING_SEND_READOUT (e.g. "Knight f3", "Bishop takes c6").
+ * - `full`: explicit origin+destination for ANNOUNCE_OPPONENT_MOVE (e.g. "Knight from g8 to f6").
+ */
+export function formatMoveSpoken(move: Move, style: 'short' | 'full'): string {
+  const castle = getCastlingSquares({ color: move.color, flags: move.flags });
+  const isCheckmate = move.san.endsWith('#');
+  const isCheck = !isCheckmate && move.san.endsWith('+');
+  const suffix = isCheckmate ? ', checkmate' : isCheck ? ', check' : '';
+
+  if (castle) {
+    const side = move.flags.includes('k') ? 'kingside' : 'queenside';
+    if (style === 'short') {
+      return `Castles ${side}${suffix}`;
+    }
+    const [kFrom, kTo, rFrom, rTo] = castle;
+    return `Castles ${side}: King from ${kFrom} to ${kTo}, Rook from ${rFrom} to ${rTo}${suffix}`;
+  }
+
+  const pieceName = PIECE_NAMES[move.piece];
+  const isCapture = Boolean(move.captured) || move.flags.includes('c') || move.flags.includes('e');
+  const isEnPassant = move.flags.includes('e');
+  const promoName = move.promotion ? PIECE_NAMES[move.promotion as PromotionPiece] : null;
+
+  if (style === 'short') {
+    let base = isCapture ? `${pieceName} takes ${move.to}` : `${pieceName} ${move.to}`;
+    if (isEnPassant) base += ' en passant';
+    if (promoName) base += ` promotes to ${promoName}`;
+    return `${base}${suffix}`;
+  }
+
+  let base = isCapture
+    ? `${pieceName} from ${move.from} takes ${move.to}`
+    : `${pieceName} from ${move.from} to ${move.to}`;
+  if (isEnPassant) base += ' en passant';
+  if (promoName) base += `, promotes to ${promoName}`;
+  return `${base}${suffix}`;
+}
+
+export function verboseMoveToDetail(move: Move): MoveDetail {
+  const uci = `${move.from}${move.to}${move.promotion ?? ''}`;
+  return {
+    uci,
+    san: move.san,
+    from: move.from,
+    to: move.to,
+    piece: move.piece,
+    color: move.color,
+    captured: move.captured,
+    promotion: move.promotion as PromotionPiece | undefined,
+    flags: move.flags,
+    fenBefore: move.before,
+    fenAfter: move.after,
+    changedSquares: getExpectedChangedSquares({
+      from: move.from,
+      to: move.to,
+      color: move.color,
+      flags: move.flags,
+    }),
+    spokenShort: formatMoveSpoken(move, 'short'),
+    spokenFull: formatMoveSpoken(move, 'full'),
+  };
+}
+
+/**
+ * Enumerate all legal moves from a FEN position with precomputed metadata.
+ */
+export function enumerateLegalMoves(fen: string): MoveDetail[] {
+  const chess = new Chess(fen);
+  const verboseMoves = chess.moves({ verbose: true });
+  return verboseMoves.map(verboseMoveToDetail);
+}
+
+/**
+ * Resolve a UCI move string (e.g. 'e2e4', 'e7e8q') against a FEN position.
+ * Returns null if the move is not legal.
+ */
+export function resolveUciMove(fen: string, uci: string): MoveDetail | null {
+  const normalized = uci.trim().toLowerCase();
+  const moves = enumerateLegalMoves(fen);
+  return moves.find((m) => m.uci === normalized) ?? null;
+}
+
+interface CachedMoveEntry {
+  detail: MoveDetail;
+  afterClasses: PieceClassId[];
+  changedSet: Set<SquareIndex>;
+}
+
+function argmaxClass(vec: readonly number[]): { classId: PieceClassId; prob: number } {
+  let bestIdx = 0;
+  let bestVal = -Infinity;
+  for (let c = 0; c < vec.length; c++) {
+    if (vec[c] > bestVal) {
+      bestVal = vec[c];
+      bestIdx = c;
+    }
+  }
+  return { classId: bestIdx as PieceClassId, prob: bestVal };
+}
+
+function boardLogLikelihood(probs: SquareProbabilities, classes: readonly PieceClassId[]): number {
+  let ll = 0;
+  for (let i = 0; i < 64; i++) {
+    const p = probs[i]?.[classes[i]] ?? EPS;
+    ll += Math.log(Math.max(p, EPS));
+  }
+  return ll;
+}
+
+function findProbDiscrepancies(
+  probs: SquareProbabilities,
+  expectedClasses: readonly PieceClassId[],
+  probThreshold: number,
+  expectedMaxProb = 0.3,
+  skipIndices?: Set<SquareIndex>
+): SquareDiscrepancy[] {
+  const discrepancies: SquareDiscrepancy[] = [];
+  for (let i = 0; i < 64; i++) {
+    if (skipIndices?.has(i)) continue;
+    const vec = probs[i];
+    if (!vec) continue;
+    const expected = expectedClasses[i];
+    const { classId: observed, prob: observedProb } = argmaxClass(vec);
+    const expectedProb = vec[expected] ?? 0;
+    if (observed !== expected && observedProb >= probThreshold && expectedProb < expectedMaxProb) {
+      discrepancies.push({
+        square: indexToSquare(i),
+        index: i,
+        expected: classIdToLabel(expected),
+        observed: classIdToLabel(observed),
+        observedProb,
+      });
+    }
+  }
+  return discrepancies;
+}
+
+function buildProbMismatchHint(
+  discrepancies: SquareDiscrepancy[],
+  expectedMove?: MoveDetail
+): MismatchDiagnostics {
+  const wrongSquares = discrepancies.map((d) => d.square);
+  if (discrepancies.length === 0) {
+    return {
+      hint: expectedMove
+        ? `Board does not match expected move ${expectedMove.spokenFull}.`
+        : 'Board position does not match any legal move.',
+      wrongSquares: [],
+      discrepancies: [],
+      isPartialCastle: false,
+    };
+  }
+
+  const top = discrepancies.slice(0, 3);
+  const parts = top.map((d) => {
+    const expName = classIdToSpokenName(PieceClassIndex[d.expected]);
+    const obsName = d.observed ? classIdToSpokenName(PieceClassIndex[d.observed]) : 'unknown';
+    return `${d.square} (expected ${expName}, saw ${obsName})`;
+  });
+
+  return {
+    hint: `Board mismatch on ${parts.join('; ')}.`,
+    wrongSquares,
+    discrepancies,
+    isPartialCastle: false,
+  };
+}
+
+function buildPartialCastleInfo(
+  move: MoveDetail,
+  movedPart: 'king' | 'rook'
+): PartialCastleInfo {
+  const castle = getCastlingSquares({ color: move.color, flags: move.flags })!;
+  const [kFrom, kTo, rFrom, rTo] = castle;
+  const colorName = move.color === 'w' ? 'White' : 'Black';
+
+  if (movedPart === 'king') {
+    return {
+      move,
+      movedPart,
+      hint: `Castling incomplete: move ${colorName} Rook from ${rFrom} to ${rTo}.`,
+      remainingSquares: [rFrom, rTo],
+    };
+  }
+  return {
+    move,
+    movedPart,
+    hint: `Castling incomplete: move ${colorName} King from ${kFrom} to ${kTo}.`,
+    remainingSquares: [kFrom, kTo],
+  };
+}
+
+function makePartialCastleClasses(
+  baseClasses: readonly PieceClassId[],
+  move: MoveDetail,
+  movedPart: 'king' | 'rook'
+): PieceClassId[] {
+  const classes = baseClasses.slice();
+  const castle = getCastlingSquares({ color: move.color, flags: move.flags })!;
+  const [kFrom, kTo, rFrom, rTo] = castle.map(squareToIndex);
+  if (movedPart === 'king') {
+    classes[kTo] = classes[kFrom];
+    classes[kFrom] = PieceClassIndex.Empty;
+  } else {
+    classes[rTo] = classes[rFrom];
+    classes[rFrom] = PieceClassIndex.Empty;
+  }
+  return classes;
+}
+
+/**
+ * Legal-move-constrained physical board move tracker & opponent move verifier.
+ *
+ * Supports both:
+ * - Probabilistic 64x13 piece-class likelihood scoring
+ * - Classical 64-square normalized visual change-map (diff) scoring
+ *
+ * Includes timestamp-based multi-frame stability debounce after hand-clear,
+ * castling half-move tolerance (king-first or rook-first), en passant (3-square),
+ * and promotion resolution (Queen default unless a non-Queen class wins clearly).
+ */
+export class LegalMoveTracker {
+  private config: LegalMoveTrackerConfig;
+  private fen: string = STARTING_FEN;
+  private baseClasses: PieceClassId[] = fenToBoardClasses(STARTING_FEN);
+  private cachedMoves: CachedMoveEntry[] = [];
+
+  // Stability state for outgoing move detection
+  private activeHypothesisKey: string | null = null;
+  private hypothesisStartedAtMs: number | null = null;
+
+  // Stability state for opponent move verification
+  private activeVerifyKey: OpponentVerificationKind | null = null;
+  private verifyStartedAtMs: number | null = null;
+
+  constructor(initialFen = STARTING_FEN, config?: Partial<LegalMoveTrackerConfig>) {
+    this.config = { ...DEFAULT_TRACKER_CONFIG, ...config };
+    this.setFen(initialFen);
+  }
+
+  public getConfig(): LegalMoveTrackerConfig {
+    return { ...this.config };
+  }
+
+  public updateConfig(patch: Partial<LegalMoveTrackerConfig>): void {
+    this.config = { ...this.config, ...patch };
+  }
+
+  public getFen(): string {
+    return this.fen;
+  }
+
+  public getLegalMoves(): MoveDetail[] {
+    return this.cachedMoves.map((m) => m.detail);
+  }
+
+  public setFen(fen: string): void {
+    this.fen = fen;
+    this.baseClasses = fenToBoardClasses(fen);
+    const legal = enumerateLegalMoves(fen);
+    this.cachedMoves = legal.map((detail) => ({
+      detail,
+      afterClasses: fenToBoardClasses(detail.fenAfter),
+      changedSet: new Set(detail.changedSquares),
+    }));
+    this.resetStability();
+  }
+
+  public resetStability(): void {
+    this.activeHypothesisKey = null;
+    this.hypothesisStartedAtMs = null;
+    this.activeVerifyKey = null;
+    this.verifyStartedAtMs = null;
+  }
+
+  /**
+   * Evaluate a single camera observation against current FEN `S_curr` and all legal next moves.
+   * Uses probabilistic 64x13 scoring when `observation.probs` is present,
+   * otherwise falls back to classical 64-square diff scoring (`observation.diffScores`).
+   */
+  public evaluateFrame(observation: BoardObservation): FrameEvaluation {
+    if (observation.isHandPresent || observation.motionScore > this.config.motionThreshold) {
+      this.activeHypothesisKey = null;
+      this.hypothesisStartedAtMs = null;
+      return {
+        kind: 'HAND_OCCLUDED',
+        mode: observation.probs ? 'probabilistic' : observation.diffScores ? 'diff' : 'none',
+        margin: 0,
+        isStable: false,
+        stableDurationMs: 0,
+      };
+    }
+
+    let raw: Omit<FrameEvaluation, 'isStable' | 'stableDurationMs'>;
+
+    if (observation.probs && observation.probs.length === 64) {
+      raw = this.evaluateProbabilistic(observation.probs);
+    } else if (observation.diffScores && observation.diffScores.length === 64) {
+      raw = this.evaluateDiff(observation.diffScores);
+    } else {
+      this.activeHypothesisKey = null;
+      this.hypothesisStartedAtMs = null;
+      return {
+        kind: 'NO_DATA',
+        mode: 'none',
+        margin: 0,
+        isStable: false,
+        stableDurationMs: 0,
+      };
+    }
+
+    const hypothesisKey =
+      raw.kind === 'MOVE_CANDIDATE' && raw.bestCandidate
+        ? `MOVE:${raw.bestCandidate.move.uci}`
+        : raw.kind === 'PARTIAL_CASTLE' && raw.partialCastle
+          ? `PARTIAL:${raw.partialCastle.move.uci}:${raw.partialCastle.movedPart}`
+          : raw.kind;
+
+    const stableDurationMs = this.updateOutgoingStability(hypothesisKey, observation.timestamp);
+    const isStable =
+      raw.kind === 'MOVE_CANDIDATE' && stableDurationMs >= this.config.stabilityMs;
+
+    return {
+      ...raw,
+      isStable,
+      stableDurationMs,
+    };
+  }
+
+  /**
+   * Targeted hypothesis testing during AWAITING_OPPONENT_EXECUTION / MISMATCH_RECOVERY.
+   * Compares observation against S_prev (`prevFen`), S_expected (`expectedFen`),
+   * and partial-castling states if `expectedMove` is castling.
+   */
+  public verifyOpponentMove(
+    observation: BoardObservation,
+    prevFen: string,
+    expectedMove: MoveDetail,
+    expectedFen: string
+  ): OpponentVerificationEvaluation {
+    if (observation.isHandPresent || observation.motionScore > this.config.motionThreshold) {
+      this.activeVerifyKey = null;
+      this.verifyStartedAtMs = null;
+      return {
+        kind: 'HAND_OCCLUDED',
+        mode: observation.probs ? 'probabilistic' : observation.diffScores ? 'diff' : 'none',
+        confidence: 0,
+        stableDurationMs: 0,
+      };
+    }
+
+    let raw: Omit<OpponentVerificationEvaluation, 'stableDurationMs'>;
+    if (observation.probs && observation.probs.length === 64) {
+      raw = this.verifyOpponentProbabilistic(
+        observation.probs,
+        prevFen,
+        expectedMove,
+        expectedFen
+      );
+    } else if (observation.diffScores && observation.diffScores.length === 64) {
+      raw = this.verifyOpponentDiff(observation.diffScores, expectedMove);
+    } else {
+      this.activeVerifyKey = null;
+      this.verifyStartedAtMs = null;
+      return {
+        kind: 'NO_DATA',
+        mode: 'none',
+        confidence: 0,
+        stableDurationMs: 0,
+      };
+    }
+
+    const stableDurationMs = this.updateVerifyStability(raw.kind, observation.timestamp);
+    return {
+      ...raw,
+      stableDurationMs,
+    };
+  }
+
+  private updateOutgoingStability(key: string, timestamp: number): number {
+    if (this.activeHypothesisKey !== key || this.hypothesisStartedAtMs === null) {
+      this.activeHypothesisKey = key;
+      this.hypothesisStartedAtMs = timestamp;
+      return 0;
+    }
+    return Math.max(0, timestamp - this.hypothesisStartedAtMs);
+  }
+
+  private updateVerifyStability(kind: OpponentVerificationKind, timestamp: number): number {
+    if (this.activeVerifyKey !== kind || this.verifyStartedAtMs === null) {
+      this.activeVerifyKey = kind;
+      this.verifyStartedAtMs = timestamp;
+      return 0;
+    }
+    return Math.max(0, timestamp - this.verifyStartedAtMs);
+  }
+
+  /* ==========================================================================
+   * Probabilistic (64x13) Outgoing Scoring
+   * ======================================================================== */
+
+  private evaluateProbabilistic(
+    probs: SquareProbabilities
+  ): Omit<FrameEvaluation, 'isStable' | 'stableDurationMs'> {
+    const stayLL = boardLogLikelihood(probs, this.baseClasses);
+
+    // Group moves by origin+destination so 4 promotion variants share a single slot
+    const groups = new Map<string, CachedMoveEntry[]>();
+    for (const entry of this.cachedMoves) {
+      const key = `${entry.detail.from}${entry.detail.to}`;
+      const list = groups.get(key);
+      if (list) list.push(entry);
+      else groups.set(key, [entry]);
+    }
+
+    interface GroupScore {
+      entry: CachedMoveEntry;
+      ll: number;
+      deltaLL: number;
+      changedMeanProb: number;
+    }
+
+    const scoredGroups: GroupScore[] = [];
+
+    for (const entries of groups.values()) {
+      let chosenEntry: CachedMoveEntry;
+      let chosenLL: number;
+
+      if (entries.length === 1) {
+        chosenEntry = entries[0];
+        chosenLL = boardLogLikelihood(probs, chosenEntry.afterClasses);
+      } else {
+        // Promotion group: default to Queen unless a non-Queen clearly wins
+        const queenEntry = entries.find((e) => e.detail.promotion === 'q') ?? entries[0];
+        const queenLL = boardLogLikelihood(probs, queenEntry.afterClasses);
+
+        chosenEntry = queenEntry;
+        chosenLL = queenLL;
+
+        let bestNonQueen: CachedMoveEntry | null = null;
+        let bestNonQueenLL = -Infinity;
+        for (const e of entries) {
+          if (e === queenEntry) continue;
+          const ll = boardLogLikelihood(probs, e.afterClasses);
+          if (ll > bestNonQueenLL) {
+            bestNonQueenLL = ll;
+            bestNonQueen = e;
+          }
+        }
+
+        if (
+          bestNonQueen &&
+          bestNonQueenLL - queenLL >= this.config.promotionNonQueenMargin
+        ) {
+          chosenEntry = bestNonQueen;
+          chosenLL = bestNonQueenLL;
+        }
+      }
+
+      const changedMeanProb =
+        chosenEntry.detail.changedSquares.reduce((acc, idx) => {
+          const cls = chosenEntry.afterClasses[idx];
+          return acc + (probs[idx]?.[cls] ?? 0);
+        }, 0) / chosenEntry.detail.changedSquares.length;
+
+      scoredGroups.push({
+        entry: chosenEntry,
+        ll: chosenLL,
+        deltaLL: chosenLL - stayLL,
+        changedMeanProb,
+      });
+    }
+
+    scoredGroups.sort((a, b) => b.deltaLL - a.deltaLL);
+
+    const best = scoredGroups[0];
+    const second = scoredGroups[1];
+
+    // Check king-first partial castling before concluding MISMATCH or weak match
+    const partialCastle = this.detectProbPartialCastle(probs, stayLL, best?.ll ?? -Infinity);
+    if (partialCastle) {
+      return {
+        kind: 'PARTIAL_CASTLE',
+        mode: 'probabilistic',
+        partialCastle,
+        margin: 0,
+      };
+    }
+
+    if (best && best.deltaLL >= this.config.probMinDeltaLL) {
+      const margin = second ? best.ll - second.ll : best.deltaLL;
+      const unchangedDiscrepancies = findProbDiscrepancies(
+        probs,
+        this.baseClasses,
+        this.config.probUnchangedMismatchThreshold,
+        0.25,
+        best.entry.changedSet
+      );
+
+      if (
+        best.changedMeanProb >= this.config.probMinChangedSquareProb &&
+        unchangedDiscrepancies.length === 0
+      ) {
+        const bestCandidate: ScoredMoveCandidate = {
+          move: best.entry.detail,
+          score: best.deltaLL,
+          confidence: Math.min(1, best.changedMeanProb),
+          mode: 'probabilistic',
+        };
+        const secondBestCandidate: ScoredMoveCandidate | undefined = second
+          ? {
+              move: second.entry.detail,
+              score: second.deltaLL,
+              confidence: Math.min(1, second.changedMeanProb),
+              mode: 'probabilistic',
+            }
+          : undefined;
+
+        if (margin >= this.config.probMinMoveMargin) {
+          return {
+            kind: 'MOVE_CANDIDATE',
+            mode: 'probabilistic',
+            bestCandidate,
+            secondBestCandidate,
+            margin,
+          };
+        }
+
+        return {
+          kind: 'AMBIGUOUS',
+          mode: 'probabilistic',
+          bestCandidate,
+          secondBestCandidate,
+          margin,
+        };
+      }
+    }
+
+    // Check if the board still cleanly matches S_curr
+    const stayDiscrepancies = findProbDiscrepancies(
+      probs,
+      this.baseClasses,
+      this.config.probUnchangedMismatchThreshold,
+      0.3
+    );
+
+    if (stayDiscrepancies.length === 0) {
+      return {
+        kind: 'STAY',
+        mode: 'probabilistic',
+        margin: best ? -best.deltaLL : 0,
+      };
+    }
+
+    return {
+      kind: 'MISMATCH',
+      mode: 'probabilistic',
+      mismatch: buildProbMismatchHint(stayDiscrepancies),
+      margin: 0,
+    };
+  }
+
+  private detectProbPartialCastle(
+    probs: SquareProbabilities,
+    stayLL: number,
+    bestLegalMoveLL: number
+  ): PartialCastleInfo | null {
+    const castleEntries = this.cachedMoves.filter(
+      (e) => e.detail.flags.includes('k') || e.detail.flags.includes('q')
+    );
+
+    for (const entry of castleEntries) {
+      // King-first mid-action (not itself a legal move, so must be explicitly recognized)
+      const kingOnly = makePartialCastleClasses(this.baseClasses, entry.detail, 'king');
+      const kingOnlyLL = boardLogLikelihood(probs, kingOnly);
+      if (
+        kingOnlyLL - stayLL >= this.config.probMinDeltaLL &&
+        kingOnlyLL > bestLegalMoveLL + 0.5
+      ) {
+        const discrepancies = findProbDiscrepancies(
+          probs,
+          kingOnly,
+          this.config.probUnchangedMismatchThreshold,
+          0.3
+        );
+        if (discrepancies.length === 0) {
+          return buildPartialCastleInfo(entry.detail, 'king');
+        }
+      }
+    }
+
+    return null;
+  }
+
+  /* ==========================================================================
+   * Classical Diff-Map (64-square) Outgoing Scoring
+   * ======================================================================== */
+
+  private evaluateDiff(
+    diffScores: SquareChangeMap
+  ): Omit<FrameEvaluation, 'isStable' | 'stableDurationMs'> {
+    const {
+      diffSquareThreshold,
+      diffNoiseFloor,
+      diffMinMatchScore,
+      diffMinMoveMargin,
+      diffOutSquarePenaltyWeight,
+    } = this.config;
+
+    let maxDiff = 0;
+    const highSquares: SquareIndex[] = [];
+    for (let i = 0; i < 64; i++) {
+      const v = diffScores[i] ?? 0;
+      if (v > maxDiff) maxDiff = v;
+      if (v >= diffSquareThreshold) highSquares.push(i);
+    }
+
+    if (highSquares.length === 0) {
+      return {
+        kind: 'STAY',
+        mode: 'diff',
+        margin: diffSquareThreshold - maxDiff,
+      };
+    }
+
+    // Deduplicate promotions by (from, to) — default to Queen in diff mode
+    const uniqueMoves: CachedMoveEntry[] = [];
+    const seenFromTo = new Set<string>();
+    for (const entry of this.cachedMoves) {
+      const key = `${entry.detail.from}${entry.detail.to}`;
+      if (seenFromTo.has(key)) continue;
+      if (entry.detail.promotion && entry.detail.promotion !== 'q') continue;
+      seenFromTo.add(key);
+      uniqueMoves.push(entry);
+    }
+
+    interface DiffCandidate {
+      entry: CachedMoveEntry;
+      score: number;
+      inMean: number;
+      inMin: number;
+      outPenalty: number;
+    }
+
+    const candidates: DiffCandidate[] = [];
+    const minInRequired = diffSquareThreshold * 0.65;
+
+    for (const entry of uniqueMoves) {
+      const expected = entry.detail.changedSquares;
+      let inSum = 0;
+      let inMin = Infinity;
+      for (const idx of expected) {
+        const val = diffScores[idx] ?? 0;
+        inSum += val;
+        if (val < inMin) inMin = val;
+      }
+      const inMean = inSum / expected.length;
+
+      let outPenalty = 0;
+      for (let i = 0; i < 64; i++) {
+        if (entry.changedSet.has(i)) continue;
+        const excess = (diffScores[i] ?? 0) - diffNoiseFloor;
+        if (excess > 0) outPenalty += excess;
+      }
+
+      const score = inMean - diffOutSquarePenaltyWeight * outPenalty;
+      candidates.push({ entry, score, inMean, inMin, outPenalty });
+    }
+
+    candidates.sort((a, b) => b.score - a.score);
+
+    // Check king-first partial castling before rejecting
+    const partialCastle = this.detectDiffPartialCastle(diffScores, candidates[0]?.score ?? -Infinity);
+    if (partialCastle) {
+      return {
+        kind: 'PARTIAL_CASTLE',
+        mode: 'diff',
+        partialCastle,
+        margin: 0,
+      };
+    }
+
+    const best = candidates[0];
+    const second = candidates[1];
+
+    if (
+      best &&
+      best.inMin >= minInRequired &&
+      best.inMean >= diffSquareThreshold &&
+      best.score >= diffMinMatchScore
+    ) {
+      const margin = second ? best.score - second.score : best.score;
+      const bestCandidate: ScoredMoveCandidate = {
+        move: best.entry.detail,
+        score: best.score,
+        confidence: Math.max(0, Math.min(1, best.score)),
+        mode: 'diff',
+      };
+      const secondBestCandidate: ScoredMoveCandidate | undefined = second
+        ? {
+            move: second.entry.detail,
+            score: second.score,
+            confidence: Math.max(0, Math.min(1, second.score)),
+            mode: 'diff',
+          }
+        : undefined;
+
+      if (margin >= diffMinMoveMargin) {
+        return {
+          kind: 'MOVE_CANDIDATE',
+          mode: 'diff',
+          bestCandidate,
+          secondBestCandidate,
+          margin,
+        };
+      }
+
+      return {
+        kind: 'AMBIGUOUS',
+        mode: 'diff',
+        bestCandidate,
+        secondBestCandidate,
+        margin,
+      };
+    }
+
+    const wrongSquares = highSquares.map(indexToSquare);
+    const discrepancies: SquareDiscrepancy[] = highSquares.map((idx) => ({
+      square: indexToSquare(idx),
+      index: idx,
+      expected: classIdToLabel(this.baseClasses[idx]),
+      diffScore: diffScores[idx],
+    }));
+
+    return {
+      kind: 'MISMATCH',
+      mode: 'diff',
+      mismatch: {
+        hint: `Unexpected board change on ${wrongSquares.join(', ')}.`,
+        wrongSquares,
+        discrepancies,
+        isPartialCastle: false,
+      },
+      margin: 0,
+    };
+  }
+
+  private detectDiffPartialCastle(
+    diffScores: SquareChangeMap,
+    bestLegalMoveScore: number
+  ): PartialCastleInfo | null {
+    const { diffSquareThreshold, diffNoiseFloor } = this.config;
+    const minInRequired = diffSquareThreshold * 0.65;
+
+    const castleEntries = this.cachedMoves.filter(
+      (e) => e.detail.flags.includes('k') || e.detail.flags.includes('q')
+    );
+
+    for (const entry of castleEntries) {
+      const [kFrom, kTo, rFrom, rTo] = entry.detail.changedSquares;
+      const kingSet = new Set([kFrom, kTo]);
+
+      const kFromV = diffScores[kFrom] ?? 0;
+      const kToV = diffScores[kTo] ?? 0;
+      const rFromV = diffScores[rFrom] ?? 0;
+      const rToV = diffScores[rTo] ?? 0;
+
+      // King moved first, rook not yet moved, no other squares changed
+      if (
+        Math.min(kFromV, kToV) >= minInRequired &&
+        (kFromV + kToV) / 2 >= diffSquareThreshold &&
+        Math.max(rFromV, rToV) < diffSquareThreshold
+      ) {
+        let outPenalty = 0;
+        for (let i = 0; i < 64; i++) {
+          if (kingSet.has(i)) continue;
+          const excess = (diffScores[i] ?? 0) - diffNoiseFloor;
+          if (excess > 0) outPenalty += excess;
+        }
+        const partialScore = (kFromV + kToV) / 2 - this.config.diffOutSquarePenaltyWeight * outPenalty;
+        if (outPenalty < 0.2 && partialScore > bestLegalMoveScore) {
+          return buildPartialCastleInfo(entry.detail, 'king');
+        }
+      }
+    }
+
+    return null;
+  }
+
+  /* ==========================================================================
+   * Opponent Move Verification (Probabilistic & Diff)
+   * ======================================================================== */
+
+  private verifyOpponentProbabilistic(
+    probs: SquareProbabilities,
+    prevFen: string,
+    expectedMove: MoveDetail,
+    expectedFen: string
+  ): Omit<OpponentVerificationEvaluation, 'stableDurationMs'> {
+    const prevClasses = fenToBoardClasses(prevFen);
+    const expClasses = fenToBoardClasses(expectedFen);
+
+    const llPrev = boardLogLikelihood(probs, prevClasses);
+    const llExp = boardLogLikelihood(probs, expClasses);
+
+    const expDiscrepancies = findProbDiscrepancies(
+      probs,
+      expClasses,
+      0.6,
+      0.3
+    );
+
+    const changedMeanExp =
+      expectedMove.changedSquares.reduce(
+        (sum, idx) => sum + (probs[idx]?.[expClasses[idx]] ?? 0),
+        0
+      ) / expectedMove.changedSquares.length;
+
+    if (
+      llExp > llPrev + 1.0 &&
+      expDiscrepancies.length === 0 &&
+      changedMeanExp >= this.config.probMinChangedSquareProb
+    ) {
+      return {
+        kind: 'MATCH_EXPECTED',
+        mode: 'probabilistic',
+        confidence: Math.min(1, changedMeanExp),
+      };
+    }
+
+    const prevDiscrepancies = findProbDiscrepancies(
+      probs,
+      prevClasses,
+      0.6,
+      0.3
+    );
+
+    if (prevDiscrepancies.length === 0 && llPrev >= llExp - 0.5) {
+      return {
+        kind: 'MATCH_PREV',
+        mode: 'probabilistic',
+        confidence: 1,
+      };
+    }
+
+    // Check both king-first and rook-first partial castling for opponent's castling move
+    if (expectedMove.flags.includes('k') || expectedMove.flags.includes('q')) {
+      for (const movedPart of ['king', 'rook'] as const) {
+        const partialClasses = makePartialCastleClasses(prevClasses, expectedMove, movedPart);
+        const partialDiscrepancies = findProbDiscrepancies(probs, partialClasses, 0.6, 0.3);
+        const partialLL = boardLogLikelihood(probs, partialClasses);
+        if (partialDiscrepancies.length === 0 && partialLL > llPrev + 1.0) {
+          const partialCastle = buildPartialCastleInfo(expectedMove, movedPart);
+          return {
+            kind: 'PARTIAL_CASTLE',
+            mode: 'probabilistic',
+            confidence: 0.9,
+            partialCastle,
+            mismatch: {
+              hint: partialCastle.hint,
+              wrongSquares: partialCastle.remainingSquares,
+              discrepancies: expDiscrepancies,
+              isPartialCastle: true,
+            },
+          };
+        }
+      }
+    }
+
+    return {
+      kind: 'MISMATCH',
+      mode: 'probabilistic',
+      confidence: 0,
+      mismatch: buildProbMismatchHint(expDiscrepancies, expectedMove),
+    };
+  }
+
+  private verifyOpponentDiff(
+    diffScores: SquareChangeMap,
+    expectedMove: MoveDetail
+  ): Omit<OpponentVerificationEvaluation, 'stableDurationMs'> {
+    const { diffSquareThreshold, diffNoiseFloor } = this.config;
+    const minInRequired = diffSquareThreshold * 0.65;
+
+    const changedIndices: SquareIndex[] = [];
+    for (let i = 0; i < 64; i++) {
+      if ((diffScores[i] ?? 0) >= diffSquareThreshold) {
+        changedIndices.push(i);
+      }
+    }
+
+    if (changedIndices.length === 0) {
+      return {
+        kind: 'MATCH_PREV',
+        mode: 'diff',
+        confidence: 1,
+      };
+    }
+
+    const expected = expectedMove.changedSquares;
+    const expectedSet = new Set(expected);
+
+    const missingIndices = expected.filter((idx) => (diffScores[idx] ?? 0) < minInRequired);
+    const unexpectedIndices = changedIndices.filter((idx) => !expectedSet.has(idx));
+
+    const inMean =
+      expected.reduce((sum, idx) => sum + (diffScores[idx] ?? 0), 0) / expected.length;
+
+    let outExcess = 0;
+    for (let i = 0; i < 64; i++) {
+      if (expectedSet.has(i)) continue;
+      const ex = (diffScores[i] ?? 0) - diffNoiseFloor;
+      if (ex > 0) outExcess += ex;
+    }
+
+    if (
+      missingIndices.length === 0 &&
+      unexpectedIndices.length === 0 &&
+      inMean >= diffSquareThreshold &&
+      outExcess < 0.35
+    ) {
+      return {
+        kind: 'MATCH_EXPECTED',
+        mode: 'diff',
+        confidence: Math.min(1, inMean),
+      };
+    }
+
+    // Check king-first or rook-first partial castling
+    if (
+      (expectedMove.flags.includes('k') || expectedMove.flags.includes('q')) &&
+      unexpectedIndices.length === 0
+    ) {
+      const [kFrom, kTo, rFrom, rTo] = expected;
+      const kingMoved =
+        (diffScores[kFrom] ?? 0) >= minInRequired &&
+        (diffScores[kTo] ?? 0) >= minInRequired &&
+        Math.max(diffScores[rFrom] ?? 0, diffScores[rTo] ?? 0) < diffSquareThreshold;
+      const rookMoved =
+        (diffScores[rFrom] ?? 0) >= minInRequired &&
+        (diffScores[rTo] ?? 0) >= minInRequired &&
+        Math.max(diffScores[kFrom] ?? 0, diffScores[kTo] ?? 0) < diffSquareThreshold;
+
+      if (kingMoved || rookMoved) {
+        const movedPart = kingMoved ? 'king' : 'rook';
+        const partialCastle = buildPartialCastleInfo(expectedMove, movedPart);
+        return {
+          kind: 'PARTIAL_CASTLE',
+          mode: 'diff',
+          confidence: 0.85,
+          partialCastle,
+          mismatch: {
+            hint: partialCastle.hint,
+            wrongSquares: partialCastle.remainingSquares,
+            discrepancies: [],
+            isPartialCastle: true,
+          },
+        };
+      }
+    }
+
+    const missingSquares = missingIndices.map(indexToSquare);
+    const unexpectedSquares = unexpectedIndices.map(indexToSquare);
+    const wrongSquares = [...new Set([...missingSquares, ...unexpectedSquares])];
+
+    const parts: string[] = [];
+    if (missingSquares.length > 0) {
+      parts.push(`missing expected move on ${missingSquares.join(', ')}`);
+    }
+    if (unexpectedSquares.length > 0) {
+      parts.push(`unexpected change on ${unexpectedSquares.join(', ')}`);
+    }
+
+    const expClasses = fenToBoardClasses(expectedMove.fenAfter);
+    const discrepancies: SquareDiscrepancy[] = wrongSquares.map((sq) => {
+      const idx = squareToIndex(sq);
+      return {
+        square: sq,
+        index: idx,
+        expected: classIdToLabel(expClasses[idx]),
+        diffScore: diffScores[idx],
+      };
+    });
+
+    return {
+      kind: 'MISMATCH',
+      mode: 'diff',
+      confidence: 0,
+      mismatch: {
+        hint: `Board mismatch: ${parts.join('; ')}. Expected ${expectedMove.spokenFull}.`,
+        wrongSquares,
+        discrepancies,
+        isPartialCastle: false,
+      },
+    };
+  }
+}

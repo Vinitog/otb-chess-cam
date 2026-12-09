@@ -1,0 +1,282 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  DEFAULT_BOARD_CORNERS,
+  SYNTHETIC_TEST_PRESETS,
+  buildPgnFromHistory,
+  extractSquareHeatmap,
+  formatClockMs,
+  getPhaseDisplay,
+  renderSyntheticChessboardFrame,
+  stopMediaStreamTracks,
+  syncEngineOrientationAndCorners,
+  transitionCanonicalCorners,
+} from '../cameraUtils.ts';
+import { ClassicalDiffEngine } from '../../cv/classicalDiffEngine.ts';
+import { NeuralWasmEngine } from '../../cv/neuralWasmEngine.ts';
+import { RemotePythonEngine, type WebSocketLike } from '../../cv/remotePythonEngine.ts';
+import { SimulatedCameraEngine } from '../../cv/simulatedEngine.ts';
+import { AudioFeedbackManager } from '../../audio/index.ts';
+import { LegalMoveTracker, STARTING_FEN, resolveUciMove } from '../../core/legalMoveTracker.ts';
+import type { BoardObservation } from '../../types/index.ts';
+
+describe('UI & Camera Utilities', () => {
+  it('stops all existing MediaStreamTracks cleanly before lens switches (ChessCam#159 fix)', () => {
+    const stopA = vi.fn();
+    const stopB = vi.fn();
+    const fakeStream = {
+      getTracks: () => [{ stop: stopA }, { stop: stopB }],
+    } as unknown as MediaStream;
+
+    stopMediaStreamTracks(fakeStream);
+    expect(stopA).toHaveBeenCalledTimes(1);
+    expect(stopB).toHaveBeenCalledTimes(1);
+
+    // Safely handles null/undefined
+    expect(() => stopMediaStreamTracks(null)).not.toThrow();
+    expect(() => stopMediaStreamTracks(undefined)).not.toThrow();
+  });
+
+  it('formats clocks accurately across minutes, seconds, and sub-10s tenths', () => {
+    expect(formatClockMs(null)).toBe('--:--');
+    expect(formatClockMs(900_000)).toBe('15:00');
+    expect(formatClockMs(65_000)).toBe('1:05');
+    expect(formatClockMs(9_400)).toBe('0:09.4');
+    expect(formatClockMs(0)).toBe('0:00.0');
+  });
+
+  it('builds copyable PGN from MoveDetail history', () => {
+    const m1 = resolveUciMove(STARTING_FEN, 'e2e4')!;
+    const m2 = resolveUciMove(m1.fenAfter, 'e7e5')!;
+    const m3 = resolveUciMove(m2.fenAfter, 'g1f3')!;
+
+    const pgn = buildPgnFromHistory([m1, m2, m3], {
+      whiteName: 'You',
+      blackName: 'Maia-3 (1500)',
+      result: '*',
+    });
+
+    expect(pgn).toContain('[White "You"]');
+    expect(pgn).toContain('[Black "Maia-3 (1500)"]');
+    expect(pgn).toContain('1. e4 e5 2. Nf3');
+  });
+
+  it('extracts per-square heatmaps from both probabilistic and diff observations', () => {
+    const probs = Array.from({ length: 64 }, () => {
+      const row = new Array<number>(13).fill(0.01);
+      row[0] = 0.88;
+      return row;
+    });
+    const probObs: BoardObservation = {
+      timestamp: 1000,
+      isHandPresent: false,
+      motionScore: 0.01,
+      probs,
+      confidence: 0.88,
+      latencyMs: 12,
+      engineId: 'neural-wasm',
+    };
+    const hmProb = extractSquareHeatmap(probObs);
+    expect(hmProb?.mode).toBe('confidence');
+    expect(hmProb?.values).toHaveLength(64);
+    expect(hmProb?.values[0]).toBeCloseTo(0.88, 2);
+
+    const diffScores = new Array<number>(64).fill(0.05);
+    diffScores[52] = 0.82;
+    const diffObs: BoardObservation = {
+      timestamp: 1000,
+      isHandPresent: false,
+      motionScore: 0.02,
+      diffScores,
+      confidence: 0.9,
+      latencyMs: 3,
+      engineId: 'classical-diff',
+    };
+    const hmDiff = extractSquareHeatmap(diffObs);
+    expect(hmDiff?.mode).toBe('diff');
+    expect(hmDiff?.values[52]).toBeCloseTo(0.82, 2);
+  });
+
+  it('provides clear phase display labels for all sync phases', () => {
+    expect(getPhaseDisplay('AWAITING_OPPONENT_EXECUTION').tone).toBe('amber');
+    expect(getPhaseDisplay('MISMATCH_RECOVERY').tone).toBe('rose');
+    expect(getPhaseDisplay('YOUR_TURN').tone).toBe('emerald');
+    expect(getPhaseDisplay('TIME_SCRAMBLE').tone).toBe('purple');
+  });
+
+  it('renders synthetic CV Lab test frames that ClassicalDiffEngine + LegalMoveTracker classify accurately', async () => {
+    const e4Preset = SYNTHETIC_TEST_PRESETS.find((p) => p.id === 'e2e4')!;
+    const refFrame = renderSyntheticChessboardFrame(e4Preset.referenceFen, {
+      width: 256,
+      height: 256,
+      tilt: 0.06,
+      brightnessShift: 0,
+    });
+    const testFrame = renderSyntheticChessboardFrame(e4Preset.testFen, {
+      width: 256,
+      height: 256,
+      tilt: 0.06,
+      brightnessShift: 15,
+    });
+
+    const engine = new ClassicalDiffEngine({ corners: refFrame.corners });
+    await engine.init();
+    engine.setReferenceFrame(refFrame.imageData, e4Preset.referenceFen);
+
+    const obs = await engine.processFrame(testFrame.imageData, {
+      timestamp: 2000,
+      fen: e4Preset.referenceFen,
+      playerColor: 'w',
+      corners: testFrame.corners,
+    });
+
+    const tracker = new LegalMoveTracker(e4Preset.referenceFen);
+    const evaluation = tracker.evaluateFrame(obs);
+    expect(evaluation.kind).toBe('MOVE_CANDIDATE');
+    expect(evaluation.bestCandidate?.move.uci).toBe('e2e4');
+  });
+
+  it('recovers SimulatedCameraEngine and AudioFeedbackManager across StrictMode dispose -> remount', async () => {
+    const sim = new SimulatedCameraEngine({ initialFen: STARTING_FEN, outputMode: 'hybrid' });
+    await sim.init();
+    expect(sim.isReady()).toBe(true);
+
+    // Simulated React StrictMode unmount cleanup
+    sim.dispose();
+    expect(sim.isReady()).toBe(false);
+
+    // Simulated remount re-init restores full readiness
+    await sim.init();
+    expect(sim.isReady()).toBe(true);
+
+    const audio1 = new AudioFeedbackManager({ settings: { muted: true, speechRate: 1.2 } });
+    const savedSettings = audio1.getSettings();
+    audio1.dispose();
+
+    const audio2 = new AudioFeedbackManager({ settings: savedSettings });
+    const logSpy = vi.fn();
+    audio2.onLogUpdate(logSpy);
+    audio2.playCue({
+      type: 'GAME_EVENT',
+      text: 'Remounted cleanly',
+      priority: 'normal',
+      timestamp: Date.now(),
+    });
+    expect(logSpy).toHaveBeenCalledTimes(1);
+    expect(audio2.getSettings().speechRate).toBeCloseTo(1.2, 2);
+    audio2.dispose();
+  });
+
+  it('keeps canonical [a8,h8,h1,a1] corners consistent across ClassicalDiff, NeuralWasm, and RemotePython without double 180° flip', () => {
+    const blackCorners = transitionCanonicalCorners(DEFAULT_BOARD_CORNERS, 'white', 'black');
+    expect(blackCorners[0]).toEqual(DEFAULT_BOARD_CORNERS[2]); // a8 moved to bottom-right
+    expect(blackCorners[2]).toEqual(DEFAULT_BOARD_CORNERS[0]); // h1 moved to top-left
+
+    // No-op when orientation unchanged
+    expect(transitionCanonicalCorners(blackCorners, 'black', 'black')).toBe(blackCorners);
+
+    // ClassicalDiff receives rotated canonical corners
+    const classical = new ClassicalDiffEngine({ corners: DEFAULT_BOARD_CORNERS });
+    syncEngineOrientationAndCorners(classical, blackCorners, 'black');
+    expect(classical.getCorners()).toEqual(blackCorners);
+
+    // NeuralWasm receives actual boardOrientation ('black') for 180° endgame symmetry lock
+    const neural = new NeuralWasmEngine({ orientation: 'white' });
+    syncEngineOrientationAndCorners(neural, blackCorners, 'black');
+    expect(neural.getOrientation()).toBe('black');
+
+    // RemotePython receives orientation='white' alongside canonical corners so server doesn't double-rotate 180°
+    const remote = new RemotePythonEngine({ wsUrl: 'ws://localhost:8000/ws/cv' });
+    const setOrientationSpy = vi.spyOn(remote, 'setOrientation');
+    const setCornersSpy = vi.spyOn(remote, 'setCorners');
+    syncEngineOrientationAndCorners(remote, blackCorners, 'black');
+    expect(setOrientationSpy).toHaveBeenCalledWith('white');
+    expect(setCornersSpy).toHaveBeenCalledTimes(1);
+    expect(setCornersSpy).toHaveBeenCalledWith(blackCorners);
+  });
+
+  it('serializes RemotePythonEngine processFrame strictly behind async setReferenceFrame', async () => {
+    const sentMessages: Array<{ kind: 'text' | 'binary'; payload: string | number }> = [];
+    let activeSocket: WebSocketLike | null = null;
+
+    const fakeWsFactory = (): WebSocketLike => {
+      const ws: WebSocketLike = {
+        readyState: 0,
+        binaryType: 'arraybuffer',
+        onopen: null,
+        onclose: null,
+        onerror: null,
+        onmessage: null,
+        send(data) {
+          if (typeof data === 'string') {
+            const parsed = JSON.parse(data) as { type?: string };
+            sentMessages.push({ kind: 'text', payload: parsed.type ?? 'unknown' });
+          } else {
+            sentMessages.push({ kind: 'binary', payload: (data as Uint8Array).byteLength });
+            // Simulate immediate server observation response
+            ws.onmessage?.({
+              data: JSON.stringify({
+                type: 'observation',
+                engineId: 'classical_opencv',
+                timestamp: 5000,
+                latencyMs: 5,
+                motionScore: 0.01,
+                isHandPresent: false,
+                diffScores: new Array(64).fill(0),
+                confidence: 0.92,
+              }),
+            });
+          }
+        },
+        close() {
+          (ws as { readyState: number }).readyState = 3;
+        },
+      };
+      activeSocket = ws;
+      queueMicrotask(() => {
+        (ws as { readyState: number }).readyState = 1;
+        ws.onopen?.({});
+      });
+      return ws;
+    };
+
+    let encodeCount = 0;
+    const remote = new RemotePythonEngine({
+      wsUrl: 'ws://localhost:8000/ws/cv',
+      webSocketFactory: fakeWsFactory,
+      frameEncoder: async () => {
+        encodeCount++;
+        // Make first encode (setReferenceFrame) noticeably slower than second (processFrame)
+        await new Promise((r) => setTimeout(r, encodeCount === 1 ? 35 : 2));
+        return new Uint8Array([0xff, 0xd8, 0xff, encodeCount]);
+      },
+    });
+
+    await remote.init();
+    expect(activeSocket).not.toBeNull();
+
+    const frame = renderSyntheticChessboardFrame(STARTING_FEN, { width: 64, height: 64 }).imageData;
+    remote.setReferenceFrame(frame, STARTING_FEN);
+    await remote.processFrame(frame, {
+      timestamp: 5000,
+      fen: STARTING_FEN,
+      playerColor: 'w',
+      corners: DEFAULT_BOARD_CORNERS,
+    });
+
+    const refIdx = sentMessages.findIndex((m) => m.kind === 'text' && m.payload === 'set_reference');
+    const frameIdx = sentMessages.findIndex((m) => m.kind === 'binary');
+    expect(refIdx).toBeGreaterThanOrEqual(0);
+    expect(frameIdx).toBeGreaterThan(refIdx);
+
+    remote.dispose();
+  });
+
+  it('preserves ML model caches in public/sw.js during activate cleanup', () => {
+    const swSource = readFileSync(resolve(process.cwd(), 'public/sw.js'), 'utf8');
+    expect(swSource).toContain('otb-chess-cam-models-v1');
+    expect(swSource).toContain('maia3-onnx-models-v1');
+    expect(swSource).toContain('/^otb-chess-cam-v\\d+$/');
+  });
+});
