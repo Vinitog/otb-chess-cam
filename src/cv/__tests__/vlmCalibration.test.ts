@@ -9,16 +9,19 @@ import {
   computeMeanCornerShift,
   computeUprightPanelRotationDeg,
   estimateUsageCostUsd,
+  extractDisambiguationChangedSquares,
   extractTopChangedSquares,
+  hasMeaningfulBoardChange,
   isValidFenPlacement,
   refineBoardCornersLocally,
   requestVisionProxy,
   shouldAutoEscalateToVlm,
   shouldTriggerPeriodicVlmSync,
   summarizeShadowComparisons,
+  verifyVlmMoveAgainstLocalDiff,
 } from '../vlmCalibration.ts';
 import { renderSyntheticChessboardFrame } from '../../ui/cameraUtils.ts';
-import { resolveUciMove, STARTING_FEN } from '../../core/legalMoveTracker.ts';
+import { resolveUciMove, squareToIndex, STARTING_FEN } from '../../core/legalMoveTracker.ts';
 import type { BoardCorners } from '../../types/index.ts';
 
 describe('VLM Calibration & Sync Client', () => {
@@ -424,5 +427,84 @@ describe('VLM Calibration & Sync Client', () => {
       [0.2, 0.8],
     ];
     expect(computeUprightPanelRotationDeg(overhead, 720, 720)).toBe(0);
+  });
+
+  it('rejects single-square glare flicker in hasMeaningfulBoardChange while allowing real 2-square moves', () => {
+    const emptyDiffs = new Array<number>(64).fill(0.02);
+    expect(hasMeaningfulBoardChange(emptyDiffs)).toBe(false);
+
+    // Single noisy square (e.g. e6 glare = 0.38, all others quiet) must NOT trigger VLM escalation
+    const singleGlare = new Array<number>(64).fill(0.03);
+    singleGlare[squareToIndex('e6')] = 0.38;
+    expect(hasMeaningfulBoardChange(singleGlare)).toBe(false);
+
+    // Low-contrast 2-square move (0.42 on from, 0.18 on to/bleed) MUST pass
+    const lowContrastMove = new Array<number>(64).fill(0.03);
+    lowContrastMove[squareToIndex('d6')] = 0.42;
+    lowContrastMove[squareToIndex('e7')] = 0.18;
+    expect(hasMeaningfulBoardChange(lowContrastMove)).toBe(true);
+
+    // Extreme single-square occlusion (>= 0.65) still passes as safety net
+    const extremeSingle = new Array<number>(64).fill(0.02);
+    extremeSingle[squareToIndex('e4')] = 0.7;
+    expect(hasMeaningfulBoardChange(extremeSingle)).toBe(true);
+  });
+
+  it('filters noisy rim squares in extractDisambiguationChangedSquares while preserving low-contrast fallback', () => {
+    const diffs = new Array<number>(64).fill(0.02);
+    diffs[squareToIndex('d6')] = 0.65;
+    diffs[squareToIndex('d7')] = 0.58;
+    diffs[squareToIndex('e7')] = 0.44;
+    diffs[squareToIndex('c6')] = 0.36;
+    diffs[squareToIndex('c8')] = 0.27; // weak rim jitter
+    diffs[squareToIndex('b8')] = 0.25; // weak rim jitter
+    expect(extractDisambiguationChangedSquares(diffs)).toEqual(['d6', 'd7', 'e7', 'c6']);
+
+    // Low-contrast move where fewer than 2 squares exceed 0.30 falls back to >= 0.24 (max 3)
+    const lowDiffs = new Array<number>(64).fill(0.02);
+    lowDiffs[squareToIndex('e8')] = 0.35;
+    lowDiffs[squareToIndex('b8')] = 0.25;
+    expect(extractDisambiguationChangedSquares(lowDiffs)).toEqual(['e8', 'b8']);
+  });
+
+  it('verifies VLM moves against local diff (blocks e6e5 hallucination, allows oblique low-contrast slides & rejects half-castling)', () => {
+    // 1. Hallucinated e6e5 when ONLY e6 flickered and e5 is untouched (even if bleedDir points e5->e6!)
+    const fen = 'r2q1rk1/pp1n1ppp/2pNpn2/6B1/3P4/3Q1N2/PPP2PPP/R4RK1 b - - 0 12';
+    const e5Move = resolveUciMove(fen, 'e6e5')!;
+    const glareOnlyE6 = new Array<number>(64).fill(0.02);
+    glareOnlyE6[squareToIndex('e6')] = 0.41;
+    const resGlare = verifyVlmMoveAgainstLocalDiff(e5Move, glareOnlyE6, [0, -1]);
+    expect(resGlare.supported).toBe(false);
+    expect(resGlare.reason).toBe('destination_unchanged');
+
+    // 2. Genuine Bishop move d6e7 passes cleanly
+    const fenBe7 = 'rn1q1rk1/pp3ppp/2pbpn2/6B1/3PN3/3Q1N2/PPP2PPP/R4RK1 b - - 5 11';
+    const be7 = resolveUciMove(fenBe7, 'd6e7')!;
+    const be7Diffs = new Array<number>(64).fill(0.03);
+    be7Diffs[squareToIndex('d6')] = 0.55;
+    be7Diffs[squareToIndex('e7')] = 0.31;
+    expect(verifyVlmMoveAgainstLocalDiff(be7, be7Diffs, [-1, 0]).supported).toBe(true);
+
+    // 3. Low-contrast oblique slide Re8-b8 where b8 has mild 0.11 diff but a8 bleed has 0.42
+    const fenRook = '4r1k1/5ppp/8/8/8/8/5PPP/4R1K1 b - - 0 1';
+    const re8b8 = resolveUciMove(fenRook, 'e8b8')!;
+    const rookDiffs = new Array<number>(64).fill(0.02);
+    rookDiffs[squareToIndex('e8')] = 0.62;
+    rookDiffs[squareToIndex('b8')] = 0.11;
+    rookDiffs[squareToIndex('a8')] = 0.42;
+    expect(verifyVlmMoveAgainstLocalDiff(re8b8, rookDiffs, [-1, 0]).supported).toBe(true);
+
+    // 4. Half-castling (King moved e1->g1, Rook h1/f1 untouched) is rejected
+    const fenCastle = 'r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1';
+    const ooo = resolveUciMove(fenCastle, 'e1g1')!;
+    const halfCastle = new Array<number>(64).fill(0.02);
+    halfCastle[squareToIndex('e1')] = 0.72;
+    halfCastle[squareToIndex('g1')] = 0.68;
+    const resHalf = verifyVlmMoveAgainstLocalDiff(ooo, halfCastle, null);
+    expect(resHalf.supported).toBe(false);
+    expect(resHalf.reason).toBe('castling_rook_unchanged');
+    halfCastle[squareToIndex('h1')] = 0.58;
+    halfCastle[squareToIndex('f1')] = 0.54;
+    expect(verifyVlmMoveAgainstLocalDiff(ooo, halfCastle, null).supported).toBe(true);
   });
 });

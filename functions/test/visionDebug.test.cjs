@@ -340,3 +340,59 @@ test('visionDebug serves authenticated days/capture/frame requests and rejects t
     else process.env.DEBUG_READ_TOKEN = prevSecret;
   }
 });
+
+test('resync and calibrate_and_sync prompts read blind without expectedFen to prevent confirmation bias', () => {
+  const { buildUserPrompt } = require('../lib/prompts.js');
+  const { validateVisionRequest } = require('../lib/validation.js');
+
+  const sampleFen = 'r2q1rk1/pp1n1ppp/2pNpn2/6B1/3P4/3Q1N2/PPP2PPP/R4RK1 b - - 0 12';
+  const samplePlacement = sampleFen.split(' ')[0];
+
+  const resyncPrompt = buildUserPrompt({
+    mode: 'resync',
+    expectedFen: sampleFen,
+    expectedOrientation: 'black',
+    hasGridOverlay: true,
+  });
+  assert.equal(resyncPrompt.includes(samplePlacement), false);
+  assert.equal(resyncPrompt.includes('matchesExpected'), false);
+  assert.match(resyncPrompt, /blind visual inventory/i);
+  assert.match(resyncPrompt, /blue square grid/i);
+  assert.match(resyncPrompt, /circular BASE/i);
+
+  const calSyncPrompt = buildUserPrompt({
+    mode: 'calibrate_and_sync',
+    expectedFen: sampleFen,
+    expectedOrientation: 'black',
+  });
+  assert.equal(calSyncPrompt.includes(samplePlacement), false);
+  assert.equal(calSyncPrompt.includes('matchesExpected'), false);
+  assert.match(calSyncPrompt, /blind visual inventory/i);
+
+  const disambigPrompt = buildUserPrompt({
+    mode: 'disambiguate',
+    expectedFen: sampleFen,
+    expectedOrientation: 'black',
+    hasBeforeAfterSplit: true,
+    changedSquaresHint: ['d6', 'e7'],
+    legalMoves: ['d6e7 (Be7)', 'b8d7 (Nbd7)'],
+  });
+  assert.equal(disambigPrompt.includes(samplePlacement), true);
+  assert.match(disambigPrompt, /ORIGIN CHECK/i);
+  assert.match(disambigPrompt, /DESTINATION BASE CHECK/i);
+  assert.match(disambigPrompt, /UNCHANGED CHECK/i);
+
+  const validReq = validateVisionRequest(
+    {
+      mode: 'resync',
+      imageBase64: 'data:image/jpeg;base64,' + 'A'.repeat(200),
+      hasGridOverlay: true,
+      expectedFen: sampleFen,
+    },
+    'google/gemini-4-hydrogen'
+  );
+  assert.equal(validReq.ok, true);
+  if (validReq.ok) {
+    assert.equal(validReq.value.hasGridOverlay, true);
+  }
+});

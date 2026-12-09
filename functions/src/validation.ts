@@ -38,6 +38,7 @@ export interface ValidatedVisionRequest {
   pendingOpponentMove?: string;
   changedSquaresHint?: string[];
   hasBeforeAfterSplit?: boolean;
+  hasGridOverlay?: boolean;
 }
 
 export interface VisionDiscrepancy {
@@ -352,6 +353,7 @@ export function validateVisionRequest(
   }
 
   const hasBeforeAfterSplit = Boolean(rec.hasBeforeAfterSplit);
+  const hasGridOverlay = Boolean(rec.hasGridOverlay);
 
   return {
     ok: true,
@@ -367,6 +369,7 @@ export function validateVisionRequest(
       pendingOpponentMove,
       changedSquaresHint,
       hasBeforeAfterSplit,
+      hasGridOverlay,
     },
   };
 }

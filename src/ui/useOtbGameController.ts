@@ -17,7 +17,6 @@ import { GameSyncStateMachine } from '../core/gameSyncStateMachine.ts';
 import {
   enumerateLegalMoves,
   resolveUciMove,
-  squareToIndex,
   STARTING_FEN,
 } from '../core/legalMoveTracker.ts';
 import {
@@ -58,13 +57,16 @@ import {
   encodeBoardComparisonForVlm,
   encodeFrameForVlm,
   estimateBoardCorners,
-  extractTopChangedSquares,
+  extractDisambiguationChangedSquares,
+  hasMeaningfulBoardChange,
+  isConvexQuad,
   refineBoardCornersLocally,
   requestVisionProxy,
   rotateCorners180,
   shouldAutoEscalateToVlm,
   shouldTriggerPeriodicVlmSync,
   summarizeShadowComparisons,
+  verifyVlmMoveAgainstLocalDiff,
   type AiVisionSettings,
   type LightingDiagnostics,
   type NeuralDownloadProgress,
@@ -580,17 +582,7 @@ export function useOtbGameController(): OtbGameController {
         switch (action.type) {
           case 'AUDIO_CUE': {
             const obs = lastObservationRef.current;
-            let obsMaxDiff = 0;
-            let obsModerateCount = 0;
-            if (obs?.diffScores) {
-              for (let i = 0; i < obs.diffScores.length; i++) {
-                const v = obs.diffScores[i];
-                if (v > obsMaxDiff) obsMaxDiff = v;
-                if (v >= 0.22) obsModerateCount++;
-              }
-            }
-            const obsHasBoardChange =
-              obsMaxDiff >= 0.35 || (obsMaxDiff >= 0.28 && obsModerateCount >= 2);
+            const obsHasBoardChange = hasMeaningfulBoardChange(obs?.diffScores);
             const aiEscalationActive =
               aiVisionSettingsRef.current.autoEscalateOnUncertain &&
               !(visionEngineRef.current instanceof SimulatedCameraEngine);
@@ -1125,16 +1117,7 @@ export function useOtbGameController(): OtbGameController {
 
           // Event-driven auto-escalation to Hydrogen when local CV is stuck/uncertain
           const nowMs = Date.now();
-          let maxDiff = 0;
-          let moderateDiffCount = 0;
-          if (obs.diffScores) {
-            for (let i = 0; i < obs.diffScores.length; i++) {
-              const v = obs.diffScores[i];
-              if (v > maxDiff) maxDiff = v;
-              if (v >= 0.22) moderateDiffCount++;
-            }
-          }
-          const hasBoardChange = maxDiff >= 0.35 || (maxDiff >= 0.28 && moderateDiffCount >= 2);
+          const hasBoardChange = hasMeaningfulBoardChange(obs.diffScores);
           const localUncertain =
             !obs.isHandPresent &&
             (nextSnap.phase === 'MISMATCH_RECOVERY' ||
@@ -1571,37 +1554,144 @@ export function useOtbGameController(): OtbGameController {
       const snap = sm.getSnapshot();
       const fingerprint = computeFrameFingerprint(img);
 
+      const recordShadow = (r: Awaited<ReturnType<typeof requestVisionProxy>>) => {
+        const shadowEntry = buildShadowLogEntry(r);
+        if (!shadowEntry) return;
+        setShadowComparisonLog((prev) => {
+          const next = [...prev, shadowEntry].slice(-MAX_SHADOW_LOG_ENTRIES);
+          try {
+            window.localStorage?.setItem(AI_SHADOW_LOG_STORAGE_KEY, JSON.stringify(next));
+          } catch {
+            // Ignore storage quota errors
+          }
+          return next;
+        });
+      };
+
       try {
-        const imageBase64 = encodeFrameForVlm(img, 768, 0.82);
         const activeShadowModel =
           settings.shadowCompareEnabled && settings.shadowModel !== settings.model
             ? settings.shadowModel
             : undefined;
-        const resp = await requestVisionProxy({
-          mode,
-          imageBase64,
-          model: settings.model,
-          shadowModel: activeShadowModel,
-          expectedFen: snap.pendingOpponent?.move.fenAfter ?? snap.currentFen,
-          expectedOrientation: orientationRef.current,
-          hintCorners: hasCalibratedWithAiRef.current ? cornersRef.current : undefined,
-        });
+        const expectedFenForLog = snap.pendingOpponent?.move.fenAfter ?? snap.currentFen;
 
-        setAiVisionCallCount((c) => c + 1);
+        let cornersUpdated = false;
+        let refinedLocally = false;
+        let meanRefinementShift = 0;
+        let totalLatencyMs = 0;
+        let activeCorners = cornersRef.current;
+        let resp: Awaited<ReturnType<typeof requestVisionProxy>>;
+
+        // Step 1 (calibrate or calibrate_and_sync): locate outer board corners on the raw full frame
+        if (mode === 'calibrate' || mode === 'calibrate_and_sync') {
+          const rawImageBase64 = encodeFrameForVlm(img, 768, 0.82);
+          const calResp = await requestVisionProxy({
+            mode: 'calibrate',
+            imageBase64: rawImageBase64,
+            model: settings.model,
+            shadowModel: activeShadowModel,
+            expectedOrientation: orientationRef.current,
+            hintCorners: hasCalibratedWithAiRef.current ? cornersRef.current : undefined,
+          });
+          setAiVisionCallCount((c) => c + 1);
+          totalLatencyMs += calResp.latencyMs;
+          recordShadow(calResp);
+          resp = calResp;
+
+          if (calResp.boardVisible && !calResp.handPresent && calResp.corners) {
+            let finalCorners = calResp.corners;
+            if (settings.autoRefineCorners) {
+              const refined = refineBoardCornersLocally(img, calResp.corners);
+              finalCorners = refined.corners;
+              refinedLocally = refined.improved;
+              meanRefinementShift = refined.meanShift;
+            }
+
+            const shiftFromCurrent = computeMeanCornerShift(cornersRef.current, finalCorners);
+            const orientationChanged = calResp.orientation !== orientationRef.current;
+            const shouldApplyCorners =
+              (mode === 'calibrate' && trigger === 'manual') ||
+              !hasCalibratedWithAiRef.current ||
+              shiftFromCurrent >= 0.012 ||
+              orientationChanged;
+
+            if (shouldApplyCorners) {
+              orientationRef.current = calResp.orientation;
+              setBoardOrientation(calResp.orientation);
+              cornersRef.current = finalCorners;
+              setCornersState(finalCorners);
+              syncEngineOrientationAndCorners(
+                visionEngineRef.current,
+                finalCorners,
+                calResp.orientation
+              );
+              cornersUpdated = true;
+              hasCalibratedWithAiRef.current = true;
+              setIsBoardCalibrated(true);
+              activeCorners = finalCorners;
+
+              // Only anchor the diff baseline immediately on pure calibrate; for calibrate_and_sync,
+              // wait until Step 2 verifies whether the physical board actually matches currentFen.
+              if (mode === 'calibrate') {
+                const eng = visionEngineRef.current;
+                if (eng?.setReferenceFrame) {
+                  eng.setReferenceFrame(img, snap.currentFen);
+                  referenceFrameImageDataRef.current = img;
+                  sm.acknowledgeReferenceFrame();
+                  captureRefNextFrameRef.current = false;
+                }
+              }
+            }
+          }
+
+          // Step 2 (calibrate_and_sync): read pieces 100% blind on upright cropped cyan-gridded board
+          if (mode === 'calibrate_and_sync' && calResp.boardVisible && !calResp.handPresent) {
+            const hasValidCorners = isConvexQuad(activeCorners, 0.01);
+            const syncImageBase64 = hasValidCorners
+              ? encodeBoardComparisonForVlm(null, img, activeCorners, {
+                  maxPanelDim: 768,
+                  quality: 0.87,
+                }).dataUrl
+              : rawImageBase64;
+            const syncResp = await requestVisionProxy({
+              mode: 'resync',
+              imageBase64: syncImageBase64,
+              hasGridOverlay: hasValidCorners,
+              model: settings.model,
+              shadowModel: activeShadowModel,
+              expectedFen: expectedFenForLog,
+              expectedOrientation: orientationRef.current,
+            });
+            setAiVisionCallCount((c) => c + 1);
+            totalLatencyMs += syncResp.latencyMs;
+            recordShadow(syncResp);
+            resp = syncResp;
+          }
+        } else {
+          // Pure resync: send upright cropped cyan-gridded board when calibrated
+          const hasValidCorners = isConvexQuad(activeCorners, 0.01);
+          const syncImageBase64 = hasValidCorners
+            ? encodeBoardComparisonForVlm(null, img, activeCorners, {
+                maxPanelDim: 768,
+                quality: 0.87,
+              }).dataUrl
+            : encodeFrameForVlm(img, 768, 0.82);
+          resp = await requestVisionProxy({
+            mode: 'resync',
+            imageBase64: syncImageBase64,
+            hasGridOverlay: hasValidCorners,
+            model: settings.model,
+            shadowModel: activeShadowModel,
+            expectedFen: expectedFenForLog,
+            expectedOrientation: orientationRef.current,
+          });
+          setAiVisionCallCount((c) => c + 1);
+          totalLatencyMs += resp.latencyMs;
+          recordShadow(resp);
+        }
+
         lastAiFingerprintRef.current = fingerprint;
 
-        const shadowEntry = buildShadowLogEntry(resp);
-        if (shadowEntry) {
-          setShadowComparisonLog((prev) => {
-            const next = [...prev, shadowEntry].slice(-MAX_SHADOW_LOG_ENTRIES);
-            try {
-              window.localStorage?.setItem(AI_SHADOW_LOG_STORAGE_KEY, JSON.stringify(next));
-            } catch {
-              // Ignore storage quota errors
-            }
-            return next;
-          });
-        }
         setAiVisionHealth((prev) => ({
           ...prev,
           checked: true,
@@ -1610,53 +1700,7 @@ export function useOtbGameController(): OtbGameController {
           error: undefined,
         }));
 
-        let cornersUpdated = false;
-        let refinedLocally = false;
-        let meanRefinementShift = 0;
-
-        if (resp.boardVisible && !resp.handPresent && resp.corners) {
-          let finalCorners = resp.corners;
-          if (settings.autoRefineCorners) {
-            const refined = refineBoardCornersLocally(img, resp.corners);
-            finalCorners = refined.corners;
-            refinedLocally = refined.improved;
-            meanRefinementShift = refined.meanShift;
-          }
-
-          const shiftFromCurrent = computeMeanCornerShift(cornersRef.current, finalCorners);
-          const orientationChanged = resp.orientation !== orientationRef.current;
-          const shouldApplyCorners =
-            trigger === 'manual' ||
-            !hasCalibratedWithAiRef.current ||
-            shiftFromCurrent >= 0.012 ||
-            orientationChanged;
-
-          if (shouldApplyCorners) {
-            orientationRef.current = resp.orientation;
-            setBoardOrientation(resp.orientation);
-            cornersRef.current = finalCorners;
-            setCornersState(finalCorners);
-            syncEngineOrientationAndCorners(
-              visionEngineRef.current,
-              finalCorners,
-              resp.orientation
-            );
-            cornersUpdated = true;
-            hasCalibratedWithAiRef.current = true;
-            setIsBoardCalibrated(true);
-
-            // Refresh diff baseline immediately on fresh calibration or camera bump
-            const eng = visionEngineRef.current;
-            if (eng?.setReferenceFrame) {
-              eng.setReferenceFrame(img, snap.currentFen);
-              referenceFrameImageDataRef.current = img;
-              sm.acknowledgeReferenceFrame();
-              captureRefNextFrameRef.current = false;
-            }
-          }
-        }
-
-        // Compare VLM-read board placement against logical game state
+        // Compare blind VLM-read board placement against logical game state deterministically
         let syncKind: VlmSyncMatchKind | null = null;
         let discrepancies: VlmDiscrepancy[] = resp.discrepancies;
         let matchedLegalMove: MoveDetail | null = null;
@@ -1678,9 +1722,10 @@ export function useOtbGameController(): OtbGameController {
             snap.pendingOpponent?.move ?? null
           );
           syncKind = cmp.kind;
-          discrepancies = cmp.discrepancies.length > 0 ? cmp.discrepancies : resp.discrepancies;
+          discrepancies = cmp.discrepancies;
           matchedLegalMove = cmp.matchedLegalMove;
-          hint = resp.suggestedHint || cmp.hint;
+          // Deterministic chess comparison ALWAYS takes priority over any free-form model text
+          hint = cmp.hint || resp.suggestedHint;
 
           if (stateUnchanged) {
             if (
@@ -1700,7 +1745,8 @@ export function useOtbGameController(): OtbGameController {
               const oppSan = latestSnap.pendingOpponent.move.san;
               const { result, actions } = sm.confirmOpponentAndStartPendingSend(
                 cmp.matchedLegalMove.uci,
-                Date.now()
+                Date.now(),
+                'vlm'
               );
               if (actions.length > 0) executeSyncActions(actions);
               syncSnapshot();
@@ -1746,7 +1792,7 @@ export function useOtbGameController(): OtbGameController {
           mode,
           trigger,
           timestamp: Date.now(),
-          latencyMs: resp.latencyMs,
+          latencyMs: totalLatencyMs,
           model: resp.model,
           boardVisible: resp.boardVisible,
           handPresent: resp.handPresent,
@@ -1824,7 +1870,7 @@ export function useOtbGameController(): OtbGameController {
         const legalMovesList = pendingMove
           ? enumerateLegalMoves(pendingMove.fenAfter).map((m) => `${m.uci} (${m.san})`)
           : enumerateLegalMoves(snap.currentFen).map((m) => `${m.uci} (${m.san})`);
-        const changedSquaresHint = extractTopChangedSquares(obs.diffScores, 0.25, 6);
+        const changedSquaresHint = extractDisambiguationChangedSquares(obs.diffScores);
         const activeShadowModel =
           settings.shadowCompareEnabled && settings.shadowModel !== settings.model
             ? settings.shadowModel
@@ -1905,33 +1951,29 @@ export function useOtbGameController(): OtbGameController {
           consecutiveUnchangedRef.current = 0;
           const oppMove = latestSnap.pendingOpponent.move;
           const resolvedReply = resolveUciMove(oppMove.fenAfter, resp.detectedUci);
-          const diffs = obs.diffScores;
-          const isDirectRecapture = resolvedReply ? resolvedReply.to === oppMove.to : false;
-          const replyFromDiff =
-            resolvedReply && diffs ? (diffs[squareToIndex(resolvedReply.from)] ?? 0) : 1;
-          const replyToDiff =
-            resolvedReply && diffs ? (diffs[squareToIndex(resolvedReply.to)] ?? 0) : 1;
-          const replyHasPhysicalDiff =
-            !diffs ||
-            (replyFromDiff >= 0.22 &&
-              (isDirectRecapture ||
-                (replyToDiff >= 0.18 && Math.max(replyFromDiff, replyToDiff) >= 0.32)));
+          const replyCheck = resolvedReply
+            ? verifyVlmMoveAgainstLocalDiff(
+                resolvedReply,
+                obs.diffScores,
+                obs.perspectiveBleedDir,
+                { allowRecaptureOnSquare: oppMove.to }
+              )
+            : null;
 
-          if (resolvedReply && resp.confidence >= 0.85 && replyHasPhysicalDiff) {
-            // Route through cancelable PENDING_SEND (1.5s undo window + spoken readout) rather
-            // than silently committing immediately.
+          if (resolvedReply && resp.confidence >= 0.85 && replyCheck?.supported) {
+            // Route through cancelable PENDING_SEND (spoken readout + 1.5s undo window + Cancel)
+            // rather than silently committing immediately.
             syncKind = 'matched_opponent_and_player_move';
             matchedLegalMove = resolvedReply;
             const { result, actions } = sm.confirmOpponentAndStartPendingSend(
               resolvedReply.uci,
-              Date.now()
+              Date.now(),
+              'vlm'
             );
             if (actions.length > 0) executeSyncActions(actions);
             syncSnapshot();
             if (result.ok) {
               uncertainSinceMsRef.current = null;
-              lastEscalatedAtRef.current = 0;
-              lastEscalatedFingerprintRef.current = null;
               lastAiSpokenMismatchFpRef.current = null;
               hint = `AI confirmed opponent's ${oppMove.san} — sending ${resolvedReply.san}.`;
             }
@@ -1958,22 +2000,30 @@ export function useOtbGameController(): OtbGameController {
           consecutiveUnchangedRef.current = 0;
           const resolved = resolveUciMove(latestSnap.currentFen, resp.detectedUci);
           if (resolved) {
-            const fromDiff = obs.diffScores
-              ? (obs.diffScores[squareToIndex(resolved.from)] ?? 0)
-              : 1;
-            syncKind = 'matched_legal_move';
-            matchedLegalMove = resolved;
-            if (resp.confidence >= 0.78 && fromDiff >= 0.2) {
-              const { result, actions } = sm.submitManualMove(resolved.uci, Date.now());
-              if (actions.length > 0) executeSyncActions(actions, frameImg);
+            const diffCheck = verifyVlmMoveAgainstLocalDiff(
+              resolved,
+              obs.diffScores,
+              obs.perspectiveBleedDir
+            );
+            if (resp.confidence >= 0.78 && diffCheck.supported) {
+              syncKind = 'matched_legal_move';
+              matchedLegalMove = resolved;
+              // Route through spoken, cancelable PENDING_SEND ("Sending ..." + 1.5s Cancel window)
+              // instead of silently submitting immediately.
+              const { result, actions } = sm.startPendingSendFromVlm(resolved.uci, Date.now());
+              if (actions.length > 0) executeSyncActions(actions);
               syncSnapshot();
               if (result.ok) {
                 uncertainSinceMsRef.current = null;
-                lastEscalatedAtRef.current = 0;
-                lastEscalatedFingerprintRef.current = null;
                 lastAiSpokenMismatchFpRef.current = null;
-                hint = `AI confirmed your move ${resolved.san} (${resolved.from} → ${resolved.to}).`;
+                hint = `AI detected ${resolved.san} (${resolved.from} → ${resolved.to}) — sending...`;
               }
+            } else {
+              // Reject unverified hallucination (e.g. single-square flicker where destination had 0 diff)
+              syncKind = 'matched_current';
+              matchedLegalMove = null;
+              hint = null;
+              uncertainSinceMsRef.current = null;
             }
           }
         } else if (verdict === 'hand_present' || resp.handPresent) {
@@ -2433,10 +2483,16 @@ export function useOtbGameController(): OtbGameController {
       eng.injectUndoToReference();
       setSimPhysicalFen(eng.getPhysicalFen());
     }
+    const nowImg = captureCurrentFrameImageData();
+    if (nowImg) {
+      lastEscalatedFingerprintRef.current = computeFrameFingerprint(nowImg);
+    }
+    lastEscalatedAtRef.current = Date.now();
+    uncertainSinceMsRef.current = null;
     const actions = sm.cancelPendingSend(Date.now());
     executeSyncActions(actions);
     syncSnapshot();
-  }, [executeSyncActions, syncSnapshot, unlockAudio]);
+  }, [captureCurrentFrameImageData, executeSyncActions, syncSnapshot, unlockAudio]);
 
   const enterTimeScramble = useCallback(() => {
     void unlockAudio();

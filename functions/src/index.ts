@@ -414,6 +414,7 @@ export const visionProxy = onRequest(
       pendingOpponentMove: payload.pendingOpponentMove,
       changedSquaresHint: payload.changedSquaresHint,
       hasBeforeAfterSplit: payload.hasBeforeAfterSplit,
+      hasGridOverlay: payload.hasGridOverlay,
     });
     const fallbackOrientation = payload.expectedOrientation ?? 'white';
     // Use minimal effort for calibration and low effort for move disambiguation / full FEN resync
@@ -520,6 +521,7 @@ export const visionProxy = onRequest(
         pendingOpponentMove: payload.pendingOpponentMove ?? null,
         changedSquaresHint: payload.changedSquaresHint ?? null,
         hasBeforeAfterSplit: payload.hasBeforeAfterSplit ?? false,
+        hasGridOverlay: payload.hasGridOverlay ?? false,
         legalMovesCount: payload.legalMoves?.length ?? 0,
         boardVisible: primary.boardVisible,
         handPresent: primary.handPresent,
@@ -575,6 +577,7 @@ export const visionProxy = onRequest(
       pendingOpponentMove: payload.pendingOpponentMove ?? null,
       changedSquaresHint: payload.changedSquaresHint ?? null,
       hasBeforeAfterSplit: payload.hasBeforeAfterSplit ?? false,
+      hasGridOverlay: payload.hasGridOverlay ?? false,
       legalMovesCount: payload.legalMoves?.length ?? 0,
       finishReason: err instanceof UpstreamHttpError ? err.finishReason : null,
       nativeFinishReason: err instanceof UpstreamHttpError ? err.nativeFinishReason : null,

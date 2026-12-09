@@ -621,4 +621,79 @@ describe('GameSyncStateMachine — Calm repeats & fast back-to-back play', () =>
     sm.onObservation(wrongObs(105000));
     expect(cues.filter((c) => c.type === 'MISMATCH_WARNING')).toHaveLength(3);
   });
+
+  it('routes VLM-detected player moves through spoken cancelable PENDING_SEND without local STAY auto-cancel', () => {
+    const cues: AudioCue[] = [];
+    const submitted: string[] = [];
+    const fen = 'rn1q1rk1/pp3ppp/2pbpn2/6B1/3PN3/3Q1N2/PPP2PPP/R4RK1 b - - 5 11';
+    const sm = new GameSyncStateMachine(
+      { undoWindowMs: 1500 },
+      {
+        onAudioCue: (cue) => cues.push(cue),
+        onSubmitMove: (uci) => submitted.push(uci),
+      }
+    );
+
+    sm.startGame({
+      gameId: 'g-vlm-pending',
+      playerColor: 'b',
+      initialFen: fen,
+      moves: [],
+      nowMs: 0,
+    });
+    expect(sm.getSnapshot().phase).toBe('YOUR_TURN');
+
+    // VLM detects Be7 (d6e7) -> enters PENDING_SEND with spoken readout and source='vlm'
+    const startRes = sm.startPendingSendFromVlm('d6e7', 1000);
+    expect(startRes.result.ok).toBe(true);
+    expect(sm.getSnapshot().phase).toBe('PENDING_SEND');
+    expect(sm.getSnapshot().pendingOutgoing?.source).toBe('vlm');
+    expect(sm.getSnapshot().pendingOutgoing?.move.uci).toBe('d6e7');
+    expect(
+      cues.some((c) => c.type === 'PENDING_SEND_READOUT' && c.text.includes('Bishop e7'))
+    ).toBe(true);
+
+    // Local CV STAY observation (zero diff / unchanged probs) must NOT auto-cancel VLM PENDING_SEND
+    sm.onObservation(obs(1500, fen));
+    expect(sm.getSnapshot().phase).toBe('PENDING_SEND');
+    expect(sm.getSnapshot().pendingOutgoing?.remainingUndoMs).toBe(1000);
+
+    // Hand entering frame still pauses the countdown
+    sm.onObservation(obs(2000, fen, { isHandPresent: true }));
+    expect(sm.getSnapshot().pendingOutgoing?.pausedByHand).toBe(true);
+    sm.tick(4000);
+    expect(sm.getSnapshot().phase).toBe('PENDING_SEND');
+    expect(submitted).toHaveLength(0);
+
+    // Hand clears and remaining 1000ms elapses -> commits cleanly with REQUEST_REFERENCE_FRAME
+    sm.onObservation(obs(4100, fen, { isHandPresent: false }));
+    const commitActions = sm.tick(5200);
+    expect(sm.getSnapshot().phase).toBe('WAITING_OPPONENT_ONLINE');
+    expect(submitted).toEqual(['d6e7']);
+    expect(commitActions.some((a) => a.type === 'REQUEST_REFERENCE_FRAME')).toBe(true);
+
+    // Second scenario: user hears wrong VLM move ("Sending Knight d7") and cancels manually
+    const submitted2: string[] = [];
+    const sm2 = new GameSyncStateMachine(
+      { undoWindowMs: 1500 },
+      { onSubmitMove: (uci) => submitted2.push(uci) }
+    );
+    sm2.startGame({
+      gameId: 'g-vlm-cancel',
+      playerColor: 'b',
+      initialFen: fen,
+      moves: [],
+      nowMs: 0,
+    });
+    const wrongRes = sm2.startPendingSendFromVlm('b8d7', 1000);
+    expect(wrongRes.result.ok).toBe(true);
+    expect(sm2.getSnapshot().phase).toBe('PENDING_SEND');
+    const cancelActions = sm2.cancelPendingSend(1400);
+    expect(sm2.getSnapshot().phase).toBe('YOUR_TURN');
+    expect(sm2.getSnapshot().currentFen).toBe(fen);
+    expect(submitted2).toHaveLength(0);
+    expect(
+      cancelActions.some((a) => a.type === 'AUDIO_CUE' && a.cue.type === 'SEND_CANCELED')
+    ).toBe(true);
+  });
 });

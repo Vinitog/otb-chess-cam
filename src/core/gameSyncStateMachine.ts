@@ -533,7 +533,9 @@ export class GameSyncStateMachine {
           break;
         }
 
-        if (this.comboBaseFen && this.comboOpponentMove) {
+        const isVlmPending = this.pendingOutgoing.source === 'vlm';
+
+        if (!isVlmPending && this.comboBaseFen && this.comboOpponentMove) {
           // Fast-combo PENDING_SEND: diff reference is still S_0 (before opponent move).
           const verify = this.tracker.verifyOpponentMove(
             observation,
@@ -586,10 +588,10 @@ export class GameSyncStateMachine {
               },
               actions
             );
-            this.enterPendingSend(verify.playerReplyCandidate.move, nowMs, actions);
+            this.enterPendingSend(verify.playerReplyCandidate.move, nowMs, actions, 'local');
             break;
           }
-        } else {
+        } else if (!isVlmPending) {
           const evaluation = this.tracker.evaluateFrame(observation);
 
           // Board physically returned to S_curr -> cancel outgoing move!
@@ -642,11 +644,15 @@ export class GameSyncStateMachine {
           }
         }
 
-        // Advance physical undo countdown
-        const delta = Math.max(0, nowMs - this.lastUndoTickMs);
-        this.undoAccumulatedMs += delta;
-        this.lastUndoTickMs = nowMs;
-        this.pendingOutgoing.pausedByHand = false;
+        // Advance physical undo countdown (do not charge hand-paused time when resuming)
+        if (this.pendingOutgoing.pausedByHand) {
+          this.pendingOutgoing.pausedByHand = false;
+          this.lastUndoTickMs = nowMs;
+        } else {
+          const delta = Math.max(0, nowMs - this.lastUndoTickMs);
+          this.undoAccumulatedMs += delta;
+          this.lastUndoTickMs = nowMs;
+        }
         this.pendingOutgoing.remainingUndoMs = Math.max(
           0,
           this.config.undoWindowMs - this.undoAccumulatedMs
@@ -817,7 +823,9 @@ export class GameSyncStateMachine {
     const actions: GameSyncOutputAction[] = [];
 
     if (this.phase === 'PENDING_SEND' && this.pendingOutgoing) {
-      if (!this.pendingOutgoing.pausedByHand) {
+      if (this.pendingOutgoing.pausedByHand) {
+        this.lastUndoTickMs = nowMs;
+      } else {
         const delta = Math.max(0, nowMs - this.lastUndoTickMs);
         this.undoAccumulatedMs += delta;
         this.lastUndoTickMs = nowMs;
@@ -939,7 +947,8 @@ export class GameSyncStateMachine {
    */
   public confirmOpponentAndStartPendingSend(
     playerUci: string,
-    nowMs = Date.now()
+    nowMs = Date.now(),
+    source: 'local' | 'vlm' = 'vlm'
   ): { result: ManualMoveResult; actions: GameSyncOutputAction[] } {
     const actions: GameSyncOutputAction[] = [];
     if (
@@ -967,11 +976,61 @@ export class GameSyncStateMachine {
       };
     }
 
-    this.confirmOpponentAndEnterPendingSend(replyDetail, nowMs, actions);
+    this.confirmOpponentAndEnterPendingSend(replyDetail, nowMs, actions, source);
     this.notifyStateChange();
 
     return {
       result: { ok: true, move: replyDetail },
+      actions,
+    };
+  }
+
+  /**
+   * Enter cancelable PENDING_SEND (spoken "Sending ..." readout + 1.5s undo window + Cancel button)
+   * for a player move identified by VLM disambiguation during YOUR_TURN.
+   */
+  public startPendingSendFromVlm(
+    uci: string,
+    nowMs = Date.now()
+  ): { result: ManualMoveResult; actions: GameSyncOutputAction[] } {
+    const actions: GameSyncOutputAction[] = [];
+    if (this.phase !== 'YOUR_TURN') {
+      return {
+        result: {
+          ok: false,
+          error: `Cannot start VLM pending send during phase ${this.phase}.`,
+        },
+        actions,
+      };
+    }
+
+    const chess = new Chess(this.currentFen);
+    if (chess.turn() !== this.playerColor) {
+      return {
+        result: {
+          ok: false,
+          error: 'Not your turn.',
+        },
+        actions,
+      };
+    }
+
+    const detail = resolveUciMove(this.currentFen, uci);
+    if (!detail) {
+      return {
+        result: {
+          ok: false,
+          error: `Illegal move "${uci}".`,
+        },
+        actions,
+      };
+    }
+
+    this.enterPendingSend(detail, nowMs, actions, 'vlm');
+    this.notifyStateChange();
+
+    return {
+      result: { ok: true, move: detail },
       actions,
     };
   }
@@ -1151,13 +1210,15 @@ export class GameSyncStateMachine {
   private enterPendingSend(
     move: MoveDetail,
     nowMs: number,
-    actions: GameSyncOutputAction[]
+    actions: GameSyncOutputAction[],
+    source: 'local' | 'vlm' = 'local'
   ): void {
     this.pendingOutgoing = {
       move,
       enteredAtMs: nowMs,
       remainingUndoMs: this.config.undoWindowMs,
       pausedByHand: false,
+      source,
     };
     this.undoAccumulatedMs = 0;
     this.lastUndoTickMs = nowMs;
@@ -1361,7 +1422,8 @@ export class GameSyncStateMachine {
   private confirmOpponentAndEnterPendingSend(
     playerReply: MoveDetail,
     nowMs: number,
-    actions: GameSyncOutputAction[]
+    actions: GameSyncOutputAction[],
+    source: 'local' | 'vlm' = 'local'
   ): void {
     if (!this.pendingOpponent) return;
     const baseFen = this.currentFen;
@@ -1398,7 +1460,7 @@ export class GameSyncStateMachine {
     // Keep S_0 + oppMove context so PENDING_SEND can detect if user undoes their reply back to S_1
     this.comboBaseFen = baseFen;
     this.comboOpponentMove = oppMove;
-    this.enterPendingSend(playerReply, nowMs, actions);
+    this.enterPendingSend(playerReply, nowMs, actions, source);
   }
 
   private inferLocalGameOver(chess: Chess): { status: GameStatus; winner?: PlayerColor } {

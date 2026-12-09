@@ -531,6 +531,8 @@ export interface PendingOutgoingMove {
   remainingUndoMs: number;
   /** True when countdown is paused due to hand returning to frame. */
   pausedByHand: boolean;
+  /** Origin of the detection: local CV tracker or VLM disambiguation. */
+  source?: 'local' | 'vlm';
 }
 
 export interface PendingOpponentMove {

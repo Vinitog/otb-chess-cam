@@ -9,6 +9,7 @@ export interface PromptContext {
   pendingOpponentMove?: string;
   changedSquaresHint?: string[];
   hasBeforeAfterSplit?: boolean;
+  hasGridOverlay?: boolean;
 }
 
 export const SYSTEM_PROMPT = `You are a precision computer-vision assistant for an Over-The-Board (OTB) chess camera app.
@@ -38,11 +39,13 @@ export function buildUserPrompt(ctx: PromptContext): string {
       `Expected orientation hint: "${ctx.expectedOrientation}" (verify visually from pieces/labels; override if clearly opposite).`
     );
   }
-  if (ctx.expectedFen) {
+  // Only supply expectedFen for BEFORE/AFTER move disambiguation — NEVER for resync or
+  // calibrate_and_sync, which MUST read the physical board 100% blind to prevent confirmation bias.
+  if (ctx.expectedFen && ctx.mode === 'disambiguate') {
     const placement = ctx.expectedFen.trim().split(/\s+/)[0];
-    hints.push(`Expected logical position FEN placement (rank 8 to rank 1): "${placement}".`);
+    hints.push(`BEFORE reference position FEN placement (rank 8 to rank 1): "${placement}".`);
   }
-  if (ctx.hintCorners) {
+  if (ctx.hintCorners && (ctx.mode === 'calibrate' || ctx.mode === 'calibrate_and_sync')) {
     const scaled = ctx.hintCorners.map(([x, y]) => [Math.round(x * 1000), Math.round(y * 1000)]);
     hints.push(
       `Previous corners [a8, h8, h1, a1] in 0..1000 coords were ${JSON.stringify(scaled)} (re-locate accurately if the camera or board shifted).`
@@ -74,37 +77,36 @@ Rules:
   }
 
   if (ctx.mode === 'resync') {
-    return `Task: Read the physical chess pieces currently standing on the 8x8 board and compare with the expected position.${hintBlock}
+    const gridDesc = ctx.hasGridOverlay
+      ? 'The image is cropped upright around the chessboard with the calibrated 8x8 blue square grid and algebraic rank/file labels (a-h, 1-8) overlaid. For EVERY piece, trace down to its circular BASE on the flat board surface to read the exact blue grid cell it stands on — ignore upper piece tops/heads leaning into adjacent cells!'
+      : 'Read every physical piece directly from the 8x8 chessboard in the photo, tracing each piece down to its circular BASE on the flat board surface.';
+
+    return `Task: Perform a completely independent, blind visual inventory of ALL physical chess pieces currently standing on the 8x8 board.
+${gridDesc}${hintBlock}
 Return ONLY this JSON object:
 {
   "boardVisible": true,
   "handPresent": false,
   "orientation": "white",
   "fenPlacement": "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR",
-  "matchesExpected": false,
-  "discrepancies": [
-    { "square": "e2", "expected": "wP", "observed": "Empty" },
-    { "square": "e4", "expected": "Empty", "observed": "wP" }
-  ],
-  "suggestedHint": "White pawn has moved from e2 to e4.",
   "confidence": 0.90,
   "issues": []
 }
 Rules:
-- "fenPlacement" MUST be a valid 8-rank FEN piece-placement string from rank 8 down to rank 1, files a to h (uppercase = White PNBRQK, lowercase = Black pnbrqk, digits 1-8 = empty squares, each rank sums to 8).
-- CRITICAL: Visually verify EVERY square directly from the photo — NEVER blindly copy expectedFen! If a square expected to hold a piece is visibly empty, or a piece sits on a different square, you MUST report the true observed placement and list every discrepancy.
-- Piece labels in discrepancies must use: "Empty", "wP", "wN", "wB", "wR", "wQ", "wK", "bP", "bN", "bB", "bR", "bQ", "bK".
-- Keep "suggestedHint" concise (max 1 sentence) and directly actionable for the player.`;
+- "fenPlacement" MUST be a valid 8-rank FEN piece-placement string from rank 8 down to rank 1, files a to h (uppercase = White PNBRQK, lowercase = Black pnbrqk, digits 1-8 = empty squares, each rank sums to exactly 8).
+- Scan methodically rank by rank from rank 8 down to rank 1, file a through file h, verifying each piece's color, silhouette (Pawn, Knight, Bishop, Rook, Queen, King), and the exact square containing its circular BASE.
+- Do NOT assume any standard opening or expected position — report ONLY what is visibly standing on each square in this photo.
+- If a square only shows a tall neighboring piece leaning across it (no circular base on that square), that square is EMPTY.`;
   }
 
   if (ctx.mode === 'disambiguate') {
     const splitDesc = ctx.hasBeforeAfterSplit
-      ? 'The image contains two clearly labeled panels of the cropped chessboard with the calibrated 8x8 blue square grid and rank/file labels (a-h, 1-8) overlaid: BEFORE (the known reference position) and AFTER (the current live camera frame). Compare BEFORE vs AFTER directly and read the exact blue grid cell containing the piece BASE.'
+      ? 'The image contains two clearly labeled panels of the cropped chessboard with the calibrated 8x8 blue square grid and rank/file labels (a-h, 1-8) overlaid: BEFORE (the reference frame) and AFTER (the current live camera frame). Compare BEFORE vs AFTER directly and read the exact blue grid cell containing each piece BASE.'
       : 'The image shows the current live cropped chessboard with the calibrated 8x8 blue square grid and rank/file labels (a-h, 1-8) overlaid.';
 
     const changedHint =
       ctx.changedSquaresHint && ctx.changedSquaresHint.length > 0
-        ? `\n- Local visual sensor flagged changes near squares: ${ctx.changedSquaresHint.join(', ')} (note: on angled views, a tall piece can cast visual bleed 1-2 squares behind its base).`
+        ? `\n- Noisy local pixel-diff sensor noticed changes near: ${ctx.changedSquaresHint.join(', ')} (WARNING: this often includes glare, shadows, rim jitter, and 3D piece tops leaning 1-2 squares above their true base — NEVER trust this list blindly; ALWAYS verify directly from the BEFORE vs AFTER panels!).`
         : '';
 
     if (ctx.pendingOpponentMove) {
@@ -146,7 +148,7 @@ Rules:
         ? `\n- Legal moves available from BEFORE position (format "uci (SAN)"): ${ctx.legalMoves.join(', ')}`
         : '';
 
-    return `Task: Identify which single legal move (if any) was just played on the physical board.
+    return `Task: Identify which single legal move (if any) was just played on the physical board between BEFORE and AFTER.
 ${splitDesc}${hintBlock}${movesList}${changedHint}
 
 Return ONLY this JSON object:
@@ -160,16 +162,20 @@ Return ONLY this JSON object:
 }
 Rules:
 - "verdict" MUST be one of:
-  * "matched_legal_move": a single legal move from the provided legal moves list was clearly played between BEFORE and AFTER. "uci" MUST exactly match one of the provided UCI strings!
-  * "unchanged": no piece actually moved (only lighting/shadow/camera jitter). Set "uci": null.
+  * "matched_legal_move": a single legal move from the provided legal moves list was UNAMBIGUOUSLY played between BEFORE and AFTER. "uci" MUST exactly match one of the provided UCI strings!
+  * "unchanged": no piece actually moved between BEFORE and AFTER (only lighting/glare/shadow/camera jitter). Set "uci": null.
   * "mismatch": an illegal move, multiple pieces moved, or half-completed castling occurred. Set "uci": null and explain concisely in "suggestedHint".
   * "hand_present": a hand/arm is currently blocking the board. Set "uci": null.
-- Focus on the base square where a piece disappeared and the base square where it landed; ignore 3D projection of piece tops onto neighboring squares.
+- MANDATORY 4-STEP CHECK BEFORE OUTPUTTING "matched_legal_move":
+  1. UNCHANGED CHECK: First compare BEFORE vs AFTER directly. If every piece is standing in the same place in BEFORE and AFTER, you MUST return "verdict": "unchanged" with "uci": null — NEVER invent or force a move because of a noisy sensor hint or a discrepancy with expectedFen!
+  2. ORIGIN CHECK: Inspect the candidate move's exact "from" square in BEFORE vs AFTER. The piece on "from" in BEFORE MUST be visibly GONE in AFTER! If the same piece is still sitting on "from" in AFTER (e.g. a knight still visibly sitting on b8), ELIMINATE that candidate immediately!
+  3. DESTINATION BASE CHECK: Locate the circular BASE (where the piece touches the flat board surface, NEVER its leaning top/mitre/head!) of the newly arrived piece in AFTER. On angled views, a tall piece (bishop, knight, rook, queen, king) leans across the adjacent square toward the top of the image — trace down to its circular base to read the true "to" square, and confirm that base was NOT there in BEFORE!
+  4. PIECE TYPE CHECK: Confirm the piece silhouette that disappeared from "from" and appeared on "to" matches the UCI move (e.g. Bishop vs Knight vs Pawn).
 - CRITICAL FOR SLIDING PIECES (Rook, Queen, Bishop) ON OBLIQUE VIEWS: Trace the ENTIRE rank, file, or diagonal from the vacated origin square all the way to the far edge of the board in AFTER. Explicitly verify that closer candidate squares (e.g., d8/c8 or d1/c1) are visibly EMPTY before choosing a destination — never guess a closer empty square when the piece actually slid further (e.g., to b8/b1), even if the destination is near the far edge or partially behind a foreground piece!`;
   }
 
-  // calibrate_and_sync
-  return `Task: Simultaneously calibrate the 8x8 playable grid corners on the flat board plane AND read all physical pieces on the board.${hintBlock}
+  // calibrate_and_sync (100% blind piece reading — never bias with expectedFen!)
+  return `Task: Simultaneously calibrate the 8x8 playable grid corners on the flat board plane AND perform an independent, blind visual inventory of all physical pieces on the board.${hintBlock}
 Return ONLY this JSON object:
 {
   "boardVisible": true,
@@ -182,15 +188,11 @@ Return ONLY this JSON object:
     "a1": [x, y]
   },
   "fenPlacement": "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR",
-  "matchesExpected": true,
-  "discrepancies": [],
-  "suggestedHint": "Board matches expected position.",
   "confidence": 0.91,
   "issues": []
 }
 Rules:
 - Corners MUST be [x, y] in 0..1000 on the flat playing surface (at piece bases, extrapolating straight grid borders behind tall pieces — NEVER on piece tops), tracing CLOCKWISE a8 -> h8 -> h1 -> a1.
-- "fenPlacement" MUST have 8 slash-separated ranks (rank 8 down to rank 1), each summing to exactly 8 squares.
-- CRITICAL: Visually verify EVERY square directly from the photo — NEVER blindly copy expectedFen! If an expected piece is missing from its square or sits on a different square, report the actual observed FEN and list every discrepancy.
-- Piece labels in discrepancies: "Empty", "wP", "wN", "wB", "wR", "wQ", "wK", "bP", "bN", "bB", "bR", "bQ", "bK".`;
+- "fenPlacement" MUST have 8 slash-separated ranks (rank 8 down to rank 1, files a to h), each summing to exactly 8 squares (uppercase = White PNBRQK, lowercase = Black pnbrqk, digits 1-8 = empty).
+- Scan methodically rank by rank from the photo, tracing each piece down to its circular BASE on the flat board plane — ignore tall piece tops leaning across adjacent empty squares.`;
 }

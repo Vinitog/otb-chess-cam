@@ -8,6 +8,7 @@ import {
 import {
   fenToBoardClasses,
   indexToSquare,
+  squareToIndex,
   enumerateLegalMoves,
 } from '../core/legalMoveTracker.ts';
 import {
@@ -249,6 +250,7 @@ export interface VlmVisionRequestPayload {
   pendingOpponentMove?: string;
   changedSquaresHint?: string[];
   hasBeforeAfterSplit?: boolean;
+  hasGridOverlay?: boolean;
 }
 
 export interface CornerRefinementOptions {
@@ -680,6 +682,133 @@ export function extractTopChangedSquares(
   }
   items.sort((a, b) => b.v - a.v);
   return items.slice(0, limit).map((x) => x.sq);
+}
+
+/**
+ * Determine whether a 64-square diff map represents a real physical piece change rather than
+ * single-square glare, shadow jitter, or camera exposure flicker.
+ * A real chess move changes at least 2 squares (from + to, or oblique bleed neighbor), unless
+ * an extreme single-square occlusion exceeds 0.65.
+ */
+export function hasMeaningfulBoardChange(
+  diffScores: readonly number[] | null | undefined
+): boolean {
+  if (!diffScores || diffScores.length !== 64) return false;
+  let maxDiff = 0;
+  let secondMaxDiff = 0;
+  let moderateDiffCount = 0;
+  for (let i = 0; i < 64; i++) {
+    const v = diffScores[i] ?? 0;
+    if (v >= maxDiff) {
+      secondMaxDiff = maxDiff;
+      maxDiff = v;
+    } else if (v > secondMaxDiff) {
+      secondMaxDiff = v;
+    }
+    if (v >= 0.22) moderateDiffCount++;
+  }
+  return (
+    (maxDiff >= 0.32 && secondMaxDiff >= 0.16) ||
+    (maxDiff >= 0.28 && moderateDiffCount >= 2) ||
+    maxDiff >= 0.65
+  );
+}
+
+/**
+ * Extract high-signal changed square hints for VLM move disambiguation, keeping at most 4 strong
+ * squares (>= 0.30) to avoid polluting the prompt with faint corner/rim jitter, while falling back
+ * to a lower threshold (>= 0.24, max 3) for genuinely low-contrast moves.
+ */
+export function extractDisambiguationChangedSquares(
+  diffScores: readonly number[] | null | undefined
+): string[] {
+  const strong = extractTopChangedSquares(diffScores, 0.3, 4);
+  if (strong.length >= 2) return strong;
+  return extractTopChangedSquares(diffScores, 0.24, 3);
+}
+
+export interface VlmMoveDiffVerification {
+  supported: boolean;
+  fromDiff: number;
+  toDiff: number;
+  toBleedDiff: number;
+  reason: string;
+}
+
+/**
+ * Verify that a VLM-proposed legal move is physically supported by the local 64-square diff map:
+ * both the vacated origin square AND the destination square (or its oblique 1-step 3D projection
+ * neighbor, excluding the origin square itself) must show real visual change. Prevents VLM
+ * hallucinations from single-square lighting/glare flicker while allowing low-contrast oblique slides.
+ */
+export function verifyVlmMoveAgainstLocalDiff(
+  move: MoveDetail,
+  diffScores: readonly number[] | null | undefined,
+  perspectiveBleedDir?: readonly [number, number] | null,
+  options?: { allowRecaptureOnSquare?: string | null }
+): VlmMoveDiffVerification {
+  if (!diffScores || diffScores.length !== 64) {
+    return {
+      supported: true,
+      fromDiff: 1,
+      toDiff: 1,
+      toBleedDiff: 0,
+      reason: 'no_diff_map',
+    };
+  }
+
+  const fromIdx = squareToIndex(move.from);
+  const toIdx = squareToIndex(move.to);
+  const fromDiff = diffScores[fromIdx] ?? 0;
+  const toDiff = diffScores[toIdx] ?? 0;
+
+  const sampleBleedNeighbor = (sqIdx: number, excludeIdx: number): number => {
+    if (!perspectiveBleedDir) return 0;
+    const [df, dr] = perspectiveBleedDir;
+    if (df === 0 && dr === 0) return 0;
+    const f = (sqIdx % 8) + df;
+    const r = Math.floor(sqIdx / 8) + dr;
+    if (f < 0 || f >= 8 || r < 0 || r >= 8) return 0;
+    const nIdx = r * 8 + f;
+    if (nIdx === excludeIdx) return 0;
+    return diffScores[nIdx] ?? 0;
+  };
+
+  const fromBleedDiff = sampleBleedNeighbor(fromIdx, toIdx);
+  const toBleedDiff = sampleBleedNeighbor(toIdx, fromIdx);
+
+  const fromSupported = fromDiff >= 0.18 || (fromDiff >= 0.12 && fromBleedDiff >= 0.28);
+  const isDirectRecapture = Boolean(
+    options?.allowRecaptureOnSquare && move.to === options.allowRecaptureOnSquare
+  );
+  const toSupported =
+    isDirectRecapture || toDiff >= 0.18 || (toDiff >= 0.08 && toBleedDiff >= 0.28);
+  const peakOk = Math.max(fromDiff, toDiff, toBleedDiff) >= 0.28;
+
+  if (!fromSupported) {
+    return { supported: false, fromDiff, toDiff, toBleedDiff, reason: 'origin_unchanged' };
+  }
+  if (!toSupported) {
+    return { supported: false, fromDiff, toDiff, toBleedDiff, reason: 'destination_unchanged' };
+  }
+  if (!peakOk) {
+    return { supported: false, fromDiff, toDiff, toBleedDiff, reason: 'diff_too_weak' };
+  }
+
+  // For castling, confirm at least one rook square also changed so half-castling isn't accepted
+  if (move.flags.includes('k') || move.flags.includes('q')) {
+    let maxRookDiff = 0;
+    for (const sqIdx of move.changedSquares) {
+      if (sqIdx === fromIdx || sqIdx === toIdx) continue;
+      const d = diffScores[sqIdx] ?? 0;
+      if (d > maxRookDiff) maxRookDiff = d;
+    }
+    if (maxRookDiff < 0.16) {
+      return { supported: false, fromDiff, toDiff, toBleedDiff, reason: 'castling_rook_unchanged' };
+    }
+  }
+
+  return { supported: true, fromDiff, toDiff, toBleedDiff, reason: 'supported' };
 }
 
 export interface AutoEscalationGateInput {
@@ -1505,6 +1634,7 @@ export async function requestVisionProxy(
       pendingOpponentMove: payload.pendingOpponentMove,
       changedSquaresHint: payload.changedSquaresHint,
       hasBeforeAfterSplit: payload.hasBeforeAfterSplit,
+      hasGridOverlay: payload.hasGridOverlay,
     }),
   });
 
