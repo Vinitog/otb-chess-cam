@@ -135,7 +135,12 @@ export function PlayView({ controller, showMaiaEval, onBackLayersChange }: PlayV
       layers.push({
         id: 'game-screen',
         onBack: () => {
-          if (snapshot.phase === 'GAME_OVER' || snapshot.moveHistory.length === 0) {
+          if (
+            snapshot.phase === 'GAME_OVER' ||
+            (snapshot.moveHistory.length === 0 &&
+              !snapshot.pendingOpponent &&
+              !snapshot.pendingOutgoing)
+          ) {
             controller.resetGame();
           } else {
             setShowLeaveGameConfirm(true);
@@ -188,6 +193,8 @@ export function PlayView({ controller, showMaiaEval, onBackLayersChange }: PlayV
     preGameManualAdjust,
     snapshot.phase,
     snapshot.moveHistory.length,
+    snapshot.pendingOpponent,
+    snapshot.pendingOutgoing,
     showMoreDrawer,
     showCameraModal,
     modalManualAdjust,

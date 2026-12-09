@@ -804,6 +804,87 @@ describe('Event & Game Stream Lifecycle', () => {
 
     await adapter.disconnect();
   });
+
+  it('detachGame() stops active game stream without resigning, suppresses auto-reattach, and allows explicit resume', async () => {
+    const eventStream = createControlledStream();
+    let gameStreamOpenCount = 0;
+    const gameStreams: ReturnType<typeof createControlledStream>[] = [];
+
+    const mockFetch: typeof fetch = async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/api/account') return jsonResponse({ id: 'alice', username: 'Alice' });
+      if (url.pathname === '/api/stream/event') return streamResponse(eventStream.stream);
+      if (url.pathname === '/api/board/game/stream/live9') {
+        gameStreamOpenCount += 1;
+        const gs = createControlledStream();
+        gameStreams.push(gs);
+        return streamResponse(gs.stream);
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    };
+
+    const adapter = new LichessPlatformAdapter({
+      fetchFn: mockFetch,
+      storage: new MemoryStorage(),
+      autoAttachOngoingGames: true,
+    });
+    const events: PlatformEvent[] = [];
+    adapter.onEvent((e) => events.push(e));
+
+    await adapter.connect({ token: 'lip_test' });
+    eventStream.pushJsonLine({
+      type: 'gameStart',
+      game: { gameId: 'live9', color: 'white', compat: { board: true } },
+    });
+    await flushAsync();
+    expect(adapter.getActiveGameId()).toBe('live9');
+    expect(gameStreamOpenCount).toBe(1);
+
+    gameStreams[0]!.pushJsonLine({
+      type: 'gameFull',
+      id: 'live9',
+      white: { id: 'alice', name: 'Alice' },
+      black: { id: 'bob', name: 'Bob' },
+      initialFen: 'startpos',
+      state: { type: 'gameState', moves: 'e2e4', status: 'started', wtime: 600000, btime: 600000 },
+    });
+    await flushAsync();
+
+    // User clicks "Return to Home" -> detach without disconnecting /api/stream/event
+    events.length = 0;
+    adapter.detachGame();
+    expect(adapter.getActiveGameId()).toBeNull();
+    expect(adapter.isConnected()).toBe(true);
+    expect(adapter.getOngoingGames()).toHaveLength(1);
+
+    // Late gameState on the aborted stream must NOT emit anything
+    gameStreams[0]!.pushJsonLine({
+      type: 'gameState',
+      moves: 'e2e4 e7e5',
+      status: 'started',
+      wtime: 600000,
+      btime: 595000,
+    });
+    await flushAsync();
+    expect(events).toEqual([]);
+
+    // Repeated gameStart from event stream must NOT auto-yank the user back into the detached game
+    eventStream.pushJsonLine({
+      type: 'gameStart',
+      game: { gameId: 'live9', color: 'white', compat: { board: true } },
+    });
+    await flushAsync();
+    expect(adapter.getActiveGameId()).toBeNull();
+    expect(gameStreamOpenCount).toBe(1);
+
+    // Explicit "Resume" on Home screen re-opens the game stream cleanly
+    await adapter.reconnectToOngoingGame('live9');
+    await flushAsync();
+    expect(adapter.getActiveGameId()).toBe('live9');
+    expect(gameStreamOpenCount).toBe(2);
+
+    await adapter.disconnect();
+  });
 });
 
 /* ============================================================================

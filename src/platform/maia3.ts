@@ -663,6 +663,23 @@ export class Maia3PlatformAdapter implements PlatformAdapter {
     this.finishGame('aborted', undefined, 'Game aborted');
   }
 
+  /**
+   * Stop the active local game silently (cancels pending bot turns and clock ticks)
+   * without emitting a gameOver event or disposing the loaded ONNX worker.
+   */
+  public stopGame(): void {
+    this.cancelPendingTurn();
+    this.stopClockTicker();
+    this.gameId = null;
+    this.chess = null;
+    this.moves = [];
+    this.status = null;
+    this.winner = undefined;
+    this.clock = null;
+    this.lastEval = null;
+    this.lastTopMoves = [];
+  }
+
   public async offerDraw(): Promise<void> {
     if (!this.gameId || !this.chess || this.status !== 'started') return;
 

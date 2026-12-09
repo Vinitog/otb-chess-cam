@@ -361,7 +361,9 @@ export class GameSyncStateMachine {
       }
 
       case 'gameState': {
-        if (this.gameId && event.gameId !== this.gameId) return actions;
+        if (this.phase === 'IDLE' || !this.gameId || event.gameId !== this.gameId) {
+          return actions;
+        }
         if (event.clock) this.clock = { ...event.clock };
         this.status = event.status;
         if (event.winner) this.winner = event.winner;
@@ -421,6 +423,13 @@ export class GameSyncStateMachine {
       }
 
       case 'moveRejected': {
+        if (
+          this.phase === 'IDLE' ||
+          !this.gameId ||
+          (event.gameId && event.gameId !== this.gameId)
+        ) {
+          return actions;
+        }
         if (this.lastCommittedBeforeFen) {
           this.currentFen = this.lastCommittedBeforeFen;
           this.lastCommittedBeforeFen = null;
@@ -448,10 +457,16 @@ export class GameSyncStateMachine {
       }
 
       case 'gameOver': {
-        if (this.phase !== 'GAME_OVER') {
-          this.finishGame(event.status, event.winner, nowMs, actions);
-          this.notifyStateChange();
+        if (
+          this.phase === 'IDLE' ||
+          this.phase === 'GAME_OVER' ||
+          !this.gameId ||
+          event.gameId !== this.gameId
+        ) {
+          return actions;
         }
+        this.finishGame(event.status, event.winner, nowMs, actions);
+        this.notifyStateChange();
         return actions;
       }
 

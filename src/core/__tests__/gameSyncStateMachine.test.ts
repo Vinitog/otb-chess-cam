@@ -696,4 +696,52 @@ describe('GameSyncStateMachine — Calm repeats & fast back-to-back play', () =>
       cancelActions.some((a) => a.type === 'AUDIO_CUE' && a.cue.type === 'SEND_CANCELED')
     ).toBe(true);
   });
+
+  it('ignores stale gameState, moveRejected, and gameOver events while IDLE after reset()', () => {
+    const cues: AudioCue[] = [];
+    const sm = new GameSyncStateMachine({}, { onAudioCue: (cue) => cues.push(cue) });
+
+    sm.startGame({
+      gameId: 'maia3-1',
+      playerColor: 'w',
+      moves: ['e2e4', 'e7e5'],
+      nowMs: 1000,
+    });
+    expect(sm.getSnapshot().phase).toBe('YOUR_TURN');
+
+    // Return to Home
+    sm.reset();
+    cues.length = 0;
+    expect(sm.getSnapshot().phase).toBe('IDLE');
+    expect(sm.getSnapshot().gameId).toBeNull();
+
+    // Stale clock-tick gameState from old game must NOT jump back to board or announce moves
+    const stateActions = sm.onPlatformEvent(
+      {
+        type: 'gameState',
+        gameId: 'maia3-1',
+        moves: ['e2e4', 'e7e5'],
+        status: 'started',
+      },
+      1500
+    );
+    expect(stateActions).toEqual([]);
+    expect(sm.getSnapshot().phase).toBe('IDLE');
+    expect(sm.getSnapshot().moveHistory).toHaveLength(0);
+    expect(sm.getSnapshot().pendingOpponent).toBeNull();
+    expect(cues).toHaveLength(0);
+
+    // Stale moveRejected & gameOver while IDLE must also be ignored
+    expect(
+      sm.onPlatformEvent(
+        { type: 'moveRejected', gameId: 'maia3-1', uci: 'g1f3', reason: 'stale' },
+        1600
+      )
+    ).toEqual([]);
+    expect(
+      sm.onPlatformEvent({ type: 'gameOver', gameId: 'maia3-1', status: 'outoftime' }, 1700)
+    ).toEqual([]);
+    expect(sm.getSnapshot().phase).toBe('IDLE');
+    expect(cues).toHaveLength(0);
+  });
 });

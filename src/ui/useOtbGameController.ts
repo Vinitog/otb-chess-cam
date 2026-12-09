@@ -1709,6 +1709,7 @@ export function useOtbGameController(): OtbGameController {
         if (mode !== 'calibrate' && resp.boardVisible && !resp.handPresent && resp.fenPlacement) {
           const latestSnap = sm.getSnapshot();
           const stateUnchanged =
+            latestSnap.gameId === snap.gameId &&
             latestSnap.currentFen === snap.currentFen &&
             (latestSnap.pendingOpponent?.move.uci ?? null) ===
               (snap.pendingOpponent?.move.uci ?? null) &&
@@ -1912,6 +1913,7 @@ export function useOtbGameController(): OtbGameController {
         // Verify game state did not already advance or exit play while waiting for AI
         const latestSnap = sm.getSnapshot();
         if (
+          latestSnap.gameId !== snap.gameId ||
           latestSnap.currentFen !== snap.currentFen ||
           (latestSnap.pendingOpponent?.move.uci ?? null) !==
             (snap.pendingOpponent?.move.uci ?? null) ||
@@ -2413,13 +2415,23 @@ export function useOtbGameController(): OtbGameController {
   }, [getActivePlatform, speakSystemError]);
 
   const resetGame = useCallback(() => {
+    // Stop any running local bot clock/turn and detach any active Lichess game stream
+    // so stale gameState/gameOver ticks cannot pull the user back off the Home screen.
+    maiaAdapterRef.current?.stopGame();
+    lichessAdapterRef.current?.detachGame();
+    setLichessOngoingGames(lichessAdapterRef.current!.getOngoingGames());
+    audioManagerRef.current?.stopAll();
+
     const sm = stateMachineRef.current!;
     const actions = sm.reset();
     executeSyncActions(actions);
     syncSnapshot();
+    setRepeatCountdownMs(0);
     setMaiaEval(null);
     setMaiaTopMoves([]);
     setIsSeeking(false);
+    setPlatformError(null);
+    captureRefNextFrameRef.current = false;
     uncertainSinceMsRef.current = null;
     lastEscalatedAtRef.current = 0;
     lastEscalatedFingerprintRef.current = null;
@@ -2429,6 +2441,7 @@ export function useOtbGameController(): OtbGameController {
     consecutiveUnchangedRef.current = 0;
     lastCleanFrameRef.current = null;
     setAiVisionError(null);
+    setAiVisionLastResult((prev) => (prev?.mode === 'calibrate' ? prev : null));
     const eng = visionEngineRef.current;
     if (eng instanceof SimulatedCameraEngine) {
       eng.reset(STARTING_FEN);

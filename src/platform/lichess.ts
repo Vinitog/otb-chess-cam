@@ -722,6 +722,7 @@ export class LichessPlatformAdapter implements PlatformAdapter {
 
   private ongoingGames = new Map<string, LichessOngoingGame>();
   private incomingChallenges = new Map<string, LichessChallengeInfo>();
+  private detachedGameIds = new Set<string>();
 
   private rateLimitedUntilMs = 0;
   private requestQueue: Promise<unknown> = Promise.resolve();
@@ -1147,6 +1148,7 @@ export class LichessPlatformAdapter implements PlatformAdapter {
     this.activeGameId = null;
     this.activeGame = null;
     this.activeChallengeId = null;
+    this.detachedGameIds.clear();
 
     if (wasConnected) {
       this.emit({ type: 'disconnected', reason: 'Disconnected by user' });
@@ -1350,7 +1352,11 @@ export class LichessPlatformAdapter implements PlatformAdapter {
         }
 
         // Auto-reconnect to an already-active ongoing game from /api/stream/event snapshot
-        if (this.autoAttachOngoingGames && (!this.activeGameId || this.activeGame?.gameOverEmitted)) {
+        if (
+          this.autoAttachOngoingGames &&
+          !this.detachedGameIds.has(gameId) &&
+          (!this.activeGameId || this.activeGame?.gameOverEmitted)
+        ) {
           this.openGameStream(gameId);
         }
         break;
@@ -1361,6 +1367,7 @@ export class LichessPlatformAdapter implements PlatformAdapter {
         const gameId = rawGame?.gameId ?? rawGame?.id;
         if (gameId) {
           this.ongoingGames.delete(gameId);
+          this.detachedGameIds.delete(gameId);
           if (
             this.activeGame &&
             this.activeGame.gameId === gameId &&
@@ -1461,10 +1468,27 @@ export class LichessPlatformAdapter implements PlatformAdapter {
   }
 
   /**
+   * Detach from the currently streamed game (e.g. when returning to the Home screen)
+   * without resigning/aborting the online game or disconnecting `/api/stream/event`.
+   * The game remains in `getOngoingGames()` and can be resumed via `reconnectToOngoingGame()`.
+   */
+  public detachGame(): void {
+    if (this.activeGameId) {
+      this.detachedGameIds.add(this.activeGameId);
+    }
+    this.closeGameStream();
+    this.cancelSeek();
+    this.activeGameId = null;
+    this.activeGame = null;
+    this.gameStreamLoopPromise = null;
+  }
+
+  /**
    * Open the NDJSON stream for a specific Board API game.
    * Safe to call multiple times for the same gameId (deduped).
    */
   public openGameStream(gameId: string): void {
+    this.detachedGameIds.delete(gameId);
     if (
       this.activeGameId === gameId &&
       this.gameStreamController &&
@@ -1539,6 +1563,9 @@ export class LichessPlatformAdapter implements PlatformAdapter {
           for await (const msg of parseNdjsonStream<LichessGameStreamMessage>(response.body, {
             signal: controller.signal,
           })) {
+            if (controller.signal.aborted || this.activeGameId !== gameId) {
+              return;
+            }
             this.handleGameStreamMessage(gameId, msg);
             if (this.activeGame?.gameOverEmitted) {
               return;

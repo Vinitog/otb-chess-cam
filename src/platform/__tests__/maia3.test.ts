@@ -772,6 +772,53 @@ describe('Maia3PlatformAdapter lifecycle', () => {
 
     await adapter.disconnect();
   });
+
+  it('stopGame() halts clock ticks and pending bot moves silently so Return to Home never snaps back to the board', async () => {
+    vi.useFakeTimers();
+    const worker = new MockMaia3Worker();
+    const adapter = new Maia3PlatformAdapter({
+      thinkingDelayMs: 600,
+      clockTickIntervalMs: 250,
+      workerFactory: () => worker,
+    });
+    const sync = new GameSyncStateMachine();
+    const eventsAfterStop: PlatformEvent[] = [];
+    let stopped = false;
+
+    adapter.onEvent((evt) => {
+      if (stopped) eventsAfterStop.push(evt);
+      sync.onPlatformEvent(evt, Date.now());
+    });
+
+    await adapter.startGame({
+      mode: 'local',
+      color: 'white',
+      timeControl: { initialSeconds: 600, incrementSeconds: 5 },
+    });
+    await adapter.submitMove('e2e4');
+    // Bot is currently thinking AND clock ticker is running
+    expect(sync.getSnapshot().phase).toBe('WAITING_OPPONENT_ONLINE');
+
+    // User clicks "Return to Home"
+    stopped = true;
+    adapter.stopGame();
+    sync.reset();
+
+    // Advance well past thinking delay and several clock ticks
+    await vi.advanceTimersByTimeAsync(2500);
+
+    expect(eventsAfterStop).toEqual([]);
+    expect(adapter.getActiveGameId()).toBeNull();
+    expect(sync.getSnapshot().phase).toBe('IDLE');
+    expect(sync.getSnapshot().pendingOpponent).toBeNull();
+
+    // Starting a brand new game afterwards still works immediately without re-downloading model
+    stopped = false;
+    await adapter.startGame({ mode: 'local', color: 'white' });
+    expect(sync.getSnapshot().phase).toBe('YOUR_TURN');
+
+    await adapter.disconnect();
+  });
 });
 
 describe('iOS Safari WebAssembly.Memory clamp', () => {
