@@ -45,14 +45,14 @@ export function CameraAlignCard({
 
   const [manualAdjust, setManualAdjust] = useState<boolean>(false);
   const [draggingIdx, setDraggingIdx] = useState<number | null>(null);
-  const [forceExpanded, setForceExpanded] = useState<boolean>(false);
+  const [collapsed, setCollapsed] = useState<boolean>(false);
   const [videoDims, setVideoDims] = useState<{ w: number; h: number } | null>(null);
   const [stageDims, setStageDims] = useState<{ w: number; h: number }>({ w: 400, h: 300 });
 
   const isSimulated = controller.engineId === 'simulated';
   const showCollapsedReadyBar =
     !alwaysExpanded &&
-    !forceExpanded &&
+    collapsed &&
     !manualAdjust &&
     controller.cameraActive &&
     controller.isBoardCalibrated &&
@@ -197,7 +197,7 @@ export function CameraAlignCard({
           <button
             type="button"
             className="btn btn-ghost btn-sm"
-            onClick={() => setForceExpanded(true)}
+            onClick={() => setCollapsed(false)}
           >
             Preview / Adjust
           </button>
@@ -208,6 +208,7 @@ export function CameraAlignCard({
 
   const handleAutoAlign = async () => {
     setManualAdjust(false);
+    setCollapsed(false);
     await controller.aiCalibrateBoard();
   };
 
@@ -247,13 +248,14 @@ export function CameraAlignCard({
           {!alwaysExpanded && controller.isBoardCalibrated && (
             <button
               type="button"
-              className="btn btn-ghost btn-sm"
+              className="btn btn-emerald btn-sm"
               onClick={() => {
                 setManualAdjust(false);
-                setForceExpanded(false);
+                setCollapsed(true);
+                controller.captureReferenceFrameNow();
               }}
             >
-              Done
+              <CheckCircle2 size={14} /> Looks Good
             </button>
           )}
         </div>
@@ -467,7 +469,7 @@ export function CameraAlignCard({
                   onClick={() => {
                     controller.confirmManualCalibration();
                     setManualAdjust(false);
-                    setForceExpanded(false);
+                    setCollapsed(true);
                     onDone?.();
                   }}
                 >

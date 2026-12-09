@@ -20,7 +20,7 @@ import {
 const openRouterApiKey = defineSecret('OPENROUTER_API_KEY');
 
 const OPENROUTER_CHAT_URL = 'https://openrouter.ai/api/v1/chat/completions';
-const UPSTREAM_TIMEOUT_MS = 28_000;
+const UPSTREAM_TIMEOUT_MS = 40_000;
 
 const rateLimiter = new SlidingWindowRateLimiter(20, 120);
 
@@ -141,7 +141,7 @@ async function callOpenRouterOnce(params: OpenRouterCallParams): Promise<OpenRou
       body: JSON.stringify({
         model: params.model,
         temperature: 0.1,
-        // Generous ceiling so internal reasoning tokens never starve message.content
+        // Generous outer ceiling + effort cap so Gemini 4 stays responsive and never starves JSON output
         max_tokens: 4096,
         reasoning: { effort: params.reasoningEffort },
         response_format: { type: 'json_object' },
@@ -291,7 +291,7 @@ async function callOpenRouterWithRetry(params: OpenRouterCallParams): Promise<Op
     return callOpenRouterOnce({
       ...params,
       reasoningEffort: 'minimal',
-      timeoutMs: Math.min(20_000, params.timeoutMs ?? UPSTREAM_TIMEOUT_MS),
+      timeoutMs: Math.min(25_000, params.timeoutMs ?? UPSTREAM_TIMEOUT_MS),
     });
   }
 }
@@ -300,7 +300,7 @@ export const visionProxy = onRequest(
   {
     region: 'us-central1',
     memory: '256MiB',
-    timeoutSeconds: 45,
+    timeoutSeconds: 55,
     maxInstances: 5,
     secrets: [openRouterApiKey],
   },
@@ -396,7 +396,7 @@ export const visionProxy = onRequest(
       hintCorners: payload.hintCorners,
     });
     const fallbackOrientation = payload.expectedOrientation ?? 'white';
-    // Calibration only needs minimal thinking (fast & avoids reasoning token exhaustion); resync uses low.
+    // Use minimal effort for calibration (avoids 28s stalls) and low effort for full FEN resync
     const reasoningEffort: 'minimal' | 'low' =
       payload.mode === 'calibrate' ? 'minimal' : 'low';
 
@@ -431,7 +431,7 @@ export const visionProxy = onRequest(
         imageDataUrl: payload.imageDataUrl,
         fallbackOrientation,
         reasoningEffort,
-        timeoutMs: 24_000,
+        timeoutMs: 32_000,
       })
         .then((out): ShadowRunOutcome => ({
           fullResult: out.result,

@@ -393,7 +393,21 @@ function normalizeModelCorners(rawCorners: unknown): BoardCorners | null {
     clamp01(y / scale),
   ]) as BoardCorners;
 
-  return isConvexQuad(normalized, 0.01) ? normalized : null;
+  if (!isConvexQuad(normalized, 0.01)) return null;
+
+  // Enforce physically valid clockwise winding [a8 -> h8 -> h1 -> a1] in image coords (+x right, +y down).
+  // A rear camera never mirror-reflects a physical board; CCW winding means the model swapped a<->h files.
+  let signedArea2 = 0;
+  for (let i = 0; i < 4; i++) {
+    const p0 = normalized[i];
+    const p1 = normalized[(i + 1) % 4];
+    signedArea2 += p0[0] * p1[1] - p1[0] * p0[1];
+  }
+  if (signedArea2 < 0) {
+    // Swap a8 <-> h8 and a1 <-> h1 to restore clockwise [a8, h8, h1, a1] while preserving rank 8 vs rank 1
+    return [normalized[1], normalized[0], normalized[3], normalized[2]];
+  }
+  return normalized;
 }
 
 export function normalizeModelResponse(
