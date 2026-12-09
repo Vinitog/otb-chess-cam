@@ -3,12 +3,12 @@ import type { VisionProxyMode } from './prompts';
 export type NormalizedPoint = [number, number];
 export type BoardCorners = [NormalizedPoint, NormalizedPoint, NormalizedPoint, NormalizedPoint];
 
-export const DEFAULT_OPENROUTER_MODEL = 'google/gemini-4-neon';
-export const DEFAULT_SHADOW_MODEL = 'google/gemini-4-hydrogen';
+export const DEFAULT_OPENROUTER_MODEL = 'google/gemini-4-hydrogen';
+export const DEFAULT_SHADOW_MODEL = 'google/gemini-4-neon';
 
 export const ALLOWED_OPENROUTER_MODELS = new Set<string>([
-  'google/gemini-4-neon',
   'google/gemini-4-hydrogen',
+  'google/gemini-4-neon',
   'google/gemini-3.8-flash',
   'qwen/qwen4-35b-a3b',
   'qwen/qwen4-max',

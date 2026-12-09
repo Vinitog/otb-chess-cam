@@ -128,7 +128,7 @@ export interface AiVisionLastResult {
   shadowComparison: VlmShadowComparison | null;
 }
 
-const AI_VISION_SETTINGS_STORAGE_KEY = 'otb_ai_vision_settings_v1';
+const AI_VISION_SETTINGS_STORAGE_KEY = 'otb_ai_vision_settings_v2';
 const AI_SHADOW_LOG_STORAGE_KEY = 'otb_ai_shadow_log_v1';
 const MAX_SHADOW_LOG_ENTRIES = 50;
 

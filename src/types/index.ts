@@ -141,6 +141,11 @@ export interface BoardObservation {
   diffScores?: SquareChangeMap | null;
   /** Optional auto-detected board corners [a8, h8, h1, a1] in normalized [0..1] frame coordinates. */
   detectedCorners?: BoardCorners | null;
+  /**
+   * Optional 3D piece-projection bleed direction [dFile, dRow] in board-grid coordinates
+   * inferred from corner foreshortening (e.g. [-1, 0] when viewing from the h-file toward the a-file).
+   */
+  perspectiveBleedDir?: [number, number] | null;
   /** Overall observation confidence in [0, 1]. */
   confidence: number;
   /** Inference / processing latency in milliseconds. */

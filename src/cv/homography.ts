@@ -432,6 +432,40 @@ export function orientCorners(
 }
 
 /**
+ * Infer the 3D piece-projection / occlusion bleed direction [dFile, dRow] in board coordinates
+ * directly from perspective foreshortening of the 4 canonical corners [a8, h8, h1, a1].
+ *
+ * Tall 3D chess pieces lean visually toward the shorter (farther) board edge:
+ * - If a-file edge is significantly shorter than h-file edge -> dFile = -1 (pieces project toward a-file).
+ * - If rank-8 edge is significantly shorter than rank-1 edge -> dRow = -1 (pieces project toward rank 8).
+ * Returns null when the camera is approximately top-down (<15% foreshortening).
+ */
+export function computePerspectiveBleedDir(
+  corners: BoardCorners | null | undefined,
+  minForeshortening = 0.15
+): [number, number] | null {
+  if (!corners || !isConvexQuad(corners)) return null;
+  const [a8, h8, h1, a1] = corners;
+
+  const lenA = Math.hypot(a1[0] - a8[0], a1[1] - a8[1]);
+  const lenH = Math.hypot(h1[0] - h8[0], h1[1] - h8[1]);
+  const len8 = Math.hypot(h8[0] - a8[0], h8[1] - a8[1]);
+  const len1 = Math.hypot(h1[0] - a1[0], h1[1] - a1[1]);
+
+  const maxFileLen = Math.max(lenA, lenH, 1e-6);
+  const maxRankLen = Math.max(len8, len1, 1e-6);
+
+  const fileRatio = (lenA - lenH) / maxFileLen;
+  const rankRatio = (len8 - len1) / maxRankLen;
+
+  const dFile = fileRatio <= -minForeshortening ? -1 : fileRatio >= minForeshortening ? 1 : 0;
+  const dRow = rankRatio <= -minForeshortening ? -1 : rankRatio >= minForeshortening ? 1 : 0;
+
+  if (dFile === 0 && dRow === 0) return null;
+  return [dFile, dRow];
+}
+
+/**
  * Perspective-warp the chessboard defined by normalized corners [a8, h8, h1, a1]
  * into a top-down square RGBA image of size `gridSize x gridSize` using bilinear sampling.
  */

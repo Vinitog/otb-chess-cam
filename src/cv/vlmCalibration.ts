@@ -37,23 +37,23 @@ export interface VlmModelOption {
   outputPerMillionUsd: number;
 }
 
-export const DEFAULT_VLM_MODEL: VlmModelId = 'google/gemini-4-neon';
-export const DEFAULT_SHADOW_VLM_MODEL: VlmModelId = 'google/gemini-4-hydrogen';
+export const DEFAULT_VLM_MODEL: VlmModelId = 'google/gemini-4-hydrogen';
+export const DEFAULT_SHADOW_VLM_MODEL: VlmModelId = 'google/gemini-4-neon';
 
 export const VLM_MODEL_OPTIONS: readonly VlmModelOption[] = [
   {
-    id: 'google/gemini-4-neon',
-    label: 'Gemini 4 Neon (Default — Max Precision)',
-    note: '#1 Gemini 4 vision perception · $3.00/$15.00 per 1M',
-    inputPerMillionUsd: 3.0,
-    outputPerMillionUsd: 15.0,
-  },
-  {
     id: 'google/gemini-4-hydrogen',
-    label: 'Gemini 4 Hydrogen (Fast / Shadow)',
+    label: 'Gemini 4 Hydrogen (Default — Fast & Accurate)',
     note: 'Fast Gemini 4 spatial pointing · $1.50/$7.50 per 1M',
     inputPerMillionUsd: 1.5,
     outputPerMillionUsd: 7.5,
+  },
+  {
+    id: 'google/gemini-4-neon',
+    label: 'Gemini 4 Neon (High Precision)',
+    note: '#1 Gemini 4 vision perception · $3.00/$15.00 per 1M',
+    inputPerMillionUsd: 3.0,
+    outputPerMillionUsd: 15.0,
   },
   {
     id: 'google/gemini-3.8-flash',
@@ -110,7 +110,7 @@ export interface AiVisionSettings {
 
 export const DEFAULT_AI_VISION_SETTINGS: AiVisionSettings = {
   model: DEFAULT_VLM_MODEL,
-  shadowCompareEnabled: true,
+  shadowCompareEnabled: false,
   shadowModel: DEFAULT_SHADOW_VLM_MODEL,
   periodicIntervalSec: 0,
   onlyWhenChangedOrUncertain: true,

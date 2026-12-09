@@ -420,4 +420,47 @@ describe('LegalMoveTracker — Classical Diff-Map (64-square) mode', () => {
     );
     expect(ok.kind).toBe('MATCH_EXPECTED');
   });
+
+  it('tolerates 3D piece-projection bleed along the oblique camera sightline while still catching wrong squares', () => {
+    // Side-angle camera (h-file near, a-file far => perspectiveBleedDir = [-1, 0])
+    const tracker = new LegalMoveTracker(STARTING_FEN, { stabilityMs: 400 });
+    const e4 = resolveUciMove(STARTING_FEN, 'e2e4')!;
+
+    // Pawn placed on e4 projects its 3D body across d4 and c4 along [-1, 0]
+    const oppBleedObs = makeDiffObs(
+      100,
+      diffMapForSquares({ e2: 0.96, e4: 0.98, d4: 0.53, c4: 0.96 }),
+      { perspectiveBleedDir: [-1, 0] }
+    );
+    const verified = tracker.verifyOpponentMove(oppBleedObs, STARTING_FEN, e4, e4.fenAfter);
+    expect(verified.kind).toBe('MATCH_EXPECTED');
+
+    // Wrong placement (pawn placed on e3 instead of e4) still triggers MISMATCH even with bleedDir!
+    const wrongOppObs = makeDiffObs(
+      200,
+      diffMapForSquares({ e2: 0.95, e3: 0.95, d3: 0.6 }),
+      { perspectiveBleedDir: [-1, 0] }
+    );
+    expect(tracker.verifyOpponentMove(wrongOppObs, STARTING_FEN, e4, e4.fenAfter).kind).toBe(
+      'MISMATCH'
+    );
+
+    // Outgoing Black move 1... c6 with 3D bleed on b6/a6 and minor far-edge a8 noise
+    tracker.setFen(e4.fenAfter);
+    const c6Obs1 = makeDiffObs(
+      1000,
+      diffMapForSquares({ c6: 0.99, c7: 0.57, a8: 0.62, a6: 0.24, b6: 0.19 }),
+      { perspectiveBleedDir: [-1, 0] }
+    );
+    const c6Obs2 = makeDiffObs(
+      1500,
+      diffMapForSquares({ c6: 0.99, c7: 0.57, a8: 0.62, a6: 0.24, b6: 0.19 }),
+      { perspectiveBleedDir: [-1, 0] }
+    );
+    tracker.evaluateFrame(c6Obs1);
+    const c6Res = tracker.evaluateFrame(c6Obs2);
+    expect(c6Res.kind).toBe('MOVE_CANDIDATE');
+    expect(c6Res.bestCandidate?.move.uci).toBe('c7c6');
+    expect(c6Res.isStable).toBe(true);
+  });
 });

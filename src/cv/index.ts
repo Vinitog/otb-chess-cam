@@ -17,6 +17,7 @@ export {
   isConvexQuad,
   rotateCorners180,
   orientCorners,
+  computePerspectiveBleedDir,
   warpBoardGrid,
   fitBoardFromSquareCenters,
   analyzeBoardLighting,

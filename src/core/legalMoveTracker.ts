@@ -493,7 +493,7 @@ export class LegalMoveTracker {
     if (observation.probs && observation.probs.length === 64) {
       raw = this.evaluateProbabilistic(observation.probs);
     } else if (observation.diffScores && observation.diffScores.length === 64) {
-      raw = this.evaluateDiff(observation.diffScores);
+      raw = this.evaluateDiff(observation.diffScores, observation.perspectiveBleedDir ?? null);
     } else {
       this.activeHypothesisKey = null;
       this.hypothesisStartedAtMs = null;
@@ -555,7 +555,11 @@ export class LegalMoveTracker {
         expectedFen
       );
     } else if (observation.diffScores && observation.diffScores.length === 64) {
-      raw = this.verifyOpponentDiff(observation.diffScores, expectedMove);
+      raw = this.verifyOpponentDiff(
+        observation.diffScores,
+        expectedMove,
+        observation.perspectiveBleedDir ?? null
+      );
     } else {
       this.activeVerifyKey = null;
       this.verifyStartedAtMs = null;
@@ -793,8 +797,48 @@ export class LegalMoveTracker {
    * Classical Diff-Map (64-square) Outgoing Scoring
    * ======================================================================== */
 
+  /**
+   * Build the set of squares behind `changedSquares` (1..2 squares along `bleedDir`)
+   * where tall 3D chess pieces naturally project in oblique/side-angle camera views.
+   */
+  private getPerspectiveBleedSet(
+    changedSquares: readonly SquareIndex[],
+    bleedDir: [number, number] | null
+  ): Set<SquareIndex> {
+    const bleed = new Set<SquareIndex>();
+    if (!bleedDir) return bleed;
+    const [df, dr] = bleedDir;
+    if (df === 0 && dr === 0) return bleed;
+
+    for (const idx of changedSquares) {
+      const r0 = idx >> 3;
+      const f0 = idx & 7;
+      for (let step = 1; step <= 2; step++) {
+        const nf = f0 + df * step;
+        const nr = r0 + dr * step;
+        if (nf >= 0 && nf < 8 && nr >= 0 && nr < 8) {
+          bleed.add((nr << 3) | nf);
+        }
+      }
+    }
+    return bleed;
+  }
+
+  private isFarEdgeSquare(idx: SquareIndex, bleedDir: [number, number] | null): boolean {
+    if (!bleedDir) return false;
+    const [df, dr] = bleedDir;
+    const r = idx >> 3;
+    const f = idx & 7;
+    if (df < 0 && f === 0) return true;
+    if (df > 0 && f === 7) return true;
+    if (dr < 0 && r === 0) return true;
+    if (dr > 0 && r === 7) return true;
+    return false;
+  }
+
   private evaluateDiff(
-    diffScores: SquareChangeMap
+    diffScores: SquareChangeMap,
+    bleedDir: [number, number] | null = null
   ): Omit<FrameEvaluation, 'isStable' | 'stableDurationMs'> {
     const {
       diffSquareThreshold,
@@ -841,6 +885,12 @@ export class LegalMoveTracker {
 
     const candidates: DiffCandidate[] = [];
     const minInRequired = diffSquareThreshold * 0.65;
+    const isOblique = bleedDir !== null;
+    // In oblique phone-stand views, distant far-edge border squares & 3D piece projections
+    // create bounded secondary diffs; attenuate them while still catching bumps/wrong moves.
+    const effectiveOutWeight = isOblique
+      ? Math.min(diffOutSquarePenaltyWeight, 0.45)
+      : diffOutSquarePenaltyWeight;
 
     for (const entry of uniqueMoves) {
       const expected = entry.detail.changedSquares;
@@ -852,15 +902,23 @@ export class LegalMoveTracker {
         if (val < inMin) inMin = val;
       }
       const inMean = inSum / expected.length;
+      const bleedSet = this.getPerspectiveBleedSet(expected, bleedDir);
 
       let outPenalty = 0;
       for (let i = 0; i < 64; i++) {
         if (entry.changedSet.has(i)) continue;
         const excess = (diffScores[i] ?? 0) - diffNoiseFloor;
-        if (excess > 0) outPenalty += excess;
+        if (excess <= 0) continue;
+        if (bleedSet.has(i)) {
+          outPenalty += excess * 0.08;
+        } else if (isOblique && this.isFarEdgeSquare(i, bleedDir)) {
+          outPenalty += excess * 0.45;
+        } else {
+          outPenalty += excess;
+        }
       }
 
-      const score = inMean - diffOutSquarePenaltyWeight * outPenalty;
+      const score = inMean - effectiveOutWeight * outPenalty;
       candidates.push({ entry, score, inMean, inMin, outPenalty });
     }
 
@@ -1074,7 +1132,8 @@ export class LegalMoveTracker {
 
   private verifyOpponentDiff(
     diffScores: SquareChangeMap,
-    expectedMove: MoveDetail
+    expectedMove: MoveDetail,
+    bleedDir: [number, number] | null = null
   ): Omit<OpponentVerificationEvaluation, 'stableDurationMs'> {
     const { diffSquareThreshold, diffNoiseFloor } = this.config;
     const minInRequired = diffSquareThreshold * 0.65;
@@ -1096,25 +1155,33 @@ export class LegalMoveTracker {
 
     const expected = expectedMove.changedSquares;
     const expectedSet = new Set(expected);
+    const bleedSet = this.getPerspectiveBleedSet(expected, bleedDir);
+    const isOblique = bleedDir !== null;
 
     const missingIndices = expected.filter((idx) => (diffScores[idx] ?? 0) < minInRequired);
-    const unexpectedIndices = changedIndices.filter((idx) => !expectedSet.has(idx));
+    // Ignore squares directly behind the expected move along the 3D camera sightline (piece body projection)
+    const unexpectedIndices = changedIndices.filter(
+      (idx) => !expectedSet.has(idx) && !bleedSet.has(idx)
+    );
 
     const inMean =
       expected.reduce((sum, idx) => sum + (diffScores[idx] ?? 0), 0) / expected.length;
 
     let outExcess = 0;
     for (let i = 0; i < 64; i++) {
-      if (expectedSet.has(i)) continue;
+      if (expectedSet.has(i) || bleedSet.has(i)) continue;
       const ex = (diffScores[i] ?? 0) - diffNoiseFloor;
-      if (ex > 0) outExcess += ex;
+      if (ex > 0) {
+        outExcess += isOblique && this.isFarEdgeSquare(i, bleedDir) ? ex * 0.45 : ex;
+      }
     }
 
+    const maxAllowedOutExcess = isOblique ? 0.65 : 0.35;
     if (
       missingIndices.length === 0 &&
       unexpectedIndices.length === 0 &&
       inMean >= diffSquareThreshold &&
-      outExcess < 0.35
+      outExcess < maxAllowedOutExcess
     ) {
       return {
         kind: 'MATCH_EXPECTED',

@@ -6,6 +6,7 @@ import type {
   VisionFrameContext,
 } from '../types/index.ts';
 import {
+  computePerspectiveBleedDir,
   isConvexQuad,
   orientCorners,
   warpBoardGrid,
@@ -574,12 +575,15 @@ export class ClassicalDiffEngine implements BoardVisionEngine {
     const bumpPenalty = activeSquares > 8 ? clamp01(1 - (activeSquares - 8) / 24) : 1;
     const confidence = clamp01((1 - motion.motionScore * 1.5) * bumpPenalty * 0.92);
 
+    const bleedDir = computePerspectiveBleedDir(activeCorners);
+
     return {
       timestamp: ctx.timestamp,
       isHandPresent: false,
       motionScore: motion.motionScore,
       diffScores: Array.from(diffFloat),
       detectedCorners,
+      perspectiveBleedDir: bleedDir,
       confidence,
       latencyMs: performance.now() - start,
       engineId: this.id,
