@@ -481,20 +481,23 @@ export function SettingsModal({
 
                 <div className="slider-row">
                   <div className="slider-label-line">
-                    <label htmlFor="settings-repeat-ms">Opponent Move Repeat</label>
+                    <label htmlFor="settings-repeat-ms">Opponent Move Repeat (1st)</label>
                     <span className="mono-badge">
-                      {(controller.repeatIntervalMs / 1000).toFixed(0)}s
+                      {(controller.repeatIntervalMs / 1000).toFixed(0)}s → 2m
                     </span>
                   </div>
                   <input
                     id="settings-repeat-ms"
                     type="range"
-                    min={3000}
-                    max={15000}
+                    min={5000}
+                    max={30000}
                     step={1000}
                     value={controller.repeatIntervalMs}
                     onChange={(e) => controller.setRepeatIntervalMs(Number(e.target.value))}
                   />
+                  <span className="muted-sm">
+                    Uses exponential backoff (1×, 2×, 4×…) up to 2 min while untouched.
+                  </span>
                 </div>
 
                 <div className="slider-row">

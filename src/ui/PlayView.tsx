@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Bot,
@@ -34,11 +34,13 @@ import type { BoardArrow } from './ChessBoard2D.tsx';
 import { ChessBoard2D } from './ChessBoard2D.tsx';
 import { CameraAlignCard } from './CameraAlignCard.tsx';
 import { buildPgnFromHistory, formatClockMs } from './cameraUtils.ts';
+import type { BackLayer } from './backNavigation.ts';
 import type { OtbGameController } from './useOtbGameController.ts';
 
 interface PlayViewProps {
   controller: OtbGameController;
   showMaiaEval: boolean;
+  onBackLayersChange?: (layers: readonly BackLayer[]) => void;
 }
 
 const BOT_TIME_PRESETS: ReadonlyArray<{ label: string; config?: TimeControlConfig }> = [
@@ -61,7 +63,7 @@ function describeElo(elo: number): string {
   return 'Master';
 }
 
-export function PlayView({ controller, showMaiaEval }: PlayViewProps) {
+export function PlayView({ controller, showMaiaEval, onBackLayersChange }: PlayViewProps) {
   const { snapshot } = controller;
 
   // Pre-game setup state
@@ -74,16 +76,123 @@ export function PlayView({ controller, showMaiaEval }: PlayViewProps) {
   const [lichessAiTcIdx, setLichessAiTcIdx] = useState<number>(2);
   const [lichessFriend, setLichessFriend] = useState<string>('');
   const [showTokenInput, setShowTokenInput] = useState<boolean>(false);
+  const [preGameCameraCollapsed, setPreGameCameraCollapsed] = useState<boolean>(false);
+  const [preGameManualAdjust, setPreGameManualAdjust] = useState<boolean>(false);
 
   // Active game UI state
   const [showCameraModal, setShowCameraModal] = useState<boolean>(false);
+  const [modalManualAdjust, setModalManualAdjust] = useState<boolean>(false);
   const [showMoreDrawer, setShowMoreDrawer] = useState<boolean>(false);
+  const [showLeaveGameConfirm, setShowLeaveGameConfirm] = useState<boolean>(false);
   const [copiedPgn, setCopiedPgn] = useState<boolean>(false);
   const [selectedSimUci, setSelectedSimUci] = useState<string>('');
 
   const isSimulated = controller.engineId === 'simulated';
   const isIdle = snapshot.phase === 'IDLE';
   const isGameActive = snapshot.phase !== 'IDLE' && snapshot.phase !== 'GAME_OVER';
+
+  // Reset modal/drawer state when returning to IDLE
+  useEffect(() => {
+    if (isIdle) {
+      setShowCameraModal(false);
+      setModalManualAdjust(false);
+      setShowMoreDrawer(false);
+      setShowLeaveGameConfirm(false);
+    }
+  }, [isIdle]);
+
+  // Synchronize PlayView's ordered UI layers with browser/device Back button navigation
+  useEffect(() => {
+    if (!onBackLayersChange) return;
+    const layers: BackLayer[] = [];
+
+    if (isIdle) {
+      const preGameCameraExpanded =
+        !isSimulated &&
+        controller.cameraActive &&
+        (!preGameCameraCollapsed || !controller.isBoardCalibrated || Boolean(controller.aiVisionError));
+
+      if (preGameCameraExpanded) {
+        layers.push({
+          id: 'pregame-camera-align',
+          onBack: () => {
+            setPreGameManualAdjust(false);
+            if (controller.isBoardCalibrated && !controller.aiVisionError) {
+              setPreGameCameraCollapsed(true);
+            } else {
+              controller.stopCamera();
+            }
+          },
+        });
+        if (preGameManualAdjust) {
+          layers.push({
+            id: 'pregame-manual-corners',
+            onBack: () => setPreGameManualAdjust(false),
+          });
+        }
+      }
+    } else {
+      layers.push({
+        id: 'game-screen',
+        onBack: () => {
+          if (snapshot.phase === 'GAME_OVER' || snapshot.moveHistory.length === 0) {
+            controller.resetGame();
+          } else {
+            setShowLeaveGameConfirm(true);
+          }
+        },
+      });
+
+      if (showMoreDrawer) {
+        layers.push({
+          id: 'more-drawer',
+          onBack: () => setShowMoreDrawer(false),
+        });
+      }
+
+      if (showCameraModal) {
+        layers.push({
+          id: 'camera-modal',
+          onBack: () => {
+            setModalManualAdjust(false);
+            setShowCameraModal(false);
+          },
+        });
+        if (modalManualAdjust) {
+          layers.push({
+            id: 'modal-manual-corners',
+            onBack: () => setModalManualAdjust(false),
+          });
+        }
+      }
+
+      if (showLeaveGameConfirm) {
+        layers.push({
+          id: 'leave-game-confirm',
+          onBack: () => setShowLeaveGameConfirm(false),
+        });
+      }
+    }
+
+    onBackLayersChange(layers);
+  }, [
+    onBackLayersChange,
+    isIdle,
+    isSimulated,
+    controller.cameraActive,
+    controller.isBoardCalibrated,
+    controller.aiVisionError,
+    controller.stopCamera,
+    controller.resetGame,
+    preGameCameraCollapsed,
+    preGameManualAdjust,
+    snapshot.phase,
+    snapshot.moveHistory.length,
+    showMoreDrawer,
+    showCameraModal,
+    modalManualAdjust,
+    showLeaveGameConfirm,
+  ]);
 
   const currentTurn = useMemo(() => {
     try {
@@ -273,7 +382,13 @@ export function PlayView({ controller, showMaiaEval }: PlayViewProps) {
     return (
       <div className="flow-container">
         {/* Step 1: Point Camera & Auto-Align */}
-        <CameraAlignCard controller={controller} />
+        <CameraAlignCard
+          controller={controller}
+          collapsed={preGameCameraCollapsed}
+          onCollapsedChange={setPreGameCameraCollapsed}
+          manualAdjust={preGameManualAdjust}
+          onManualAdjustChange={setPreGameManualAdjust}
+        />
 
         {/* Step 2: Pick Opponent & Start */}
         <section className="panel flow-card stack-md">
@@ -668,7 +783,13 @@ export function PlayView({ controller, showMaiaEval }: PlayViewProps) {
           <div className="banner-eyebrow">
             <span>MOVE OPPONENT&apos;S PIECE ON YOUR BOARD</span>
             <span className="banner-timer">
-              Repeat in {Math.ceil(controller.repeatCountdownMs / 1000)}s
+              {controller.aiVisionBusy === 'escalate'
+                ? 'AI verifying...'
+                : snapshot.candidateMove
+                  ? `Holding ${snapshot.candidateMove.san}...`
+                  : controller.repeatCountdownMs > 0
+                    ? `Repeat in ${Math.ceil(controller.repeatCountdownMs / 1000)}s`
+                    : 'Waiting'}
             </span>
           </div>
           <div className="banner-headline">
@@ -677,6 +798,16 @@ export function PlayView({ controller, showMaiaEval }: PlayViewProps) {
             </span>{' '}
             <span className="san-callout">({snapshot.pendingOpponent.move.san})</span>
           </div>
+          {snapshot.candidateMove && snapshot.stabilityProgress > 0 && (
+            <div className="banner-progress-wrap">
+              <div className="progress-track">
+                <div
+                  className="progress-fill fill-emerald"
+                  style={{ width: `${Math.round(snapshot.stabilityProgress * 100)}%` }}
+                />
+              </div>
+            </div>
+          )}
           <div className="banner-actions">
             <button
               type="button"
@@ -762,38 +893,72 @@ export function PlayView({ controller, showMaiaEval }: PlayViewProps) {
         </div>
       )}
 
-      {snapshot.phase === 'MISMATCH_RECOVERY' && (
-        <div className="state-banner banner-rose" role="alert" aria-live="assertive">
-          <div className="banner-eyebrow">
-            <span>
-              <AlertTriangle size={14} /> BOARD MISMATCH
-            </span>
-          </div>
-          <div className="banner-headline">
-            {snapshot.mismatch?.hint ?? 'Board does not match expected position'}
-          </div>
-          <div className="banner-actions">
-            {controller.cameraActive && !isSimulated && (
-              <button
-                type="button"
-                className="btn btn-primary"
-                disabled={controller.aiVisionBusy !== null}
-                onClick={() => void controller.aiResyncBoard({ alsoRecalibrate: true })}
-              >
-                <Sparkles size={16} />{' '}
-                {controller.aiVisionBusy ? 'Checking...' : 'AI Re-sync Board'}
-              </button>
-            )}
-            <button
-              type="button"
-              className="btn btn-outline-light"
-              onClick={controller.confirmOpponentPlacedManually}
+      {snapshot.phase === 'MISMATCH_RECOVERY' &&
+        (() => {
+          const aiConfirmedMismatch =
+            controller.aiVisionLastResult?.syncKind === 'mismatch' &&
+            controller.aiVisionBusy === null &&
+            controller.aiVisionLastResult.timestamp >=
+              (snapshot.pendingOpponent?.receivedAtMs ?? 0);
+          const aiCheckingQuietly =
+            !isSimulated &&
+            controller.cameraActive &&
+            controller.aiVisionSettings.autoEscalateOnUncertain &&
+            !controller.aiVisionError &&
+            !aiConfirmedMismatch;
+
+          return (
+            <div
+              className={`state-banner ${aiCheckingQuietly ? 'banner-amber' : 'banner-rose'}`}
+              role={aiCheckingQuietly ? 'status' : 'alert'}
+              aria-live={aiCheckingQuietly ? 'polite' : 'assertive'}
             >
-              <CheckCircle2 size={16} /> I Fixed It
-            </button>
-          </div>
-        </div>
-      )}
+              <div className="banner-eyebrow">
+                <span>
+                  {aiCheckingQuietly ? (
+                    <>
+                      <Sparkles size={14} />{' '}
+                      {controller.aiVisionBusy === 'escalate'
+                        ? 'AI VERIFYING BOARD'
+                        : 'CHECKING BOARD WITH AI'}
+                    </>
+                  ) : (
+                    <>
+                      <AlertTriangle size={14} /> BOARD MISMATCH
+                    </>
+                  )}
+                </span>
+              </div>
+              <div className="banner-headline">
+                {aiCheckingQuietly
+                  ? `Verifying ${snapshot.pendingOpponent?.move.san ?? 'move'} on the board...`
+                  : (aiConfirmedMismatch && controller.aiVisionLastResult?.hint) ||
+                    snapshot.mismatch?.hint ||
+                    'Board does not match expected position'}
+              </div>
+              <div className="banner-actions">
+                {controller.cameraActive && !isSimulated && (
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={controller.aiVisionBusy !== null}
+                    onClick={() => void controller.aiResyncBoard({ alsoRecalibrate: true })}
+                  >
+                    <Sparkles size={16} />{' '}
+                    {controller.aiVisionBusy ? 'Checking...' : 'AI Re-sync Board'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-outline-light"
+                  onClick={controller.confirmOpponentPlacedManually}
+                >
+                  <CheckCircle2 size={16} /> {aiCheckingQuietly ? 'I Placed It' : 'I Fixed It'}
+                </button>
+              </div>
+            </div>
+          );
+        })()}
 
       {snapshot.phase === 'TIME_SCRAMBLE' && (
         <div className="state-banner banner-purple" role="status">
@@ -1206,7 +1371,10 @@ export function PlayView({ controller, showMaiaEval }: PlayViewProps) {
           aria-modal="true"
           aria-label="Camera alignment"
           onClick={(e) => {
-            if (e.target === e.currentTarget) setShowCameraModal(false);
+            if (e.target === e.currentTarget) {
+              setModalManualAdjust(false);
+              setShowCameraModal(false);
+            }
           }}
         >
           <div className="modal-sheet">
@@ -1218,7 +1386,10 @@ export function PlayView({ controller, showMaiaEval }: PlayViewProps) {
               <button
                 type="button"
                 className="icon-btn"
-                onClick={() => setShowCameraModal(false)}
+                onClick={() => {
+                  setModalManualAdjust(false);
+                  setShowCameraModal(false);
+                }}
                 aria-label="Close camera preview"
               >
                 <X size={18} />
@@ -1228,8 +1399,70 @@ export function PlayView({ controller, showMaiaEval }: PlayViewProps) {
               <CameraAlignCard
                 controller={controller}
                 alwaysExpanded
-                onDone={() => setShowCameraModal(false)}
+                manualAdjust={modalManualAdjust}
+                onManualAdjustChange={setModalManualAdjust}
+                onDone={() => {
+                  setModalManualAdjust(false);
+                  setShowCameraModal(false);
+                }}
               />
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Back-button guard while an active game is in progress */}
+      {showLeaveGameConfirm && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Leave current game"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setShowLeaveGameConfirm(false);
+          }}
+        >
+          <div className="modal-sheet">
+            <div className="modal-header">
+              <div className="panel-title-row">
+                <AlertTriangle size={16} className="text-amber" />
+                <h3>Leave Current Game?</h3>
+              </div>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => setShowLeaveGameConfirm(false)}
+                aria-label="Stay in game"
+              >
+                <X size={18} />
+              </button>
+            </div>
+            <div className="modal-body stack-md">
+              <p className="muted-sm">
+                Return to the home screen?{' '}
+                {controller.platformId === 'lichess'
+                  ? 'Your Lichess game stays active online and can be resumed from the home screen.'
+                  : 'This will end the current bot game session.'}
+              </p>
+              <div className="btn-row">
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() => setShowLeaveGameConfirm(false)}
+                >
+                  Stay in Game
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-rose"
+                  onClick={() => {
+                    setShowLeaveGameConfirm(false);
+                    controller.resetGame();
+                  }}
+                >
+                  Return to Home
+                </button>
+              </div>
             </div>
           </div>
         </div>

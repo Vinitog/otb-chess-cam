@@ -316,4 +316,87 @@ describe('UI & Camera Utilities', () => {
     ]);
     expect(found?.deviceId).toBe('cam2');
   });
+
+  it('unwinds nested UI layers via BackNavigationController without stale history entries or button-close races', async () => {
+    const { BackNavigationController } = await import('../backNavigation.ts');
+
+    // Minimal synchronous-popstate History + Window simulator
+    const entries: unknown[] = [null];
+    let index = 0;
+    const listeners = new Set<(ev: { state: unknown }) => void>();
+    const emitPop = () => {
+      const state = entries[index];
+      for (const fn of listeners) fn({ state });
+    };
+
+    const fakeHistory = {
+      get state() {
+        return entries[index];
+      },
+      pushState(data: unknown) {
+        entries.splice(index + 1);
+        entries.push(data);
+        index = entries.length - 1;
+      },
+      replaceState(data: unknown) {
+        entries[index] = data;
+      },
+      go(delta = 0) {
+        index = Math.max(0, Math.min(entries.length - 1, index + delta));
+        emitPop();
+      },
+    };
+
+    const fakeWin = {
+      addEventListener(_type: 'popstate', listener: (ev: { state: unknown }) => void) {
+        listeners.add(listener);
+      },
+      removeEventListener(_type: 'popstate', listener: (ev: { state: unknown }) => void) {
+        listeners.delete(listener);
+      },
+    };
+
+    const nav = new BackNavigationController(fakeHistory, fakeWin);
+    nav.attach();
+    expect(nav.getDepth()).toBe(0);
+
+    const closed: string[] = [];
+
+    // 1. Pre-game Camera Alignment -> Adjust Corners -> Back unwinds Corners, then Camera back to Home
+    nav.syncLayers([
+      { id: 'camera-align', onBack: () => closed.push('camera-align') },
+      { id: 'manual-corners', onBack: () => closed.push('manual-corners') },
+    ]);
+    expect(nav.getDepth()).toBe(2);
+    expect(index).toBe(2);
+
+    // Simulate browser Back press #1
+    index -= 1;
+    emitPop();
+    expect(closed).toEqual(['manual-corners']);
+    expect(nav.getDepth()).toBe(1);
+
+    // Simulate browser Back press #2
+    index -= 1;
+    emitPop();
+    expect(closed).toEqual(['manual-corners', 'camera-align']);
+    expect(nav.getDepth()).toBe(0);
+    expect(index).toBe(0);
+
+    // 2. Atomic swap (Settings -> Open CV Lab) keeps depth 1 with zero spurious onBack
+    closed.length = 0;
+    nav.syncLayers([{ id: 'settings', onBack: () => closed.push('settings') }]);
+    expect(index).toBe(1);
+    nav.syncLayers([{ id: 'cv-lab', onBack: () => closed.push('cv-lab') }]);
+    expect(index).toBe(1);
+    expect(closed).toEqual([]);
+
+    // 3. Closing via in-app X button pops browser history without firing onBack
+    nav.syncLayers([]);
+    expect(index).toBe(0);
+    expect(nav.getDepth()).toBe(0);
+    expect(closed).toEqual([]);
+
+    nav.detach();
+  });
 });

@@ -845,4 +845,108 @@ describe('AudioFeedbackManager — TTS hygiene, voice ranking, settings & captio
     expect(manager.getLatestCaption()).toBeNull();
     manager.dispose();
   });
+
+  it('silences active REPEAT_OPPONENT_MOVE and MISMATCH_WARNING via cancelSpeechForTypes without cutting off ANNOUNCE_OPPONENT_MOVE', () => {
+    const audioMock = createMockAudioContext('running');
+    const speechMock = createMockSpeechSynthesis();
+    const manager = new AudioFeedbackManager({
+      soundEffects: new SoundEffects({ audioContextFactory: () => audioMock.ctx }),
+      speechSynthesis: speechMock.synth,
+      utteranceFactory: speechMock.utteranceFactory,
+    });
+
+    // Initial opponent move announcement must NOT be canceled by transient speech cancellation
+    manager.playCue({
+      type: 'ANNOUNCE_OPPONENT_MOVE',
+      text: 'Knight from g8 to f6',
+      priority: 'high',
+      timestamp: 1000,
+      uci: 'g8f6',
+      san: 'Nf6',
+    });
+    const cancelsBefore = speechMock.getCancelCount();
+    expect(manager.cancelSpeechForTypes(['REPEAT_OPPONENT_MOVE', 'MISMATCH_WARNING'])).toBe(false);
+    expect(speechMock.getCancelCount()).toBe(cancelsBefore);
+
+    // Finish initial speech, then start a repeat -> cancelSpeechForTypes cancels it immediately
+    speechMock.finishCurrentSpeech();
+    manager.playCue({
+      type: 'REPEAT_OPPONENT_MOVE',
+      text: 'Knight from g8 to f6',
+      priority: 'normal',
+      timestamp: 13000,
+      uci: 'g8f6',
+      san: 'Nf6',
+    });
+    expect(manager.cancelSpeechForTypes(['REPEAT_OPPONENT_MOVE', 'MISMATCH_WARNING'])).toBe(true);
+    expect(speechMock.getCancelCount()).toBe(cancelsBefore + 1);
+
+    manager.dispose();
+  });
+
+  it('never truncates active PENDING_SEND_READOUT when MOVE_SENT or a fast ANNOUNCE_OPPONENT_MOVE arrives', () => {
+    const audioMock = createMockAudioContext('running');
+    const speechMock = createMockSpeechSynthesis();
+    const manager = new AudioFeedbackManager({
+      soundEffects: new SoundEffects({ audioContextFactory: () => audioMock.ctx }),
+      speechSynthesis: speechMock.synth,
+      utteranceFactory: speechMock.utteranceFactory,
+    });
+
+    // 1. Detected move readout starts ("Sending Knight f 3")
+    manager.playCue({
+      type: 'PENDING_SEND_READOUT',
+      text: 'Sending Knight f3',
+      priority: 'high',
+      timestamp: 1000,
+      uci: 'g1f3',
+      san: 'Nf3',
+    });
+    const cancelsAfterPending = speechMock.getCancelCount();
+    expect(speechMock.spokenUtterances.map((u) => u.text)).toEqual(['Sending Knight f 3']);
+
+    // 2. Undo timer expires -> MOVE_SENT plays chime WITHOUT canceling "Sending Knight f 3"
+    const oscBeforeMoveSent = audioMock.oscillators.length;
+    manager.playCue({
+      type: 'MOVE_SENT',
+      text: 'Nf3 sent',
+      priority: 'normal',
+      timestamp: 2500,
+      uci: 'g1f3',
+      san: 'Nf3',
+    });
+    expect(speechMock.getCancelCount()).toBe(cancelsAfterPending);
+    expect(audioMock.oscillators.length).toBeGreaterThan(oscBeforeMoveSent);
+
+    // 3. Fast engine reply arrives while "Sending Knight f 3" is still speaking ->
+    //    queues behind it WITHOUT calling synth.cancel()
+    manager.playCue({
+      type: 'ANNOUNCE_OPPONENT_MOVE',
+      text: 'Knight from b8 to c6',
+      priority: 'high',
+      timestamp: 2700,
+      uci: 'b8c6',
+      san: 'Nc6',
+    });
+    expect(speechMock.getCancelCount()).toBe(cancelsAfterPending);
+    expect(speechMock.spokenUtterances.map((u) => u.text)).toEqual([
+      'Sending Knight f 3',
+      'Knight b 8 to c 6',
+    ]);
+
+    // 4. Once "Sending Knight f 3" ends (even if browser skipped onstart for queued u2),
+    //    u2 (ANNOUNCE_OPPONENT_MOVE) is promoted as active so CONFIRM_OPPONENT_PLACED cancels it cleanly.
+    speechMock.spokenUtterances[0].onend?.({});
+    manager.playCue({
+      type: 'CONFIRM_OPPONENT_PLACED',
+      text: 'Confirmed Knight c6',
+      priority: 'normal',
+      timestamp: 3200,
+      uci: 'b8c6',
+      san: 'Nc6',
+    });
+    expect(speechMock.getCancelCount()).toBe(cancelsAfterPending + 1);
+
+    manager.dispose();
+  });
 });

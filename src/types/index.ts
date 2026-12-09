@@ -458,6 +458,7 @@ export type OpponentVerificationKind =
   | 'NO_DATA'
   | 'MATCH_PREV'
   | 'MATCH_EXPECTED'
+  | 'MATCH_EXPECTED_AND_PLAYER_MOVE'
   | 'PARTIAL_CASTLE'
   | 'MISMATCH';
 
@@ -467,6 +468,8 @@ export interface OpponentVerificationEvaluation {
   confidence: number;
   partialCastle?: PartialCastleInfo;
   mismatch?: MismatchDiagnostics;
+  /** Player reply candidate when user executed both opponent's move and their own reply back-to-back. */
+  playerReplyCandidate?: ScoredMoveCandidate;
   /** Milliseconds this verification outcome has remained steady without hand/motion. */
   stableDurationMs: number;
 }
@@ -509,7 +512,7 @@ export interface GameSyncConfig {
   undoWindowMs: number;
   /** Pause the PENDING_SEND countdown if the user puts their hand back in frame. Default: true. */
   pauseUndoTimerOnHand: boolean;
-  /** Repeat interval (ms) for REPEAT_OPPONENT_MOVE callouts while awaiting placement. Default: 6000. */
+  /** Repeat interval (ms) for REPEAT_OPPONENT_MOVE callouts while awaiting placement. Default: 12000. */
   repeatOpponentMoveMs: number;
   /** Steady duration (ms) to confirm opponent move placement (S_expected). Default: 350. */
   opponentVerifyStabilityMs: number;

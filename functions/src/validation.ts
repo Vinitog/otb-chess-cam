@@ -20,6 +20,7 @@ export const MAX_IMAGE_BASE64_LENGTH = 1_800_000; // ~1.35 MB binary JPEG ceilin
 
 export type DisambiguationVerdict =
   | 'matched_opponent_move'
+  | 'matched_opponent_and_player_move'
   | 'matched_legal_move'
   | 'unchanged'
   | 'mismatch'
@@ -104,6 +105,7 @@ export interface NormalizedVisionResult {
 const VALID_MODES = new Set<string>(['calibrate', 'resync', 'calibrate_and_sync', 'disambiguate']);
 const VALID_VERDICTS = new Set<string>([
   'matched_opponent_move',
+  'matched_opponent_and_player_move',
   'matched_legal_move',
   'unchanged',
   'mismatch',
@@ -579,6 +581,32 @@ export class SlidingWindowRateLimiter {
   constructor(maxPerMinute = 20, maxPerHour = 120) {
     this.maxPerMinute = maxPerMinute;
     this.maxPerHour = maxPerHour;
+  }
+
+  peek(key: string, nowMs = Date.now()): { allowed: boolean; retryAfterSec?: number } {
+    const bucket = this.buckets.get(key);
+    if (!bucket) return { allowed: true };
+
+    const oneMinuteAgo = nowMs - 60_000;
+    const oneHourAgo = nowMs - 3_600_000;
+    bucket.minuteHits = bucket.minuteHits.filter((t) => t > oneMinuteAgo);
+    bucket.hourHits = bucket.hourHits.filter((t) => t > oneHourAgo);
+
+    if (bucket.minuteHits.length >= this.maxPerMinute) {
+      const oldest = bucket.minuteHits[0];
+      return {
+        allowed: false,
+        retryAfterSec: Math.max(1, Math.ceil((oldest + 60_000 - nowMs) / 1000)),
+      };
+    }
+    if (bucket.hourHits.length >= this.maxPerHour) {
+      const oldest = bucket.hourHits[0];
+      return {
+        allowed: false,
+        retryAfterSec: Math.max(1, Math.ceil((oldest + 3_600_000 - nowMs) / 1000)),
+      };
+    }
+    return { allowed: true };
   }
 
   checkAndConsume(key: string, nowMs = Date.now()): { allowed: boolean; retryAfterSec?: number } {

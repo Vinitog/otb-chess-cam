@@ -1135,8 +1135,8 @@ export function SetupPanel({ controller, defaultOpen = true }: SetupPanelProps) 
                 <input
                   id="repeat-interval"
                   type="range"
-                  min={3000}
-                  max={12000}
+                  min={5000}
+                  max={30000}
                   step={1000}
                   value={controller.repeatIntervalMs}
                   onChange={(e) => controller.setRepeatIntervalMs(Number(e.target.value))}

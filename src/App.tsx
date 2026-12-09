@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Sliders,
@@ -10,12 +10,59 @@ import { PlayView } from './ui/PlayView.tsx';
 import { CvLabView } from './ui/CvLabView.tsx';
 import { SettingsModal } from './ui/SettingsModal.tsx';
 import { getPhaseDisplay } from './ui/cameraUtils.ts';
+import { BackNavigationController, type BackLayer } from './ui/backNavigation.ts';
 
 export function App() {
   const controller = useOtbGameController();
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
   const [showCvLab, setShowCvLab] = useState<boolean>(false);
   const [showMaiaEval, setShowMaiaEval] = useState<boolean>(false);
+
+  const backNavRef = useRef<BackNavigationController | null>(null);
+  const playLayersRef = useRef<readonly BackLayer[]>([]);
+  const showCvLabRef = useRef<boolean>(showCvLab);
+  const settingsOpenRef = useRef<boolean>(settingsOpen);
+  showCvLabRef.current = showCvLab;
+  settingsOpenRef.current = settingsOpen;
+
+  const syncAllBackLayers = useCallback(() => {
+    const nav = backNavRef.current;
+    if (!nav) return;
+    // PlayView is unmounted while CV Lab is active, so avoid retaining stale closures beneath cv-lab
+    const layers: BackLayer[] = showCvLabRef.current
+      ? [{ id: 'cv-lab', onBack: () => setShowCvLab(false) }]
+      : [...playLayersRef.current];
+    if (settingsOpenRef.current) {
+      layers.push({ id: 'settings', onBack: () => setSettingsOpen(false) });
+    }
+    nav.syncLayers(layers);
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.history) return;
+    const nav = new BackNavigationController(window.history, window);
+    nav.attach();
+    backNavRef.current = nav;
+    syncAllBackLayers();
+    return () => {
+      nav.detach();
+      if (backNavRef.current === nav) {
+        backNavRef.current = null;
+      }
+    };
+  }, [syncAllBackLayers]);
+
+  useEffect(() => {
+    syncAllBackLayers();
+  }, [showCvLab, settingsOpen, syncAllBackLayers]);
+
+  const registerPlayBackLayers = useCallback(
+    (layers: readonly BackLayer[]) => {
+      playLayersRef.current = layers;
+      syncAllBackLayers();
+    },
+    [syncAllBackLayers]
+  );
 
   const phaseInfo = getPhaseDisplay(controller.snapshot.phase);
 
@@ -117,7 +164,11 @@ export function App() {
             <CvLabView controller={controller} />
           </div>
         ) : (
-          <PlayView controller={controller} showMaiaEval={showMaiaEval} />
+          <PlayView
+            controller={controller}
+            showMaiaEval={showMaiaEval}
+            onBackLayersChange={registerPlayBackLayers}
+          />
         )}
       </main>
 

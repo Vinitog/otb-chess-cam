@@ -260,8 +260,13 @@ export class AudioFeedbackManager implements AudioCueHandler {
 
   private selectedVoice: SpeechSynthesisVoiceLike | null = null;
   private speechUnlocked = false;
-  private activeUtterances = new Set<SpeechSynthesisUtteranceLike>();
+  private activeUtterances = new Map<
+    SpeechSynthesisUtteranceLike,
+    { priority: AudioCuePriority; cueType: AudioCueType | null }
+  >();
   private activePriority: AudioCuePriority | null = null;
+  private activeCueType: AudioCueType | null = null;
+  private activeStartedAtMs = 0;
 
   private log: AudioEventLogEntry[] = [];
   private nextLogId = 1;
@@ -464,23 +469,41 @@ export class AudioFeedbackManager implements AudioCueHandler {
           chimePlayed = this.soundEffects.playOpponentMoveArrival();
         }
         if (canSpeak) {
-          spoken = this.speak(text, { priority: cue.priority, cancelPending: true });
+          spoken = this.speak(text, {
+            priority: cue.priority,
+            cancelPending: true,
+            cueType: cue.type,
+            preserveActiveCueTypes: ['PENDING_SEND_READOUT'],
+          });
         } else {
-          this.cancelSpeech();
+          this.cancelSpeechForTypes([
+            'REPEAT_OPPONENT_MOVE',
+            'MISMATCH_WARNING',
+            'ANNOUNCE_OPPONENT_MOVE',
+          ]);
         }
         break;
       }
 
       case 'REPEAT_OPPONENT_MOVE': {
         if (canSpeak) {
-          spoken = this.speak(text, { priority: cue.priority, cancelPending: false });
+          spoken = this.speak(text, {
+            priority: cue.priority,
+            cancelPending: false,
+            cueType: cue.type,
+          });
         }
         break;
       }
 
       case 'CONFIRM_OPPONENT_PLACED': {
-        // State resolved: silence any stale repeat or mismatch alert immediately
-        this.cancelSpeech();
+        // State resolved: silence any stale repeat, mismatch, or opponent prompt without
+        // truncating a player's active "Sending ..." move readout.
+        this.cancelSpeechForTypes([
+          'REPEAT_OPPONENT_MOVE',
+          'MISMATCH_WARNING',
+          'ANNOUNCE_OPPONENT_MOVE',
+        ]);
         if (canChime) {
           chimePlayed = this.soundEffects.playConfirmPlaced();
         }
@@ -492,7 +515,11 @@ export class AudioFeedbackManager implements AudioCueHandler {
           chimePlayed = this.soundEffects.playMismatchWarning();
         }
         if (canSpeak) {
-          spoken = this.speak(text, { priority: cue.priority, cancelPending: true });
+          spoken = this.speak(text, {
+            priority: cue.priority,
+            cancelPending: true,
+            cueType: cue.type,
+          });
         } else {
           this.cancelSpeech();
         }
@@ -504,7 +531,11 @@ export class AudioFeedbackManager implements AudioCueHandler {
           chimePlayed = this.soundEffects.playPendingSend();
         }
         if (canSpeak) {
-          spoken = this.speak(text, { priority: cue.priority, cancelPending: true });
+          spoken = this.speak(text, {
+            priority: cue.priority,
+            cancelPending: true,
+            cueType: cue.type,
+          });
         } else {
           this.cancelSpeech();
         }
@@ -516,7 +547,11 @@ export class AudioFeedbackManager implements AudioCueHandler {
           chimePlayed = this.soundEffects.playSendCanceled();
         }
         if (canSpeak) {
-          spoken = this.speak(text, { priority: cue.priority, cancelPending: true });
+          spoken = this.speak(text, {
+            priority: cue.priority,
+            cancelPending: true,
+            cueType: cue.type,
+          });
         } else {
           this.cancelSpeech();
         }
@@ -524,8 +559,9 @@ export class AudioFeedbackManager implements AudioCueHandler {
       }
 
       case 'MOVE_SENT': {
-        // Clear any trailing "Sending ..." speech and play crisp confirmation snap
-        this.cancelSpeech();
+        // Let any active "Sending ..." readout finish cleanly instead of chopping it off
+        // mid-sentence when the undo timer completes; only clear stale repeat/mismatch speech.
+        this.cancelSpeechForTypes(['REPEAT_OPPONENT_MOVE', 'MISMATCH_WARNING']);
         if (canChime) {
           chimePlayed = this.soundEffects.playMoveSent();
         }
@@ -541,7 +577,12 @@ export class AudioFeedbackManager implements AudioCueHandler {
           chimePlayed = this.soundEffects.playGameEvent(kind);
         }
         if (canSpeak) {
-          spoken = this.speak(text, { priority: cue.priority, cancelPending: true });
+          spoken = this.speak(text, {
+            priority: cue.priority,
+            cancelPending: true,
+            cueType: cue.type,
+            preserveActiveCueTypes: ['PENDING_SEND_READOUT'],
+          });
         } else {
           this.cancelSpeech();
         }
@@ -568,7 +609,12 @@ export class AudioFeedbackManager implements AudioCueHandler {
    */
   public speak(
     text: string,
-    options: { priority?: AudioCuePriority; cancelPending?: boolean } = {}
+    options: {
+      priority?: AudioCuePriority;
+      cancelPending?: boolean;
+      cueType?: AudioCueType | null;
+      preserveActiveCueTypes?: readonly AudioCueType[];
+    } = {}
   ): boolean {
     const trimmed = text.trim();
     if (!trimmed) return false;
@@ -589,11 +635,22 @@ export class AudioFeedbackManager implements AudioCueHandler {
       return false;
     }
 
+    // Protect a recently started readout (e.g. "Sending Knight f3") from being chopped mid-sentence
+    // when an immediate engine reply or game event arrives; cap protection at 4s so stuck mobile
+    // TTS callbacks can never stall the speech queue.
+    const preserveActive =
+      Boolean(options.preserveActiveCueTypes?.length) &&
+      isBusy &&
+      this.activeCueType !== null &&
+      options.preserveActiveCueTypes!.includes(this.activeCueType) &&
+      Date.now() - this.activeStartedAtMs < 4000;
+
     // Cancel stale queued/active utterances on priority state changes or equal/higher priority preemption
     if (
-      options.cancelPending ||
-      incomingRank >= PRIORITY_RANK.high ||
-      (isBusy && incomingRank >= activeRank)
+      !preserveActive &&
+      (options.cancelPending ||
+        incomingRank >= PRIORITY_RANK.high ||
+        (isBusy && incomingRank >= activeRank))
     ) {
       this.cancelSpeech();
     }
@@ -621,13 +678,31 @@ export class AudioFeedbackManager implements AudioCueHandler {
     }
 
     // Keep strong reference until finished to prevent mobile WebKit GC mid-utterance
-    this.activeUtterances.add(utterance);
-    this.activePriority = priority;
+    const cueType = options.cueType ?? null;
+    this.activeUtterances.set(utterance, { priority, cueType });
+    if (!preserveActive) {
+      this.activePriority = priority;
+      this.activeCueType = cueType;
+      this.activeStartedAtMs = Date.now();
+    }
+
+    utterance.onstart = () => {
+      this.activePriority = priority;
+      this.activeCueType = cueType;
+      this.activeStartedAtMs = Date.now();
+    };
 
     const cleanup = () => {
       this.activeUtterances.delete(utterance);
-      if (this.activeUtterances.size === 0) {
+      const next = this.activeUtterances.values().next().value;
+      if (next) {
+        this.activePriority = next.priority;
+        this.activeCueType = next.cueType;
+        this.activeStartedAtMs = Date.now();
+      } else {
         this.activePriority = null;
+        this.activeCueType = null;
+        this.activeStartedAtMs = 0;
       }
     };
     utterance.onend = cleanup;
@@ -640,6 +715,18 @@ export class AudioFeedbackManager implements AudioCueHandler {
       cleanup();
       return false;
     }
+  }
+
+  /**
+   * Cancel active/queued speech only if it belongs to one of the specified cue types
+   * (e.g. silence stale repeats or mismatch warnings without interrupting initial move callouts).
+   */
+  public cancelSpeechForTypes(types: readonly AudioCueType[]): boolean {
+    if (!this.activeCueType || !types.includes(this.activeCueType)) {
+      return false;
+    }
+    this.cancelSpeech();
+    return true;
   }
 
   /**
@@ -701,6 +788,8 @@ export class AudioFeedbackManager implements AudioCueHandler {
   private cancelSpeech(): void {
     this.activeUtterances.clear();
     this.activePriority = null;
+    this.activeCueType = null;
+    this.activeStartedAtMs = 0;
     if (!this.synth) return;
     try {
       this.synth.cancel();

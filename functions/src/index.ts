@@ -3,7 +3,19 @@ import { onRequest } from 'firebase-functions/v2/https';
 import { defineSecret } from 'firebase-functions/params';
 import * as logger from 'firebase-functions/logger';
 import { buildUserPrompt, SYSTEM_PROMPT, type VisionProxyMode } from './prompts';
-import { saveDebugCapture } from './debugStorage';
+import {
+  extractDebugToken,
+  hasOriginHeader,
+  isValidBearerSecret,
+  parseDebugRoute,
+} from './debugAuth';
+import {
+  listDebugCaptureDays,
+  listRecentDebugCaptures,
+  readDebugCaptureFrame,
+  readDebugCaptureResult,
+  saveDebugCapture,
+} from './debugStorage';
 import {
   ALLOWED_OPENROUTER_MODELS,
   computeShadowComparison,
@@ -18,11 +30,14 @@ import {
 } from './validation';
 
 const openRouterApiKey = defineSecret('OPENROUTER_API_KEY');
+const debugReadToken = defineSecret('DEBUG_READ_TOKEN');
 
 const OPENROUTER_CHAT_URL = 'https://openrouter.ai/api/v1/chat/completions';
 const UPSTREAM_TIMEOUT_MS = 40_000;
 
 const rateLimiter = new SlidingWindowRateLimiter(20, 120);
+const debugRateLimiter = new SlidingWindowRateLimiter(30, 180);
+const debugAuthFailLimiter = new SlidingWindowRateLimiter(5, 20);
 
 function isAllowedOrigin(origin: string | undefined): boolean {
   if (!origin) return true;
@@ -502,6 +517,10 @@ export const visionProxy = onRequest(
         fallbackUsed: false,
         expectedFen: payload.expectedFen ?? null,
         expectedOrientation: payload.expectedOrientation ?? null,
+        pendingOpponentMove: payload.pendingOpponentMove ?? null,
+        changedSquaresHint: payload.changedSquaresHint ?? null,
+        hasBeforeAfterSplit: payload.hasBeforeAfterSplit ?? false,
+        legalMovesCount: payload.legalMoves?.length ?? 0,
         boardVisible: primary.boardVisible,
         handPresent: primary.handPresent,
         orientation: primary.orientation,
@@ -552,6 +571,11 @@ export const visionProxy = onRequest(
       model: payload.model,
       status,
       error: msg,
+      expectedFen: payload.expectedFen ?? null,
+      pendingOpponentMove: payload.pendingOpponentMove ?? null,
+      changedSquaresHint: payload.changedSquaresHint ?? null,
+      hasBeforeAfterSplit: payload.hasBeforeAfterSplit ?? false,
+      legalMovesCount: payload.legalMoves?.length ?? 0,
       finishReason: err instanceof UpstreamHttpError ? err.finishReason : null,
       nativeFinishReason: err instanceof UpstreamHttpError ? err.nativeFinishReason : null,
       usage: err instanceof UpstreamHttpError ? err.usage : null,
@@ -609,3 +633,182 @@ export const visionProxy = onRequest(
     res.status(status).json({ ok: false, error: msg });
   }
 );
+
+/**
+ * Isolated, read-only debug capture retrieval function.
+ * Protected by a 256-bit DEBUG_READ_TOKEN secret (constant-time verification),
+ * cross-origin browser rejection, per-IP rate limiting + auth-failure lockout,
+ * and strict GCS path validation. The GCS bucket remains 100% private.
+ */
+export const visionDebug = onRequest(
+  {
+    region: 'us-central1',
+    memory: '256MiB',
+    timeoutSeconds: 20,
+    maxInstances: 1,
+    secrets: [debugReadToken],
+  },
+  async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    res.set('Pragma', 'no-cache');
+    res.set('X-Content-Type-Options', 'nosniff');
+    res.set('Referrer-Policy', 'no-referrer');
+
+    // Never allow cross-origin browser scripts to invoke or read debug endpoints
+    if (hasOriginHeader(req.headers)) {
+      res.status(403).json({ ok: false, error: 'Cross-origin browser access is not allowed.' });
+      return;
+    }
+
+    if (req.method !== 'GET') {
+      res.status(405).json({ ok: false, error: 'Method not allowed. Use GET.' });
+      return;
+    }
+
+    const clientIp = extractClientIp(req.headers, req.ip);
+
+    // Rate-limit all requests per IP before secret verification or GCS access
+    const rate = debugRateLimiter.checkAndConsume(clientIp);
+    if (!rate.allowed) {
+      if (rate.retryAfterSec) {
+        res.set('Retry-After', String(rate.retryAfterSec));
+      }
+      res.status(429).json({
+        ok: false,
+        error: `Rate limit exceeded. Try again in ${rate.retryAfterSec ?? 10}s.`,
+      });
+      return;
+    }
+
+    // Enforce lockout if this IP has already exceeded failed-auth threshold
+    const authLock = debugAuthFailLimiter.peek(clientIp);
+    if (!authLock.allowed) {
+      if (authLock.retryAfterSec) {
+        res.set('Retry-After', String(authLock.retryAfterSec));
+      }
+      res.status(429).json({
+        ok: false,
+        error: `Too many authentication failures. Try again in ${authLock.retryAfterSec ?? 60}s.`,
+      });
+      return;
+    }
+
+    // Fail closed if DEBUG_READ_TOKEN secret is unset
+    const expectedToken = (debugReadToken.value() || process.env.DEBUG_READ_TOKEN || '').trim();
+    if (!expectedToken) {
+      res.status(503).json({
+        ok: false,
+        error: 'Debug read endpoint is not configured (set DEBUG_READ_TOKEN secret).',
+      });
+      return;
+    }
+
+    const providedToken = extractDebugToken(req.headers);
+    if (!providedToken || !isValidBearerSecret(expectedToken, providedToken)) {
+      debugAuthFailLimiter.checkAndConsume(clientIp);
+      logger.warn('vision_debug_auth_failed', {
+        path: req.path || '/',
+        clientIp,
+      });
+      res.status(401).json({ ok: false, error: 'Unauthorized.' });
+      return;
+    }
+
+    const route = parseDebugRoute(
+      req.path || '/',
+      (req.query ?? {}) as Record<string, unknown>
+    );
+
+    if (route.kind === 'days') {
+      const daysRes = await listDebugCaptureDays(route.limitDays);
+      logger.info('vision_debug_access', {
+        route: route.kind,
+        status: daysRes.ok ? 200 : daysRes.status,
+        clientIp,
+      });
+      if (!daysRes.ok) {
+        res.status(daysRes.status).json({ ok: false, error: daysRes.error });
+        return;
+      }
+      res.status(200).json({ ok: true, days: daysRes.days });
+      return;
+    }
+
+    if (route.kind === 'recent') {
+      const listRes = await listRecentDebugCaptures({
+        day: route.day,
+        limit: route.limit,
+        includeResults: route.includeResults,
+      });
+      logger.info('vision_debug_access', {
+        route: route.kind,
+        day: route.day ?? null,
+        limit: route.limit,
+        status: listRes.ok ? 200 : listRes.status,
+        clientIp,
+      });
+      if (!listRes.ok) {
+        res.status(listRes.status).json({ ok: false, error: listRes.error });
+        return;
+      }
+      res.status(200).json({
+        ok: true,
+        bucket: listRes.bucket,
+        daysScanned: listRes.daysScanned,
+        count: listRes.captures.length,
+        captures: listRes.captures,
+      });
+      return;
+    }
+
+    if (route.kind === 'capture') {
+      const capRes = await readDebugCaptureResult(route.day, route.id);
+      logger.info('vision_debug_access', {
+        route: route.kind,
+        day: route.day,
+        id: route.id,
+        status: capRes.ok ? 200 : capRes.status,
+        clientIp,
+      });
+      if (!capRes.ok) {
+        res.status(capRes.status).json({ ok: false, error: capRes.error });
+        return;
+      }
+      res.status(200).json({
+        ok: true,
+        day: capRes.day,
+        id: capRes.id,
+        result: capRes.result,
+      });
+      return;
+    }
+
+    if (route.kind === 'frame') {
+      const frameRes = await readDebugCaptureFrame(route.day, route.id);
+      logger.info('vision_debug_access', {
+        route: route.kind,
+        day: route.day,
+        id: route.id,
+        status: frameRes.ok ? 200 : frameRes.status,
+        clientIp,
+      });
+      if (!frameRes.ok) {
+        res.status(frameRes.status).json({ ok: false, error: frameRes.error });
+        return;
+      }
+      res.set('Content-Type', frameRes.contentType);
+      res.set(
+        'Content-Disposition',
+        `inline; filename="${route.day}-${route.id}.${frameRes.ext}"`
+      );
+      res.status(200).send(frameRes.bytes);
+      return;
+    }
+
+    res.status(404).json({
+      ok: false,
+      error: 'Unknown debug endpoint. Use /days, /recent, /capture, or /frame.',
+    });
+  }
+);
+

@@ -8,7 +8,8 @@
         ".git",
         "firebase-debug.log",
         "firebase-debug.*.log",
-        "*.local"
+        "*.local",
+        "test"
       ],
       "predeploy": [
         "npm --prefix \"$RESOURCE_DIR\" run build"
@@ -23,6 +24,20 @@
       "**/node_modules/**"
     ],
     "rewrites": [
+      {
+        "source": "/api/vision/debug",
+        "function": {
+          "functionId": "visionDebug",
+          "region": "us-central1"
+        }
+      },
+      {
+        "source": "/api/vision/debug/**",
+        "function": {
+          "functionId": "visionDebug",
+          "region": "us-central1"
+        }
+      },
       {
         "source": "/api/vision",
         "function": {

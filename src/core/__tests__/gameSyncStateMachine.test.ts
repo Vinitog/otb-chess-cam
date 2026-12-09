@@ -428,3 +428,197 @@ describe('GameSyncStateMachine — TIME_SCRAMBLE escape hatch & edge cases', () 
     expect(cues.some((c) => c.type === 'GAME_EVENT' && c.text.includes('Checkmate'))).toBe(true);
   });
 });
+
+describe('GameSyncStateMachine — Calm repeats & fast back-to-back play', () => {
+  it('defaults to 12s repeats, defers repeats during hand/LLM checks, and never repeats once board changed', () => {
+    const cues: AudioCue[] = [];
+    const sm = new GameSyncStateMachine({}, { onAudioCue: (cue) => cues.push(cue) });
+    expect(sm.getConfig().repeatOpponentMoveMs).toBe(12000);
+
+    sm.startGame({ gameId: 'g-calm', playerColor: 'w', moves: ['e2e4'], nowMs: 0 });
+    const fenAfterE4 = sm.getSnapshot().currentFen;
+    sm.receiveOpponentMove('g8f6', 1000);
+
+    // At t=8000 (7s elapsed < 12s) -> no repeat yet
+    sm.onObservation(obs(8000, fenAfterE4));
+    expect(cues.filter((c) => c.type === 'REPEAT_OPPONENT_MOVE')).toHaveLength(0);
+
+    // Explicit deferral (e.g. while AI vision is checking) pushes repeat forward cleanly
+    sm.deferOpponentRepeat(10000);
+    sm.tick(15000);
+    expect(cues.filter((c) => c.type === 'REPEAT_OPPONENT_MOVE')).toHaveLength(0);
+
+    // Hand in frame suppresses repeat and grants post-hand breathing room
+    sm.onObservation(obs(21500, fenAfterE4, { isHandPresent: true }));
+    sm.tick(22500);
+    expect(cues.filter((c) => c.type === 'REPEAT_OPPONENT_MOVE')).toHaveLength(0);
+
+    // Once user starts settling a wrong board (mismatch settling), tick must NOT emit repeat
+    const wrongBoardProbs = probsFromFen(fenAfterE4, 0.96, {
+      g8: { [PieceClassIndex.Empty]: 0.96 },
+      h6: { [PieceClassIndex.bN]: 0.96 },
+    });
+    sm.onObservation({
+      timestamp: 26000,
+      isHandPresent: false,
+      motionScore: 0.01,
+      probs: wrongBoardProbs,
+      confidence: 0.95,
+      latencyMs: 10,
+      engineId: 'sim',
+    });
+    sm.tick(26500);
+    expect(cues.filter((c) => c.type === 'REPEAT_OPPONENT_MOVE')).toHaveLength(0);
+  });
+
+  it('handles fast back-to-back opponent move + player reply seamlessly (commit and physical undo)', () => {
+    const submitted: string[] = [];
+    const cues: AudioCue[] = [];
+    const refFrames: string[] = [];
+
+    const sm = new GameSyncStateMachine(
+      { outgoingStabilityMs: 800, undoWindowMs: 1500 },
+      {
+        onSubmitMove: (uci) => submitted.push(uci),
+        onAudioCue: (cue) => cues.push(cue),
+        onRequestReferenceFrame: (fen) => refFrames.push(fen),
+      }
+    );
+
+    sm.startGame({ gameId: 'g-fast', playerColor: 'w', moves: ['e2e4'], nowMs: 0 });
+    const fenAfterE4 = sm.getSnapshot().currentFen;
+    const nf6 = resolveUciMove(fenAfterE4, 'g8f6')!;
+    const d4 = resolveUciMove(nf6.fenAfter, 'd2d4')!;
+
+    sm.receiveOpponentMove('g8f6', 1000);
+
+    // User immediately plays BOTH opponent's Nf6 AND their own d4 without pausing!
+    sm.onObservation(obs(1500, d4.fenAfter));
+    expect(sm.getSnapshot().phase).toBe('AWAITING_OPPONENT_EXECUTION');
+    expect(sm.getSnapshot().candidateMove?.uci).toBe('d2d4');
+
+    // Stabilizes for 800ms -> confirms Nf6 and enters PENDING_SEND for d4
+    sm.onObservation(obs(2350, d4.fenAfter));
+    expect(sm.getSnapshot().phase).toBe('PENDING_SEND');
+    expect(sm.getSnapshot().pendingOutgoing?.move.uci).toBe('d2d4');
+    expect(cues.some((c) => c.type === 'CONFIRM_OPPONENT_PLACED' && c.uci === 'g8f6')).toBe(true);
+    expect(cues.some((c) => c.type === 'PENDING_SEND_READOUT' && c.uci === 'd2d4')).toBe(true);
+
+    // If user takes back d4 during undo window (board returns to post-Nf6 position S_1):
+    sm.onObservation(obs(2900, nf6.fenAfter));
+    expect(sm.getSnapshot().phase).toBe('YOUR_TURN');
+    expect(sm.getSnapshot().currentFen).toBe(nf6.fenAfter);
+    expect(submitted).toEqual([]);
+    expect(cues.some((c) => c.type === 'SEND_CANCELED' && c.uci === 'd2d4')).toBe(true);
+    expect(refFrames.at(-1)).toBe(nf6.fenAfter);
+
+    // Second scenario: fast play commits through undo window cleanly
+    const sm2 = new GameSyncStateMachine(
+      { outgoingStabilityMs: 600, undoWindowMs: 1000 },
+      { onSubmitMove: (uci) => submitted.push(uci) }
+    );
+    sm2.startGame({ gameId: 'g-fast2', playerColor: 'w', moves: ['e2e4'], nowMs: 0 });
+    sm2.receiveOpponentMove('g8f6', 1000);
+    sm2.onObservation(obs(1200, d4.fenAfter));
+    sm2.onObservation(obs(1900, d4.fenAfter));
+    expect(sm2.getSnapshot().phase).toBe('PENDING_SEND');
+    sm2.onObservation(obs(3000, d4.fenAfter));
+    expect(sm2.getSnapshot().phase).toBe('WAITING_OPPONENT_ONLINE');
+    expect(submitted).toEqual(['d2d4']);
+    expect(sm2.getSnapshot().currentFen).toBe(d4.fenAfter);
+
+    // Third scenario: VLM-assisted confirmOpponentAndSubmitPlayerMove
+    const sm3 = new GameSyncStateMachine({}, { onSubmitMove: (uci) => submitted.push(uci) });
+    sm3.startGame({ gameId: 'g-fast3', playerColor: 'w', moves: ['e2e4'], nowMs: 0 });
+    sm3.receiveOpponentMove('g8f6', 1000);
+    const res = sm3.confirmOpponentAndSubmitPlayerMove('d2d4', 1500);
+    expect(res.result.ok).toBe(true);
+    expect(sm3.getSnapshot().phase).toBe('WAITING_OPPONENT_ONLINE');
+    expect(sm3.getSnapshot().currentFen).toBe(d4.fenAfter);
+    expect(submitted).toEqual(['d2d4', 'd2d4']);
+
+    // Fourth scenario: VLM-assisted confirmOpponentAndStartPendingSend enters cancelable PENDING_SEND
+    const sm4 = new GameSyncStateMachine(
+      { undoWindowMs: 1500 },
+      { onSubmitMove: (uci) => submitted.push(uci) }
+    );
+    sm4.startGame({ gameId: 'g-fast4', playerColor: 'w', moves: ['e2e4'], nowMs: 0 });
+    sm4.receiveOpponentMove('g8f6', 1000);
+    const pendingRes = sm4.confirmOpponentAndStartPendingSend('d2d4', 1500);
+    expect(pendingRes.result.ok).toBe(true);
+    expect(sm4.getSnapshot().phase).toBe('PENDING_SEND');
+    expect(sm4.getSnapshot().pendingOutgoing?.move.uci).toBe('d2d4');
+    const cancelActions = sm4.cancelPendingSend(2000);
+    expect(sm4.getSnapshot().phase).toBe('YOUR_TURN');
+    expect(sm4.getSnapshot().currentFen).toBe(nf6.fenAfter);
+    expect(
+      cancelActions.some(
+        (a) => a.type === 'REQUEST_REFERENCE_FRAME' && a.fen === nf6.fenAfter
+      )
+    ).toBe(true);
+  });
+
+  it('applies exponential backoff (1x, 2x, 4x...) to opponent move repeats and mismatch warnings', () => {
+    const cues: AudioCue[] = [];
+    const sm = new GameSyncStateMachine(
+      { repeatOpponentMoveMs: 10000, mismatchSettleMs: 1000, mismatchRepeatMs: 8000 },
+      { onAudioCue: (cue) => cues.push(cue) }
+    );
+
+    sm.startGame({ gameId: 'g-backoff', playerColor: 'w', moves: ['e2e4'], nowMs: 0 });
+    const fenAfterE4 = sm.getSnapshot().currentFen;
+    sm.receiveOpponentMove('g8f6', 1000);
+
+    // 1st repeat at +10s (t=11000)
+    sm.tick(10999);
+    expect(cues.filter((c) => c.type === 'REPEAT_OPPONENT_MOVE')).toHaveLength(0);
+    sm.tick(11000);
+    expect(cues.filter((c) => c.type === 'REPEAT_OPPONENT_MOVE')).toHaveLength(1);
+
+    // 2nd repeat requires +20s (t=31000), NOT +10s (t=21000)
+    sm.tick(21000);
+    sm.tick(30999);
+    expect(cues.filter((c) => c.type === 'REPEAT_OPPONENT_MOVE')).toHaveLength(1);
+    sm.tick(31000);
+    expect(cues.filter((c) => c.type === 'REPEAT_OPPONENT_MOVE')).toHaveLength(2);
+
+    // 3rd repeat requires +40s (t=71000)
+    sm.tick(65000);
+    expect(cues.filter((c) => c.type === 'REPEAT_OPPONENT_MOVE')).toHaveLength(2);
+    sm.tick(71000);
+    expect(cues.filter((c) => c.type === 'REPEAT_OPPONENT_MOVE')).toHaveLength(3);
+
+    // Now test mismatch warning exponential backoff (8s -> 16s -> 32s)
+    const wrongProbs = probsFromFen(fenAfterE4, 0.96, {
+      g8: { [PieceClassIndex.Empty]: 0.96 },
+      h6: { [PieceClassIndex.bN]: 0.96 },
+    });
+    const wrongObs = (ts: number) => ({
+      timestamp: ts,
+      isHandPresent: false,
+      motionScore: 0.01,
+      probs: wrongProbs,
+      confidence: 0.95,
+      latencyMs: 10,
+      engineId: 'sim',
+    });
+
+    // Settles at t=80000 -> 1st mismatch warning at t=81000
+    sm.onObservation(wrongObs(80000));
+    sm.onObservation(wrongObs(81000));
+    expect(cues.filter((c) => c.type === 'MISMATCH_WARNING')).toHaveLength(1);
+
+    // 2nd mismatch warning at +8s (t=89000)
+    sm.onObservation(wrongObs(88500));
+    expect(cues.filter((c) => c.type === 'MISMATCH_WARNING')).toHaveLength(1);
+    sm.onObservation(wrongObs(89000));
+    expect(cues.filter((c) => c.type === 'MISMATCH_WARNING')).toHaveLength(2);
+
+    // 3rd mismatch warning requires +16s (t=105000), NOT +8s (t=97000)
+    sm.onObservation(wrongObs(97000));
+    sm.onObservation(wrongObs(104500));
+    expect(cues.filter((c) => c.type === 'MISMATCH_WARNING')).toHaveLength(2);
+    sm.onObservation(wrongObs(105000));
+    expect(cues.filter((c) => c.type === 'MISMATCH_WARNING')).toHaveLength(3);
+  });
+});

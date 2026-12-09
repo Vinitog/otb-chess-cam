@@ -22,6 +22,7 @@ export type VlmMode = 'calibrate' | 'resync' | 'calibrate_and_sync' | 'disambigu
 
 export type VlmDisambiguationVerdict =
   | 'matched_opponent_move'
+  | 'matched_opponent_and_player_move'
   | 'matched_legal_move'
   | 'unchanged'
   | 'mismatch'
@@ -269,6 +270,7 @@ export type VlmSyncMatchKind =
   | 'no_fen'
   | 'matched_current'
   | 'matched_opponent_move'
+  | 'matched_opponent_and_player_move'
   | 'matched_legal_move'
   | 'mismatch';
 
@@ -384,9 +386,71 @@ export function computeBoardCropRect(
 }
 
 /**
- * Render a tightly cropped side-by-side `BEFORE | AFTER` JPEG composite around the chessboard
- * with subtle calibrated 8x8 grid lines and a-h / 1-8 coordinate labels overlaid on each panel
- * so the VLM can read the exact square under a piece's base without miscounting angled ranks.
+ * Determine the 90-degree clockwise rotation (0 | 90 | 180 | 270) needed to orient a cropped
+ * chessboard image upright (nearest edge at bottom, farthest edge at top, pieces standing
+ * vertically) by comparing perspective foreshortening of opposite board edges in pixel space.
+ */
+export function computeUprightPanelRotationDeg(
+  corners: BoardCorners | null | undefined,
+  frameWidth: number,
+  frameHeight: number
+): 0 | 90 | 180 | 270 {
+  if (!corners || !isConvexQuad(corners, 0.01) || frameWidth <= 0 || frameHeight <= 0) {
+    return 0;
+  }
+
+  const pts: [Point2D, Point2D, Point2D, Point2D] = [
+    [corners[0][0] * frameWidth, corners[0][1] * frameHeight],
+    [corners[1][0] * frameWidth, corners[1][1] * frameHeight],
+    [corners[2][0] * frameWidth, corners[2][1] * frameHeight],
+    [corners[3][0] * frameWidth, corners[3][1] * frameHeight],
+  ];
+
+  const edgeStats = (a: Point2D, b: Point2D) => ({
+    len: Math.hypot(b[0] - a[0], b[1] - a[1]),
+    mid: [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2] as Point2D,
+  });
+
+  // Pair A: rank 8 (0->1) vs rank 1 (2->3)
+  const e0 = edgeStats(pts[0], pts[1]);
+  const e2 = edgeStats(pts[2], pts[3]);
+  // Pair B: h-file (1->2) vs a-file (3->0)
+  const e1 = edgeStats(pts[1], pts[2]);
+  const e3 = edgeStats(pts[3], pts[0]);
+
+  const ratioA = Math.max(e0.len, e2.len) / Math.max(1, Math.min(e0.len, e2.len));
+  const ratioB = Math.max(e1.len, e3.len) / Math.max(1, Math.min(e1.len, e3.len));
+  const bestRatio = Math.max(ratioA, ratioB);
+
+  // Overhead / nearly orthographic camera: no meaningful foreshortening axis
+  if (bestRatio < 1.12) return 0;
+
+  const [nearMid, farMid] =
+    ratioA >= ratioB
+      ? e0.len >= e2.len
+        ? [e0.mid, e2.mid]
+        : [e2.mid, e0.mid]
+      : e1.len >= e3.len
+        ? [e1.mid, e3.mid]
+        : [e3.mid, e1.mid];
+
+  // Near -> Far vector points in the direction pieces lean/stand (want it pointing UP = -Y)
+  const dx = farMid[0] - nearMid[0];
+  const dy = farMid[1] - nearMid[1];
+
+  if (Math.abs(dx) > Math.abs(dy)) {
+    // Near->Far points right (+X) -> rotate 90° CCW (270° CW); left (-X) -> rotate 90° CW
+    return dx > 0 ? 270 : 90;
+  }
+  // Near->Far points down (+Y) -> upside-down, rotate 180°; up (-Y) -> already upright
+  return dy > 0 ? 180 : 0;
+}
+
+/**
+ * Render a tightly cropped `BEFORE | AFTER` JPEG composite around the chessboard, auto-rotated
+ * upright for side-mounted portrait cameras, with subtle calibrated 8x8 grid lines and a-h / 1-8
+ * coordinate labels overlaid on each panel so the VLM can read the exact square under a piece's
+ * base without miscounting angled ranks.
  */
 export function encodeBoardComparisonForVlm(
   beforeFrame: ImageData | null,
@@ -398,8 +462,8 @@ export function encodeBoardComparisonForVlm(
     throw new Error('Canvas encoding requires a browser environment.');
   }
 
-  const maxPanelDim = options?.maxPanelDim ?? 560;
-  const quality = options?.quality ?? 0.85;
+  const maxPanelDim = options?.maxPanelDim ?? 720;
+  const quality = options?.quality ?? 0.87;
   const crop = computeBoardCropRect(corners, options?.padFraction ?? 0.16);
 
   const sx = Math.floor(crop.x0 * afterFrame.width);
@@ -408,13 +472,50 @@ export function encodeBoardComparisonForVlm(
   const sh = Math.max(16, Math.ceil((crop.y1 - crop.y0) * afterFrame.height));
 
   const scale = Math.min(1, maxPanelDim / Math.max(sw, sh));
-  const panelW = Math.max(32, Math.round(sw * scale));
-  const panelH = Math.max(32, Math.round(sh * scale));
+  const rawW = Math.max(32, Math.round(sw * scale));
+  const rawH = Math.max(32, Math.round(sh * scale));
 
-  // Map full-frame normalized corners into a single panel's pixel space
+  const rotDeg = computeUprightPanelRotationDeg(corners, afterFrame.width, afterFrame.height);
+  const swapAxes = rotDeg === 90 || rotDeg === 270;
+  const panelW = swapAxes ? rawH : rawW;
+  const panelH = swapAxes ? rawW : rawH;
+
+  // Map a point from unrotated scaled crop space (u in 0..rawW, v in 0..rawH) into rotated panel space
+  const mapPointToPanel = (u: number, v: number, offsetX: number, offsetY: number): Point2D => {
+    if (rotDeg === 90) return [offsetX + (rawH - v), offsetY + u];
+    if (rotDeg === 180) return [offsetX + (rawW - u), offsetY + (rawH - v)];
+    if (rotDeg === 270) return [offsetX + v, offsetY + (rawW - u)];
+    return [offsetX + u, offsetY + v];
+  };
+
+  const drawRotatedCrop = (
+    ctx: CanvasRenderingContext2D,
+    srcCanvas: HTMLCanvasElement,
+    offsetX: number,
+    offsetY: number
+  ) => {
+    ctx.save();
+    if (rotDeg === 90) {
+      ctx.translate(offsetX + rawH, offsetY);
+      ctx.rotate(Math.PI / 2);
+    } else if (rotDeg === 180) {
+      ctx.translate(offsetX + rawW, offsetY + rawH);
+      ctx.rotate(Math.PI);
+    } else if (rotDeg === 270) {
+      ctx.translate(offsetX, offsetY + rawW);
+      ctx.rotate(-Math.PI / 2);
+    } else {
+      ctx.translate(offsetX, offsetY);
+    }
+    ctx.drawImage(srcCanvas, sx, sy, sw, sh, 0, 0, rawW, rawH);
+    ctx.restore();
+  };
+
+  // Map full-frame normalized corners into a single (upright) panel's pixel space
   const drawSubtleGrid = (
     ctx: CanvasRenderingContext2D,
-    panelOffsetX: number
+    panelOffsetX: number,
+    panelOffsetY: number
   ) => {
     if (!corners || !isConvexQuad(corners, 0.01)) return;
     const srcBoard: [Point2D, Point2D, Point2D, Point2D] = [
@@ -423,10 +524,11 @@ export function encodeBoardComparisonForVlm(
       [8, 8],
       [0, 8],
     ];
-    const dstPanel: [Point2D, Point2D, Point2D, Point2D] = corners.map(([nx, ny]) => [
-      panelOffsetX + ((nx * afterFrame.width - sx) / sw) * panelW,
-      ((ny * afterFrame.height - sy) / sh) * panelH,
-    ]) as [Point2D, Point2D, Point2D, Point2D];
+    const dstPanel: [Point2D, Point2D, Point2D, Point2D] = corners.map(([nx, ny]) => {
+      const u = ((nx * afterFrame.width - sx) / sw) * rawW;
+      const v = ((ny * afterFrame.height - sy) / sh) * rawH;
+      return mapPointToPanel(u, v, panelOffsetX, panelOffsetY);
+    }) as [Point2D, Point2D, Point2D, Point2D];
 
     let H;
     try {
@@ -520,16 +622,19 @@ export function encodeBoardComparisonForVlm(
     }
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(afterCanvas, sx, sy, sw, sh, 0, 0, panelW, panelH);
-    drawSubtleGrid(ctx, 0);
+    drawRotatedCrop(ctx, afterCanvas, 0, 0);
+    drawSubtleGrid(ctx, 0, 0);
     return { dataUrl: out.toDataURL('image/jpeg', quality), hasBeforeAfterSplit: false };
   }
 
   const beforeCanvas = makeSourceCanvas(beforeFrame);
-  const dividerW = 4;
+  const dividerPx = 4;
+  // Stack BEFORE on top / AFTER on bottom when upright panels are wide landscape so the final
+  // composite stays near-square and maximizes resolution on far-side ranks/files.
+  const stackVertically = panelW > panelH * 1.15;
   const out = document.createElement('canvas');
-  out.width = panelW * 2 + dividerW;
-  out.height = panelH;
+  out.width = stackVertically ? panelW : panelW * 2 + dividerPx;
+  out.height = stackVertically ? panelH * 2 + dividerPx : panelH;
   const ctx = out.getContext('2d');
   if (!ctx) {
     return { dataUrl: encodeFrameForVlm(afterFrame, maxPanelDim, quality), hasBeforeAfterSplit: false };
@@ -537,16 +642,22 @@ export function encodeBoardComparisonForVlm(
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
 
-  // LEFT = BEFORE (reference position), RIGHT = AFTER (current live frame)
-  ctx.drawImage(beforeCanvas, sx, sy, sw, sh, 0, 0, panelW, panelH);
-  drawSubtleGrid(ctx, 0);
+  const afterOffsetX = stackVertically ? 0 : panelW + dividerPx;
+  const afterOffsetY = stackVertically ? panelH + dividerPx : 0;
+
+  drawRotatedCrop(ctx, beforeCanvas, 0, 0);
+  drawSubtleGrid(ctx, 0, 0);
   ctx.fillStyle = '#38bdf8';
-  ctx.fillRect(panelW, 0, dividerW, panelH);
-  ctx.drawImage(afterCanvas, sx, sy, sw, sh, panelW + dividerW, 0, panelW, panelH);
-  drawSubtleGrid(ctx, panelW + dividerW);
+  if (stackVertically) {
+    ctx.fillRect(0, panelH, panelW, dividerPx);
+  } else {
+    ctx.fillRect(panelW, 0, dividerPx, panelH);
+  }
+  drawRotatedCrop(ctx, afterCanvas, afterOffsetX, afterOffsetY);
+  drawSubtleGrid(ctx, afterOffsetX, afterOffsetY);
 
   drawLabel(ctx, 'BEFORE', 6, 6);
-  drawLabel(ctx, 'AFTER', panelW + dividerW + 6, 6);
+  drawLabel(ctx, 'AFTER', afterOffsetX + 6, afterOffsetY + 6);
 
   return { dataUrl: out.toDataURL('image/jpeg', quality), hasBeforeAfterSplit: true };
 }
@@ -1043,6 +1154,20 @@ export function compareVlmPlacementWithGame(
         matchedLegalMove: pendingOpponentMove,
         hint: `Verified opponent move ${pendingOpponentMove.san} (${pendingOpponentMove.from} → ${pendingOpponentMove.to}) on the board.`,
       };
+    }
+
+    // 1b. Fast play: check if physical board already shows opponent's move PLUS one legal player reply
+    const replies = enumerateLegalMoves(pendingOpponentMove.fenAfter);
+    for (const reply of replies) {
+      const replyDiffs = diffPlacementClasses(reply.fenAfter, observedPlacement);
+      if (replyDiffs.length === 0) {
+        return {
+          kind: 'matched_opponent_and_player_move',
+          discrepancies: [],
+          matchedLegalMove: reply,
+          hint: `Verified opponent's ${pendingOpponentMove.san} and your reply ${reply.san} (${reply.from} → ${reply.to}).`,
+        };
+      }
     }
   }
 

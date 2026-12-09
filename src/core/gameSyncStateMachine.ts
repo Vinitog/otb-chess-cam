@@ -26,7 +26,7 @@ export const DEFAULT_SYNC_CONFIG: GameSyncConfig = {
   outgoingStabilityMs: 1000,
   undoWindowMs: 1500,
   pauseUndoTimerOnHand: true,
-  repeatOpponentMoveMs: 6000,
+  repeatOpponentMoveMs: 12000,
   opponentVerifyStabilityMs: 350,
   mismatchSettleMs: 1500,
   mismatchRepeatMs: 8000,
@@ -114,11 +114,14 @@ export class GameSyncStateMachine {
   private undoAccumulatedMs = 0;
   private lastUndoTickMs = 0;
   private lastCommittedBeforeFen: string | null = null;
+  private comboBaseFen: string | null = null;
+  private comboOpponentMove: MoveDetail | null = null;
 
   private pendingOpponent: PendingOpponentMove | null = null;
   private mismatch: MismatchDiagnostics | null = null;
   private mismatchSettledSinceMs: number | null = null;
   private lastMismatchWarnAtMs: number | null = null;
+  private mismatchWarnCount = 0;
 
   private needsReferenceRefresh = false;
   private stabilityProgress = 0;
@@ -154,6 +157,15 @@ export class GameSyncStateMachine {
 
   public getTracker(): LegalMoveTracker {
     return this.tracker;
+  }
+
+  /**
+   * Push back the next opponent-move repeat callout (e.g. while AI vision is verifying the board).
+   */
+  public deferOpponentRepeat(nowMs = Date.now()): void {
+    if (this.pendingOpponent && nowMs > this.pendingOpponent.lastAnnouncedAtMs) {
+      this.pendingOpponent.lastAnnouncedAtMs = nowMs;
+    }
   }
 
   public getSnapshot(): GameSyncSnapshot {
@@ -200,10 +212,13 @@ export class GameSyncStateMachine {
     this.pendingOutgoing = null;
     this.undoAccumulatedMs = 0;
     this.lastCommittedBeforeFen = null;
+    this.comboBaseFen = null;
+    this.comboOpponentMove = null;
     this.pendingOpponent = null;
     this.mismatch = null;
     this.mismatchSettledSinceMs = null;
     this.lastMismatchWarnAtMs = null;
+    this.mismatchWarnCount = 0;
     this.needsReferenceRefresh = false;
     this.stabilityProgress = 0;
     this.candidateMove = null;
@@ -271,10 +286,13 @@ export class GameSyncStateMachine {
     this.pendingOutgoing = null;
     this.undoAccumulatedMs = 0;
     this.lastCommittedBeforeFen = null;
+    this.comboBaseFen = null;
+    this.comboOpponentMove = null;
     this.pendingOpponent = null;
     this.mismatch = null;
     this.mismatchSettledSinceMs = null;
     this.lastMismatchWarnAtMs = null;
+    this.mismatchWarnCount = 0;
     this.stabilityProgress = 0;
     this.candidateMove = null;
 
@@ -500,6 +518,8 @@ export class GameSyncStateMachine {
 
       case 'PENDING_SEND': {
         if (!this.pendingOutgoing) {
+          this.comboBaseFen = null;
+          this.comboOpponentMove = null;
           this.transitionTo('YOUR_TURN', actions);
           break;
         }
@@ -513,55 +533,113 @@ export class GameSyncStateMachine {
           break;
         }
 
-        const evaluation = this.tracker.evaluateFrame(observation);
-
-        // Board physically returned to S_curr -> cancel outgoing move!
-        if (evaluation.kind === 'STAY') {
-          const canceledMove = this.pendingOutgoing.move;
-          this.pendingOutgoing = null;
-          this.undoAccumulatedMs = 0;
-          this.candidateMove = null;
-          this.stabilityProgress = 0;
-          this.tracker.resetStability();
-          this.transitionTo('YOUR_TURN', actions);
-          this.emitAudio(
-            {
-              type: 'SEND_CANCELED',
-              text: `Canceled ${canceledMove.spokenShort}`,
-              priority: 'high',
-              timestamp: nowMs,
-              uci: canceledMove.uci,
-              san: canceledMove.san,
-            },
-            actions
+        if (this.comboBaseFen && this.comboOpponentMove) {
+          // Fast-combo PENDING_SEND: diff reference is still S_0 (before opponent move).
+          const verify = this.tracker.verifyOpponentMove(
+            observation,
+            this.comboBaseFen,
+            this.comboOpponentMove,
+            this.currentFen
           );
-          break;
-        }
 
-        // Player changed board to a different legal move during undo window -> cancel old pending send
-        if (
-          evaluation.kind === 'MOVE_CANDIDATE' &&
-          evaluation.bestCandidate &&
-          evaluation.bestCandidate.move.uci !== this.pendingOutgoing.move.uci
-        ) {
-          const canceledMove = this.pendingOutgoing.move;
-          this.pendingOutgoing = null;
-          this.undoAccumulatedMs = 0;
-          this.candidateMove = evaluation.bestCandidate.move;
-          this.stabilityProgress = 0;
-          this.transitionTo('YOUR_TURN', actions);
-          this.emitAudio(
-            {
-              type: 'SEND_CANCELED',
-              text: `Canceled ${canceledMove.spokenShort}`,
-              priority: 'high',
-              timestamp: nowMs,
-              uci: canceledMove.uci,
-              san: canceledMove.san,
-            },
-            actions
-          );
-          break;
+          // Player physically took back their own move (board back to S_1 = after opponent move)
+          if (verify.kind === 'MATCH_EXPECTED') {
+            const canceledMove = this.pendingOutgoing.move;
+            this.pendingOutgoing = null;
+            this.comboBaseFen = null;
+            this.comboOpponentMove = null;
+            this.undoAccumulatedMs = 0;
+            this.candidateMove = null;
+            this.stabilityProgress = 0;
+            this.tracker.resetStability();
+            this.requestReferenceFrame(actions);
+            this.transitionTo('YOUR_TURN', actions);
+            this.emitAudio(
+              {
+                type: 'SEND_CANCELED',
+                text: `Canceled ${canceledMove.spokenShort}`,
+                priority: 'high',
+                timestamp: nowMs,
+                uci: canceledMove.uci,
+                san: canceledMove.san,
+              },
+              actions
+            );
+            break;
+          }
+
+          // Player changed to a different legal reply during undo window -> restart undo window
+          if (
+            verify.kind === 'MATCH_EXPECTED_AND_PLAYER_MOVE' &&
+            verify.playerReplyCandidate &&
+            verify.playerReplyCandidate.move.uci !== this.pendingOutgoing.move.uci
+          ) {
+            const canceledMove = this.pendingOutgoing.move;
+            this.emitAudio(
+              {
+                type: 'SEND_CANCELED',
+                text: `Canceled ${canceledMove.spokenShort}`,
+                priority: 'high',
+                timestamp: nowMs,
+                uci: canceledMove.uci,
+                san: canceledMove.san,
+              },
+              actions
+            );
+            this.enterPendingSend(verify.playerReplyCandidate.move, nowMs, actions);
+            break;
+          }
+        } else {
+          const evaluation = this.tracker.evaluateFrame(observation);
+
+          // Board physically returned to S_curr -> cancel outgoing move!
+          if (evaluation.kind === 'STAY') {
+            const canceledMove = this.pendingOutgoing.move;
+            this.pendingOutgoing = null;
+            this.undoAccumulatedMs = 0;
+            this.candidateMove = null;
+            this.stabilityProgress = 0;
+            this.tracker.resetStability();
+            this.transitionTo('YOUR_TURN', actions);
+            this.emitAudio(
+              {
+                type: 'SEND_CANCELED',
+                text: `Canceled ${canceledMove.spokenShort}`,
+                priority: 'high',
+                timestamp: nowMs,
+                uci: canceledMove.uci,
+                san: canceledMove.san,
+              },
+              actions
+            );
+            break;
+          }
+
+          // Player changed board to a different legal move during undo window -> cancel old pending send
+          if (
+            evaluation.kind === 'MOVE_CANDIDATE' &&
+            evaluation.bestCandidate &&
+            evaluation.bestCandidate.move.uci !== this.pendingOutgoing.move.uci
+          ) {
+            const canceledMove = this.pendingOutgoing.move;
+            this.pendingOutgoing = null;
+            this.undoAccumulatedMs = 0;
+            this.candidateMove = evaluation.bestCandidate.move;
+            this.stabilityProgress = 0;
+            this.transitionTo('YOUR_TURN', actions);
+            this.emitAudio(
+              {
+                type: 'SEND_CANCELED',
+                text: `Canceled ${canceledMove.spokenShort}`,
+                priority: 'high',
+                timestamp: nowMs,
+                uci: canceledMove.uci,
+                san: canceledMove.san,
+              },
+              actions
+            );
+            break;
+          }
         }
 
         // Advance physical undo countdown
@@ -584,11 +662,6 @@ export class GameSyncStateMachine {
       case 'MISMATCH_RECOVERY': {
         if (!this.pendingOpponent) break;
 
-        // Check periodic repeat while waiting in AWAITING_OPPONENT_EXECUTION
-        if (this.phase === 'AWAITING_OPPONENT_EXECUTION') {
-          this.maybeEmitOpponentRepeat(nowMs, actions);
-        }
-
         const verify = this.tracker.verifyOpponentMove(
           observation,
           this.currentFen,
@@ -596,30 +669,73 @@ export class GameSyncStateMachine {
           this.pendingOpponent.move.fenAfter
         );
 
-        if (verify.kind === 'HAND_OCCLUDED' || verify.kind === 'NO_DATA') {
+        if (verify.kind === 'HAND_OCCLUDED') {
+          this.mismatchSettledSinceMs = null;
+          // Give the user breathing room after removing their hand before repeating again
+          const nextRepeatMs = this.getNextOpponentRepeatIntervalMs();
+          const minGrace = Math.min(4000, nextRepeatMs);
+          const floorAnnouncedAt = nowMs - nextRepeatMs + minGrace;
+          if (this.pendingOpponent.lastAnnouncedAtMs < floorAnnouncedAt) {
+            this.pendingOpponent.lastAnnouncedAtMs = floorAnnouncedAt;
+          }
+          break;
+        }
+
+        if (verify.kind === 'NO_DATA') {
           this.mismatchSettledSinceMs = null;
           break;
         }
 
         if (verify.kind === 'MATCH_PREV') {
           this.mismatchSettledSinceMs = null;
+          this.candidateMove = null;
+          this.stabilityProgress = 0;
           if (this.phase === 'MISMATCH_RECOVERY') {
             this.mismatch = null;
             this.lastMismatchWarnAtMs = null;
+            this.mismatchWarnCount = 0;
             this.transitionTo('AWAITING_OPPONENT_EXECUTION', actions);
+          }
+          // Only repeat opponent move when board is truly still untouched (MATCH_PREV)
+          if (this.phase === 'AWAITING_OPPONENT_EXECUTION') {
+            this.maybeEmitOpponentRepeat(nowMs, actions);
           }
           break;
         }
 
         if (verify.kind === 'MATCH_EXPECTED') {
           this.mismatchSettledSinceMs = null;
+          this.candidateMove = null;
+          this.stabilityProgress = 0;
           if (verify.stableDurationMs >= this.config.opponentVerifyStabilityMs) {
             this.confirmOpponentPlaced(nowMs, actions);
           }
           break;
         }
 
+        if (
+          verify.kind === 'MATCH_EXPECTED_AND_PLAYER_MOVE' &&
+          verify.playerReplyCandidate
+        ) {
+          this.mismatchSettledSinceMs = null;
+          this.candidateMove = verify.playerReplyCandidate.move;
+          this.stabilityProgress = Math.min(
+            1,
+            verify.stableDurationMs / Math.max(1, this.config.outgoingStabilityMs)
+          );
+          if (verify.stableDurationMs >= this.config.outgoingStabilityMs) {
+            this.confirmOpponentAndEnterPendingSend(
+              verify.playerReplyCandidate.move,
+              nowMs,
+              actions
+            );
+          }
+          break;
+        }
+
         // MISMATCH or PARTIAL_CASTLE: board settled in neither S_prev nor S_expected
+        this.candidateMove = null;
+        this.stabilityProgress = 0;
         if (this.mismatchSettledSinceMs === null) {
           this.mismatchSettledSinceMs = nowMs;
         }
@@ -637,6 +753,7 @@ export class GameSyncStateMachine {
           if (this.phase === 'AWAITING_OPPONENT_EXECUTION') {
             this.transitionTo('MISMATCH_RECOVERY', actions);
             this.lastMismatchWarnAtMs = nowMs;
+            this.mismatchWarnCount = 1;
             this.emitAudio(
               {
                 type: 'MISMATCH_WARNING',
@@ -648,15 +765,17 @@ export class GameSyncStateMachine {
                 details: {
                   wrongSquares: diagnostics.wrongSquares,
                   isPartialCastle: diagnostics.isPartialCastle,
+                  warnCount: this.mismatchWarnCount,
                 },
               },
               actions
             );
           } else if (
             this.lastMismatchWarnAtMs !== null &&
-            nowMs - this.lastMismatchWarnAtMs >= this.config.mismatchRepeatMs
+            nowMs - this.lastMismatchWarnAtMs >= this.getNextMismatchRepeatIntervalMs()
           ) {
             this.lastMismatchWarnAtMs = nowMs;
+            this.mismatchWarnCount += 1;
             this.emitAudio(
               {
                 type: 'MISMATCH_WARNING',
@@ -668,6 +787,7 @@ export class GameSyncStateMachine {
                 details: {
                   wrongSquares: diagnostics.wrongSquares,
                   isPartialCastle: diagnostics.isPartialCastle,
+                  warnCount: this.mismatchWarnCount,
                 },
               },
               actions
@@ -713,7 +833,13 @@ export class GameSyncStateMachine {
       return actions;
     }
 
-    if (this.phase === 'AWAITING_OPPONENT_EXECUTION' && this.pendingOpponent) {
+    if (
+      this.phase === 'AWAITING_OPPONENT_EXECUTION' &&
+      this.pendingOpponent &&
+      this.mismatchSettledSinceMs === null &&
+      this.candidateMove === null &&
+      !this.lastObservation?.isHandPresent
+    ) {
       this.maybeEmitOpponentRepeat(nowMs, actions);
       if (actions.length > 0) this.notifyStateChange();
       return actions;
@@ -742,17 +868,132 @@ export class GameSyncStateMachine {
   }
 
   /**
+   * Confirm pending opponent move AND immediately submit the player's legal reply move
+   * (used when fast play executes both moves back-to-back and VLM verifies the combined state).
+   */
+  public confirmOpponentAndSubmitPlayerMove(
+    playerUci: string,
+    nowMs = Date.now()
+  ): { result: ManualMoveResult; actions: GameSyncOutputAction[] } {
+    const actions: GameSyncOutputAction[] = [];
+    if (
+      (this.phase !== 'AWAITING_OPPONENT_EXECUTION' && this.phase !== 'MISMATCH_RECOVERY') ||
+      !this.pendingOpponent
+    ) {
+      return {
+        result: {
+          ok: false,
+          error: `No pending opponent move to confirm in phase ${this.phase}.`,
+        },
+        actions,
+      };
+    }
+
+    const oppMove = this.pendingOpponent.move;
+    const replyDetail = resolveUciMove(oppMove.fenAfter, playerUci);
+    if (!replyDetail) {
+      return {
+        result: {
+          ok: false,
+          error: `Illegal reply "${playerUci}" after opponent move ${oppMove.uci}.`,
+        },
+        actions,
+      };
+    }
+
+    this.currentFen = oppMove.fenAfter;
+    this.moveHistory.push(oppMove);
+    this.pendingOpponent = null;
+    this.mismatch = null;
+    this.mismatchSettledSinceMs = null;
+    this.lastMismatchWarnAtMs = null;
+    this.mismatchWarnCount = 0;
+    this.comboBaseFen = null;
+    this.comboOpponentMove = null;
+    this.tracker.setFen(this.currentFen);
+
+    this.emitAudio(
+      {
+        type: 'CONFIRM_OPPONENT_PLACED',
+        text: `Confirmed ${oppMove.spokenShort}`,
+        priority: 'normal',
+        timestamp: nowMs,
+        uci: oppMove.uci,
+        san: oppMove.san,
+      },
+      actions
+    );
+
+    this.commitOutgoingMove(replyDetail, nowMs, actions, false);
+    this.notifyStateChange();
+
+    return {
+      result: { ok: true, move: replyDetail },
+      actions,
+    };
+  }
+
+  /**
+   * Confirm pending opponent move AND enter cancelable PENDING_SEND (1.5s undo window + spoken
+   * readout) for the player's reply move — safer than immediate submit for VLM combo detections.
+   */
+  public confirmOpponentAndStartPendingSend(
+    playerUci: string,
+    nowMs = Date.now()
+  ): { result: ManualMoveResult; actions: GameSyncOutputAction[] } {
+    const actions: GameSyncOutputAction[] = [];
+    if (
+      (this.phase !== 'AWAITING_OPPONENT_EXECUTION' && this.phase !== 'MISMATCH_RECOVERY') ||
+      !this.pendingOpponent
+    ) {
+      return {
+        result: {
+          ok: false,
+          error: `No pending opponent move to confirm in phase ${this.phase}.`,
+        },
+        actions,
+      };
+    }
+
+    const oppMove = this.pendingOpponent.move;
+    const replyDetail = resolveUciMove(oppMove.fenAfter, playerUci);
+    if (!replyDetail) {
+      return {
+        result: {
+          ok: false,
+          error: `Illegal reply "${playerUci}" after opponent move ${oppMove.uci}.`,
+        },
+        actions,
+      };
+    }
+
+    this.confirmOpponentAndEnterPendingSend(replyDetail, nowMs, actions);
+    this.notifyStateChange();
+
+    return {
+      result: { ok: true, move: replyDetail },
+      actions,
+    };
+  }
+
+  /**
    * Cancel an active PENDING_SEND manually (e.g. tap "Cancel" button on HUD).
    */
   public cancelPendingSend(nowMs = Date.now()): GameSyncOutputAction[] {
     const actions: GameSyncOutputAction[] = [];
     if (this.phase === 'PENDING_SEND' && this.pendingOutgoing) {
       const move = this.pendingOutgoing.move;
+      const wasCombo = Boolean(this.comboBaseFen);
       this.pendingOutgoing = null;
+      this.comboBaseFen = null;
+      this.comboOpponentMove = null;
       this.undoAccumulatedMs = 0;
       this.candidateMove = null;
       this.stabilityProgress = 0;
       this.tracker.resetStability();
+      if (wasCombo) {
+        this.requestReferenceFrame(actions);
+      }
       this.transitionTo('YOUR_TURN', actions);
       this.emitAudio(
         {
@@ -786,6 +1027,8 @@ export class GameSyncStateMachine {
 
     // Cancel pending outgoing CV detection
     this.pendingOutgoing = null;
+    this.comboBaseFen = null;
+    this.comboOpponentMove = null;
     this.undoAccumulatedMs = 0;
     this.candidateMove = null;
     this.stabilityProgress = 0;
@@ -798,6 +1041,7 @@ export class GameSyncStateMachine {
       this.mismatch = null;
       this.mismatchSettledSinceMs = null;
       this.lastMismatchWarnAtMs = null;
+      this.mismatchWarnCount = 0;
       this.tracker.setFen(this.currentFen);
     }
 
@@ -944,6 +1188,8 @@ export class GameSyncStateMachine {
     this.currentFen = move.fenAfter;
     this.moveHistory.push(move);
     this.pendingOutgoing = null;
+    this.comboBaseFen = null;
+    this.comboOpponentMove = null;
     this.undoAccumulatedMs = 0;
     this.candidateMove = null;
     this.stabilityProgress = 0;
@@ -1015,6 +1261,7 @@ export class GameSyncStateMachine {
     this.mismatch = null;
     this.mismatchSettledSinceMs = null;
     this.lastMismatchWarnAtMs = null;
+    this.mismatchWarnCount = 0;
     this.tracker.resetStability();
 
     this.transitionTo('AWAITING_OPPONENT_EXECUTION', actions);
@@ -1031,9 +1278,32 @@ export class GameSyncStateMachine {
     );
   }
 
+  /**
+   * Exponential backoff interval for opponent move repeats:
+   * 1st repeat after 1× base, 2nd after 2×, 3rd after 4×, ..., capped at 2 minutes.
+   */
+  private getNextOpponentRepeatIntervalMs(): number {
+    const base = Math.max(1000, this.config.repeatOpponentMoveMs);
+    const repeatsDone = Math.max(0, (this.pendingOpponent?.announceCount ?? 1) - 1);
+    const cap = Math.max(120_000, base * 8);
+    return Math.min(cap, base * Math.pow(2, Math.min(repeatsDone, 6)));
+  }
+
+  /**
+   * Exponential backoff interval for repeated mismatch warnings:
+   * 1× base, 2×, 4×, ..., capped at 2 minutes.
+   */
+  private getNextMismatchRepeatIntervalMs(): number {
+    const base = Math.max(1000, this.config.mismatchRepeatMs);
+    const repeatsDone = Math.max(0, this.mismatchWarnCount - 1);
+    const cap = Math.max(120_000, base * 8);
+    return Math.min(cap, base * Math.pow(2, Math.min(repeatsDone, 6)));
+  }
+
   private maybeEmitOpponentRepeat(nowMs: number, actions: GameSyncOutputAction[]): void {
     if (!this.pendingOpponent) return;
-    if (nowMs - this.pendingOpponent.lastAnnouncedAtMs >= this.config.repeatOpponentMoveMs) {
+    const intervalMs = this.getNextOpponentRepeatIntervalMs();
+    if (nowMs - this.pendingOpponent.lastAnnouncedAtMs >= intervalMs) {
       this.pendingOpponent.lastAnnouncedAtMs = nowMs;
       this.pendingOpponent.announceCount += 1;
       this.emitAudio(
@@ -1044,7 +1314,10 @@ export class GameSyncStateMachine {
           timestamp: nowMs,
           uci: this.pendingOpponent.move.uci,
           san: this.pendingOpponent.move.san,
-          details: { announceCount: this.pendingOpponent.announceCount },
+          details: {
+            announceCount: this.pendingOpponent.announceCount,
+            nextIntervalMs: this.getNextOpponentRepeatIntervalMs(),
+          },
         },
         actions
       );
@@ -1060,6 +1333,7 @@ export class GameSyncStateMachine {
     this.mismatch = null;
     this.mismatchSettledSinceMs = null;
     this.lastMismatchWarnAtMs = null;
+    this.mismatchWarnCount = 0;
     this.tracker.setFen(this.currentFen);
     this.requestReferenceFrame(actions);
 
@@ -1084,6 +1358,49 @@ export class GameSyncStateMachine {
     }
   }
 
+  private confirmOpponentAndEnterPendingSend(
+    playerReply: MoveDetail,
+    nowMs: number,
+    actions: GameSyncOutputAction[]
+  ): void {
+    if (!this.pendingOpponent) return;
+    const baseFen = this.currentFen;
+    const oppMove = this.pendingOpponent.move;
+
+    this.currentFen = oppMove.fenAfter;
+    this.moveHistory.push(oppMove);
+    this.pendingOpponent = null;
+    this.mismatch = null;
+    this.mismatchSettledSinceMs = null;
+    this.lastMismatchWarnAtMs = null;
+    this.mismatchWarnCount = 0;
+    this.tracker.setFen(this.currentFen);
+
+    this.emitAudio(
+      {
+        type: 'CONFIRM_OPPONENT_PLACED',
+        text: `Confirmed ${oppMove.spokenShort}`,
+        priority: 'normal',
+        timestamp: nowMs,
+        uci: oppMove.uci,
+        san: oppMove.san,
+      },
+      actions
+    );
+
+    const chess = new Chess(this.currentFen);
+    if (chess.isGameOver()) {
+      const inferred = this.inferLocalGameOver(chess);
+      this.finishGame(inferred.status, inferred.winner, nowMs, actions);
+      return;
+    }
+
+    // Keep S_0 + oppMove context so PENDING_SEND can detect if user undoes their reply back to S_1
+    this.comboBaseFen = baseFen;
+    this.comboOpponentMove = oppMove;
+    this.enterPendingSend(playerReply, nowMs, actions);
+  }
+
   private inferLocalGameOver(chess: Chess): { status: GameStatus; winner?: PlayerColor } {
     if (chess.isCheckmate()) {
       const winner: PlayerColor = chess.turn() === 'w' ? 'b' : 'w';
@@ -1104,9 +1421,13 @@ export class GameSyncStateMachine {
     this.status = status;
     this.winner = winner;
     this.pendingOutgoing = null;
+    this.comboBaseFen = null;
+    this.comboOpponentMove = null;
     this.pendingOpponent = null;
     this.mismatch = null;
     this.mismatchSettledSinceMs = null;
+    this.lastMismatchWarnAtMs = null;
+    this.mismatchWarnCount = 0;
     this.candidateMove = null;
     this.stabilityProgress = 0;
 

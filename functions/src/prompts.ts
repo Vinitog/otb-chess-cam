@@ -92,14 +92,15 @@ Return ONLY this JSON object:
 }
 Rules:
 - "fenPlacement" MUST be a valid 8-rank FEN piece-placement string from rank 8 down to rank 1, files a to h (uppercase = White PNBRQK, lowercase = Black pnbrqk, digits 1-8 = empty squares, each rank sums to 8).
+- CRITICAL: Visually verify EVERY square directly from the photo — NEVER blindly copy expectedFen! If a square expected to hold a piece is visibly empty, or a piece sits on a different square, you MUST report the true observed placement and list every discrepancy.
 - Piece labels in discrepancies must use: "Empty", "wP", "wN", "wB", "wR", "wQ", "wK", "bP", "bN", "bB", "bR", "bQ", "bK".
 - Keep "suggestedHint" concise (max 1 sentence) and directly actionable for the player.`;
   }
 
   if (ctx.mode === 'disambiguate') {
     const splitDesc = ctx.hasBeforeAfterSplit
-      ? 'The image is a side-by-side comparison of the cropped chessboard with the calibrated 8x8 square grid and rank/file labels (a-h, 1-8) overlaid: LEFT = BEFORE (the known reference position), RIGHT = AFTER (the current live camera frame). Compare LEFT vs RIGHT directly and read the exact grid square containing the piece BASE.'
-      : 'The image shows the current live cropped chessboard with the calibrated 8x8 square grid and rank/file labels (a-h, 1-8) overlaid.';
+      ? 'The image contains two clearly labeled panels of the cropped chessboard with the calibrated 8x8 blue square grid and rank/file labels (a-h, 1-8) overlaid: BEFORE (the known reference position) and AFTER (the current live camera frame). Compare BEFORE vs AFTER directly and read the exact blue grid cell containing the piece BASE.'
+      : 'The image shows the current live cropped chessboard with the calibrated 8x8 blue square grid and rank/file labels (a-h, 1-8) overlaid.';
 
     const changedHint =
       ctx.changedSquaresHint && ctx.changedSquaresHint.length > 0
@@ -107,9 +108,17 @@ Rules:
         : '';
 
     if (ctx.pendingOpponentMove) {
-      return `Task: Verify whether the opponent's expected move was executed on the physical board.
+      const replyMovesList =
+        ctx.legalMoves && ctx.legalMoves.length > 0
+          ? `\n- Player's legal reply moves AFTER "${ctx.pendingOpponentMove}" (format "uci (SAN)"): ${ctx.legalMoves.join(', ')}`
+          : '';
+      const comboRule = replyMovesList
+        ? `\n  * "matched_opponent_and_player_move": STRICT — choose this ONLY if the expected opponent move IS executed AND a SECOND, DISTINCT piece of the player's color UNAMBIGUOUSLY moved between BEFORE and AFTER (its base clearly disappeared from its exact "from" square in BEFORE AND clearly appeared on its exact "to" square in AFTER, matching one UCI in the player's legal replies list above). Set "uci" to that PLAYER reply UCI.`
+        : '';
+
+      return `Task: Verify whether the opponent's expected move was executed on the physical board (or whether the player quickly played both the opponent's move and their own legal reply back-to-back).
 ${splitDesc}${hintBlock}
-- Expected opponent move to verify: "${ctx.pendingOpponentMove}"${changedHint}
+- Expected opponent move to verify: "${ctx.pendingOpponentMove}"${replyMovesList}${changedHint}
 
 Return ONLY this JSON object:
 {
@@ -122,10 +131,13 @@ Return ONLY this JSON object:
 }
 Rules:
 - "verdict" MUST be one of:
-  * "matched_opponent_move": the expected opponent move IS now executed on the RIGHT (current) board. Set "uci" to that move's UCI string.
+  * "matched_opponent_move": ONLY the expected opponent move IS now executed in the AFTER panel. Set "uci" to that opponent move's UCI string.${comboRule}
   * "unchanged": the board still looks like the BEFORE position (move not made yet). Set "uci": null.
-  * "mismatch": a piece was moved to the wrong square or castling is incomplete. Set "uci": null and give a concise 1-sentence fix in "suggestedHint".
+  * "mismatch": a piece was moved to the wrong square, castling is incomplete, OR an extra non-legal/out-of-sync piece move occurred. Set "uci": null and give a concise 1-sentence fix in "suggestedHint".
   * "hand_present": a hand/arm is currently blocking the board. Set "uci": null.
+- DEFAULT TO "matched_opponent_move" if only the opponent's piece moved! NEVER choose "matched_opponent_and_player_move" if the candidate reply's "from" square still contains the same piece in AFTER, or if the candidate reply's "to" square is visibly EMPTY in AFTER!
+- NEVER force an out-of-sync board move onto a wrong legal move (e.g. if a pawn actually moved c6->c5 while expectedFen already had a pawn on c5, c4 is visibly empty — do NOT report c5c4; report "mismatch" or "matched_opponent_move").
+- For sliding pieces (Rook, Queen, Bishop) moving along a rank or file, trace the ENTIRE line from the vacated square to locate the exact blue grid cell containing the piece's circular BASE in AFTER — confirm intermediate squares are visibly empty and never stop short on a closer empty square.
 - Ignore shadows, lighting shifts, or tall pieces leaning over adjacent empty squares.`;
     }
 
@@ -148,11 +160,12 @@ Return ONLY this JSON object:
 }
 Rules:
 - "verdict" MUST be one of:
-  * "matched_legal_move": a single legal move from the provided legal moves list was clearly played between LEFT (BEFORE) and RIGHT (AFTER). "uci" MUST exactly match one of the provided UCI strings!
+  * "matched_legal_move": a single legal move from the provided legal moves list was clearly played between BEFORE and AFTER. "uci" MUST exactly match one of the provided UCI strings!
   * "unchanged": no piece actually moved (only lighting/shadow/camera jitter). Set "uci": null.
   * "mismatch": an illegal move, multiple pieces moved, or half-completed castling occurred. Set "uci": null and explain concisely in "suggestedHint".
   * "hand_present": a hand/arm is currently blocking the board. Set "uci": null.
-- Focus on the base square where a piece disappeared and the base square where it landed; ignore 3D projection of piece tops onto neighboring squares.`;
+- Focus on the base square where a piece disappeared and the base square where it landed; ignore 3D projection of piece tops onto neighboring squares.
+- CRITICAL FOR SLIDING PIECES (Rook, Queen, Bishop) ON OBLIQUE VIEWS: Trace the ENTIRE rank, file, or diagonal from the vacated origin square all the way to the far edge of the board in AFTER. Explicitly verify that closer candidate squares (e.g., d8/c8 or d1/c1) are visibly EMPTY before choosing a destination — never guess a closer empty square when the piece actually slid further (e.g., to b8/b1), even if the destination is near the far edge or partially behind a foreground piece!`;
   }
 
   // calibrate_and_sync
@@ -178,5 +191,6 @@ Return ONLY this JSON object:
 Rules:
 - Corners MUST be [x, y] in 0..1000 on the flat playing surface (at piece bases, extrapolating straight grid borders behind tall pieces — NEVER on piece tops), tracing CLOCKWISE a8 -> h8 -> h1 -> a1.
 - "fenPlacement" MUST have 8 slash-separated ranks (rank 8 down to rank 1), each summing to exactly 8 squares.
+- CRITICAL: Visually verify EVERY square directly from the photo — NEVER blindly copy expectedFen! If an expected piece is missing from its square or sits on a different square, report the actual observed FEN and list every discrepancy.
 - Piece labels in discrepancies: "Empty", "wP", "wN", "wB", "wR", "wQ", "wK", "bP", "bN", "bB", "bR", "bQ", "bK".`;
 }

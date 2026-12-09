@@ -30,6 +30,12 @@ interface CameraAlignCardProps {
   alwaysExpanded?: boolean;
   /** Optional callback when the user finishes aligning in a modal. */
   onDone?: () => void;
+  /** Optional controlled manual-corner-adjustment state for Back navigation integration. */
+  manualAdjust?: boolean;
+  onManualAdjustChange?: (next: boolean) => void;
+  /** Optional controlled collapsed state (pre-game ready bar) for Back navigation integration. */
+  collapsed?: boolean;
+  onCollapsedChange?: (next: boolean) => void;
 }
 
 const CORNER_COLORS = ['#38bdf8', '#a78bfa', '#34d399', '#fbbf24'] as const;
@@ -38,16 +44,32 @@ export function CameraAlignCard({
   controller,
   alwaysExpanded = false,
   onDone,
+  manualAdjust: controlledManualAdjust,
+  onManualAdjustChange,
+  collapsed: controlledCollapsed,
+  onCollapsedChange,
 }: CameraAlignCardProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
 
-  const [manualAdjust, setManualAdjust] = useState<boolean>(false);
+  const [uncontrolledManualAdjust, setUncontrolledManualAdjust] = useState<boolean>(false);
   const [draggingIdx, setDraggingIdx] = useState<number | null>(null);
-  const [collapsed, setCollapsed] = useState<boolean>(false);
+  const [uncontrolledCollapsed, setUncontrolledCollapsed] = useState<boolean>(false);
   const [videoDims, setVideoDims] = useState<{ w: number; h: number } | null>(null);
   const [stageDims, setStageDims] = useState<{ w: number; h: number }>({ w: 400, h: 300 });
+
+  const manualAdjust = controlledManualAdjust ?? uncontrolledManualAdjust;
+  const setManualAdjust = (next: boolean) => {
+    setUncontrolledManualAdjust(next);
+    onManualAdjustChange?.(next);
+  };
+
+  const collapsed = controlledCollapsed ?? uncontrolledCollapsed;
+  const setCollapsed = (next: boolean) => {
+    setUncontrolledCollapsed(next);
+    onCollapsedChange?.(next);
+  };
 
   const isSimulated = controller.engineId === 'simulated';
   const showCollapsedReadyBar =

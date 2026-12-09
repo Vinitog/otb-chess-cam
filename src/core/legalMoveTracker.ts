@@ -8,7 +8,6 @@ import {
   type MismatchDiagnostics,
   type MoveDetail,
   type OpponentVerificationEvaluation,
-  type OpponentVerificationKind,
   type PartialCastleInfo,
   type PieceClassId,
   type PieceClassLabel,
@@ -427,7 +426,7 @@ export class LegalMoveTracker {
   private hypothesisStartedAtMs: number | null = null;
 
   // Stability state for opponent move verification
-  private activeVerifyKey: OpponentVerificationKind | null = null;
+  private activeVerifyKey: string | null = null;
   private verifyStartedAtMs: number | null = null;
 
   constructor(initialFen = STARTING_FEN, config?: Partial<LegalMoveTrackerConfig>) {
@@ -557,7 +556,9 @@ export class LegalMoveTracker {
     } else if (observation.diffScores && observation.diffScores.length === 64) {
       raw = this.verifyOpponentDiff(
         observation.diffScores,
+        prevFen,
         expectedMove,
+        expectedFen,
         observation.perspectiveBleedDir ?? null
       );
     } else {
@@ -571,7 +572,11 @@ export class LegalMoveTracker {
       };
     }
 
-    const stableDurationMs = this.updateVerifyStability(raw.kind, observation.timestamp);
+    const verifyKey =
+      raw.kind === 'MATCH_EXPECTED_AND_PLAYER_MOVE' && raw.playerReplyCandidate
+        ? `COMBO:${raw.playerReplyCandidate.move.uci}`
+        : raw.kind;
+    const stableDurationMs = this.updateVerifyStability(verifyKey, observation.timestamp);
     return {
       ...raw,
       stableDurationMs,
@@ -587,9 +592,9 @@ export class LegalMoveTracker {
     return Math.max(0, timestamp - this.hypothesisStartedAtMs);
   }
 
-  private updateVerifyStability(kind: OpponentVerificationKind, timestamp: number): number {
-    if (this.activeVerifyKey !== kind || this.verifyStartedAtMs === null) {
-      this.activeVerifyKey = kind;
+  private updateVerifyStability(key: string, timestamp: number): number {
+    if (this.activeVerifyKey !== key || this.verifyStartedAtMs === null) {
+      this.activeVerifyKey = key;
       this.verifyStartedAtMs = timestamp;
       return 0;
     }
@@ -892,6 +897,111 @@ export class LegalMoveTracker {
     return false;
   }
 
+  /**
+   * True when two destination squares from the same origin square lie on the same
+   * straight line parallel to the camera's oblique 3D bleed direction.
+   *
+   * Example: on a side-angle camera (bleedDir = [-1, 0]), Re1->d1 and Re1->b1 are collinear
+   * along rank 1, so the vacated rook's 3D bleed on d1 can masquerade as Re1->d1 while the
+   * actual landing square b1 is absorbed into Re1->d1's bleed cone.
+   */
+  private isCollinearAlongBleed(
+    fromIdx: SquareIndex,
+    toIdxA: SquareIndex,
+    toIdxB: SquareIndex,
+    bleedDir: [number, number]
+  ): boolean {
+    const [df, dr] = bleedDir;
+    const f0 = fromIdx & 7;
+    const r0 = fromIdx >> 3;
+    const fa = toIdxA & 7;
+    const ra = toIdxA >> 3;
+    const fb = toIdxB & 7;
+    const rb = toIdxB >> 3;
+
+    if (df !== 0 && dr === 0) {
+      return ra === r0 && rb === r0;
+    }
+    if (dr !== 0 && df === 0) {
+      return fa === f0 && fb === f0;
+    }
+
+    const dfa = fa - f0;
+    const dra = ra - r0;
+    const dfb = fb - f0;
+    const drb = rb - r0;
+    const dirProd = Math.sign(df) * Math.sign(dr);
+    return (
+      dfa !== 0 &&
+      dfb !== 0 &&
+      Math.abs(dfa) === Math.abs(dra) &&
+      Math.abs(dfb) === Math.abs(drb) &&
+      Math.sign(dfa) * Math.sign(dra) === dirProd &&
+      Math.sign(dfb) * Math.sign(drb) === dirProd
+    );
+  }
+
+  /**
+   * Detect when an oblique diff match has a competing legal destination from the SAME origin
+   * square along the camera's 3D bleed line that also exhibits visual change (either directly
+   * on the destination square, or via a strong 1-step bleed square beyond the winning move).
+   */
+  private hasObliqueSightlineAmbiguity(
+    bestMove: MoveDetail,
+    allMoves: readonly MoveDetail[],
+    diffScores: SquareChangeMap,
+    bleedDir: [number, number] | null
+  ): MoveDetail | null {
+    if (!bleedDir) return null;
+    // 4-square castling verified both king and rook squares — not ambiguous with 1-square king moves
+    if (bestMove.flags.includes('k') || bestMove.flags.includes('q')) return null;
+
+    const fromIdx = squareToIndex(bestMove.from);
+    const bestToIdx = squareToIndex(bestMove.to);
+    const [df, dr] = bleedDir;
+    const bestStep1BleedF = (bestToIdx & 7) + df;
+    const bestStep1BleedR = (bestToIdx >> 3) + dr;
+    const bestStep1BleedIdx =
+      bestStep1BleedF >= 0 && bestStep1BleedF < 8 && bestStep1BleedR >= 0 && bestStep1BleedR < 8
+        ? (bestStep1BleedR << 3) | bestStep1BleedF
+        : -1;
+
+    const directThreshold = this.config.diffSquareThreshold * 0.72;
+    const indirectDestFloor = this.config.diffNoiseFloor;
+
+    for (const other of allMoves) {
+      if (other.uci === bestMove.uci) continue;
+      if (other.from !== bestMove.from) continue;
+      if (other.flags.includes('k') || other.flags.includes('q')) continue;
+      const otherToIdx = squareToIndex(other.to);
+      if (otherToIdx === bestToIdx) continue;
+      if (!this.isCollinearAlongBleed(fromIdx, bestToIdx, otherToIdx, bleedDir)) continue;
+
+      const otherDiff = diffScores[otherToIdx] ?? 0;
+      if (otherDiff >= directThreshold) {
+        return other;
+      }
+
+      // Also catch low-contrast landing squares (e.g. White rook on light b1) whose tall 3D body
+      // casts a strong diff onto the adjacent square along bleedDir (e.g. dark a1) outside best's step-1 bleed.
+      const obF = (otherToIdx & 7) + df;
+      const obR = (otherToIdx >> 3) + dr;
+      if (obF >= 0 && obF < 8 && obR >= 0 && obR < 8) {
+        const obIdx = (obR << 3) | obF;
+        if (
+          obIdx !== bestToIdx &&
+          obIdx !== bestStep1BleedIdx &&
+          otherDiff >= indirectDestFloor &&
+          (diffScores[obIdx] ?? 0) >= this.config.diffSquareThreshold
+        ) {
+          return other;
+        }
+      }
+    }
+
+    return null;
+  }
+
   private evaluateDiff(
     diffScores: SquareChangeMap,
     bleedDir: [number, number] | null = null
@@ -1015,6 +1125,24 @@ export class LegalMoveTracker {
             mode: 'diff',
           }
         : undefined;
+
+      // Guard against oblique 3D bleed confusing collinear slides (e.g. Re1->b1 misread as Re1->d1):
+      // yield AMBIGUOUS so the VLM disambiguates the exact square under the piece's base.
+      const sightlineConflict = this.hasObliqueSightlineAmbiguity(
+        best.entry.detail,
+        uniqueMoves.map((m) => m.detail),
+        diffScores,
+        bleedDir
+      );
+      if (sightlineConflict) {
+        return {
+          kind: 'AMBIGUOUS',
+          mode: 'diff',
+          bestCandidate,
+          secondBestCandidate,
+          margin: 0,
+        };
+      }
 
       if (margin >= diffMinMoveMargin) {
         return {
@@ -1178,6 +1306,22 @@ export class LegalMoveTracker {
       }
     }
 
+    // Fast play: check if user already executed expectedMove AND immediately played one legal reply
+    const comboReply = this.detectOpponentPlusPlayerReplyProb(
+      probs,
+      llPrev,
+      llExp,
+      expectedFen
+    );
+    if (comboReply) {
+      return {
+        kind: 'MATCH_EXPECTED_AND_PLAYER_MOVE',
+        mode: 'probabilistic',
+        confidence: comboReply.confidence,
+        playerReplyCandidate: comboReply,
+      };
+    }
+
     return {
       kind: 'MISMATCH',
       mode: 'probabilistic',
@@ -1186,9 +1330,239 @@ export class LegalMoveTracker {
     };
   }
 
+  private detectOpponentPlusPlayerReplyProb(
+    probs: SquareProbabilities,
+    llPrev: number,
+    llExp: number,
+    expectedFen: string
+  ): ScoredMoveCandidate | null {
+    const legalReplies = enumerateLegalMoves(expectedFen);
+    if (legalReplies.length === 0) return null;
+
+    // Group promotions by (from, to) defaulting to Queen unless non-Queen clearly wins
+    const groups = new Map<string, MoveDetail[]>();
+    for (const move of legalReplies) {
+      const key = `${move.from}${move.to}`;
+      const list = groups.get(key);
+      if (list) list.push(move);
+      else groups.set(key, [move]);
+    }
+
+    interface ReplyScore {
+      move: MoveDetail;
+      afterClasses: PieceClassId[];
+      ll: number;
+      changedMeanProb: number;
+    }
+
+    const scored: ReplyScore[] = [];
+    for (const entries of groups.values()) {
+      let chosen = entries[0];
+      let chosenClasses = fenToBoardClasses(chosen.fenAfter);
+      let chosenLL = boardLogLikelihood(probs, chosenClasses);
+
+      if (entries.length > 1) {
+        const queen = entries.find((m) => m.promotion === 'q') ?? entries[0];
+        const queenClasses = fenToBoardClasses(queen.fenAfter);
+        const queenLL = boardLogLikelihood(probs, queenClasses);
+        chosen = queen;
+        chosenClasses = queenClasses;
+        chosenLL = queenLL;
+
+        for (const e of entries) {
+          if (e === queen) continue;
+          const cls = fenToBoardClasses(e.fenAfter);
+          const ll = boardLogLikelihood(probs, cls);
+          if (ll - queenLL >= this.config.promotionNonQueenMargin && ll > chosenLL) {
+            chosen = e;
+            chosenClasses = cls;
+            chosenLL = ll;
+          }
+        }
+      }
+
+      const changedMeanProb =
+        chosen.changedSquares.reduce(
+          (sum, idx) => sum + (probs[idx]?.[chosenClasses[idx]] ?? 0),
+          0
+        ) / chosen.changedSquares.length;
+
+      scored.push({ move: chosen, afterClasses: chosenClasses, ll: chosenLL, changedMeanProb });
+    }
+
+    scored.sort((a, b) => b.ll - a.ll);
+    const best = scored[0];
+    const second = scored[1];
+    if (!best) return null;
+
+    const margin = second ? best.ll - second.ll : best.ll - llExp;
+    if (
+      best.ll <= llPrev + 2.0 ||
+      best.ll <= llExp + 1.5 ||
+      margin < this.config.probMinMoveMargin ||
+      best.changedMeanProb < this.config.probMinChangedSquareProb
+    ) {
+      return null;
+    }
+
+    const discrepancies = findProbDiscrepancies(probs, best.afterClasses, 0.6, 0.3);
+    if (discrepancies.length > 0) return null;
+
+    return {
+      move: best.move,
+      score: best.ll - llExp,
+      confidence: Math.min(1, best.changedMeanProb),
+      mode: 'probabilistic',
+    };
+  }
+
+  private detectOpponentPlusPlayerReplyDiff(
+    diffScores: SquareChangeMap,
+    prevFen: string,
+    expectedMove: MoveDetail,
+    expectedFen: string,
+    bleedDir: [number, number] | null
+  ): ScoredMoveCandidate | null {
+    const {
+      diffSquareThreshold,
+      diffNoiseFloor,
+      diffMinMatchScore,
+      diffMinMoveMargin,
+      diffOutSquarePenaltyWeight,
+    } = this.config;
+
+    const prevClasses = fenToBoardClasses(prevFen);
+    const oppFromIdx = squareToIndex(expectedMove.from);
+    const minInRequired = diffSquareThreshold * 0.65;
+    if ((diffScores[oppFromIdx] ?? 0) < minInRequired) {
+      return null;
+    }
+
+    const rawReplies = enumerateLegalMoves(expectedFen);
+    if (rawReplies.length === 0) return null;
+
+    // Deduplicate promotions to Queen in diff mode
+    const uniqueReplies: MoveDetail[] = [];
+    const seenFromTo = new Set<string>();
+    for (const m of rawReplies) {
+      const key = `${m.from}${m.to}`;
+      if (seenFromTo.has(key)) continue;
+      if (m.promotion && m.promotion !== 'q') continue;
+      seenFromTo.add(key);
+      uniqueReplies.push(m);
+    }
+
+    const isOblique = bleedDir !== null;
+    const effectiveOutWeight = isOblique
+      ? Math.min(diffOutSquarePenaltyWeight, 0.45)
+      : diffOutSquarePenaltyWeight;
+    const oppBleedSet = this.getPerspectiveBleedSet(expectedMove.changedSquares, bleedDir, {
+      tallPiece: expectedMove.piece !== 'p',
+    });
+    const oppToIdx = squareToIndex(expectedMove.to);
+
+    interface ComboCandidate {
+      move: MoveDetail;
+      score: number;
+      inMean: number;
+      inMin: number;
+      replyFromDiff: number;
+    }
+
+    const candidates: ComboCandidate[] = [];
+    for (const reply of uniqueReplies) {
+      const replyFromIdx = squareToIndex(reply.from);
+      const replyToIdx = squareToIndex(reply.to);
+      const isDirectRecapture = replyToIdx === oppToIdx;
+
+      // Never guess a local combo when the reply's origin or destination lies inside the
+      // opponent move's 3D perspective bleed shadow (e.g., Ne5 bleeding onto d5/c5 causing a
+      // phantom c6->c5 detection). Escalate to VLM instead.
+      if (oppBleedSet.has(replyFromIdx)) continue;
+      if (!isDirectRecapture && oppBleedSet.has(replyToIdx)) continue;
+
+      const replyFromDiff = diffScores[replyFromIdx] ?? 0;
+      const replyToDiff = diffScores[replyToIdx] ?? 0;
+      // Player's own piece MUST have clearly vacated its origin square and (unless recapturing
+      // on the opponent's landing square) clearly appeared on its destination square.
+      if (replyFromDiff < Math.max(diffSquareThreshold, 0.5)) continue;
+      if (!isDirectRecapture && replyToDiff < Math.max(diffSquareThreshold, 0.45)) continue;
+
+      const afterClasses = fenToBoardClasses(reply.fenAfter);
+      const netChanged: SquareIndex[] = [];
+      for (let i = 0; i < 64; i++) {
+        if (prevClasses[i] !== afterClasses[i]) {
+          netChanged.push(i);
+        }
+      }
+      if (netChanged.length < 2) continue;
+
+      let inSum = 0;
+      let inMin = Infinity;
+      for (const idx of netChanged) {
+        const val = diffScores[idx] ?? 0;
+        inSum += val;
+        if (val < inMin) inMin = val;
+      }
+      const inMean = inSum / netChanged.length;
+      const netSet = new Set(netChanged);
+      const bleedSet = this.getPerspectiveBleedSet(netChanged, bleedDir, {
+        tallPiece: expectedMove.piece !== 'p' || reply.piece !== 'p',
+      });
+
+      let outPenalty = 0;
+      for (let i = 0; i < 64; i++) {
+        if (netSet.has(i)) continue;
+        const excess = (diffScores[i] ?? 0) - diffNoiseFloor;
+        if (excess <= 0) continue;
+        if (bleedSet.has(i)) {
+          outPenalty += excess * 0.08;
+        } else if (isOblique && this.isFarEdgeSquare(i, bleedDir)) {
+          outPenalty += excess * 0.45;
+        } else {
+          outPenalty += excess;
+        }
+      }
+
+      const score = inMean - effectiveOutWeight * outPenalty;
+      candidates.push({ move: reply, score, inMean, inMin, replyFromDiff });
+    }
+
+    if (candidates.length === 0) return null;
+    candidates.sort((a, b) => b.score - a.score);
+
+    const best = candidates[0];
+    const second = candidates[1];
+    const margin = second ? best.score - second.score : best.score;
+
+    if (
+      best.inMin < minInRequired ||
+      best.inMean < Math.max(diffSquareThreshold, 0.52) ||
+      best.score < Math.max(diffMinMatchScore, 0.46) ||
+      margin < Math.max(diffMinMoveMargin, 0.16)
+    ) {
+      return null;
+    }
+
+    // If the player's reply is a collinear slide along the oblique bleed axis with a competing
+    // changed square, let the VLM disambiguate rather than guessing locally.
+    if (this.hasObliqueSightlineAmbiguity(best.move, uniqueReplies, diffScores, bleedDir)) {
+      return null;
+    }
+
+    return {
+      move: best.move,
+      score: best.score,
+      confidence: Math.max(0, Math.min(1, best.score)),
+      mode: 'diff',
+    };
+  }
+
   private verifyOpponentDiff(
     diffScores: SquareChangeMap,
+    prevFen: string,
     expectedMove: MoveDetail,
+    expectedFen: string,
     bleedDir: [number, number] | null = null
   ): Omit<OpponentVerificationEvaluation, 'stableDurationMs'> {
     const { diffSquareThreshold, diffNoiseFloor } = this.config;
@@ -1309,6 +1683,23 @@ export class LegalMoveTracker {
           },
         };
       }
+    }
+
+    // Fast play: check if user played BOTH the opponent's move AND their own legal reply immediately
+    const comboReply = this.detectOpponentPlusPlayerReplyDiff(
+      diffScores,
+      prevFen,
+      expectedMove,
+      expectedFen,
+      bleedDir
+    );
+    if (comboReply) {
+      return {
+        kind: 'MATCH_EXPECTED_AND_PLAYER_MOVE',
+        mode: 'diff',
+        confidence: comboReply.confidence,
+        playerReplyCandidate: comboReply,
+      };
     }
 
     const missingSquares = missingIndices.map(indexToSquare);

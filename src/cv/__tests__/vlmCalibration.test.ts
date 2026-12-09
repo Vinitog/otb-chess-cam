@@ -7,6 +7,7 @@ import {
   computeFingerprintDiff,
   computeFrameFingerprint,
   computeMeanCornerShift,
+  computeUprightPanelRotationDeg,
   estimateUsageCostUsd,
   extractTopChangedSquares,
   isValidFenPlacement,
@@ -72,6 +73,12 @@ describe('VLM Calibration & Sync Client', () => {
     const matchOpp = compareVlmPlacementWithGame(e5.fenAfter.split(' ')[0], e4.fenAfter, e5);
     expect(matchOpp.kind).toBe('matched_opponent_move');
     expect(matchOpp.matchedLegalMove?.uci).toBe('e7e5');
+
+    // 3b. Fast play: physical board shows pending opponent move (1... e5) AND player's reply (2. Nf3)
+    const nf3 = resolveUciMove(e5.fenAfter, 'g1f3')!;
+    const matchCombo = compareVlmPlacementWithGame(nf3.fenAfter.split(' ')[0], e4.fenAfter, e5);
+    expect(matchCombo.kind).toBe('matched_opponent_and_player_move');
+    expect(matchCombo.matchedLegalMove?.uci).toBe('g1f3');
 
     // 4. Detects genuine mismatch with exact squares
     const badPlacement = 'rnbqkbnr/pppppppp/8/8/3P4/8/PPPPPPPP/RNBQKBNR'; // extra white pawn on d4
@@ -369,5 +376,53 @@ describe('VLM Calibration & Sync Client', () => {
         uncertainDurationMs: 650,
       }).shouldRun
     ).toBe(true);
+  });
+
+  it('auto-detects upright rotation for sideways portrait cameras using perspective foreshortening', () => {
+    // Real portrait phone calibration (405x720) filming from h-file on left toward a-file on right:
+    // near edge (h1-h8) is on the left, far edge (a1-a8) on the right -> rotate 270° (90° CCW)
+    const sidewaysLeftNear: BoardCorners = [
+      [0.675, 0.75],
+      [0.144, 0.895],
+      [0.165, 0.218],
+      [0.685, 0.325],
+    ];
+    expect(computeUprightPanelRotationDeg(sidewaysLeftNear, 405, 720)).toBe(270);
+
+    // Mirrored sideways camera (near edge on right, far edge on left) -> rotate 90° CW
+    const sidewaysRightNear: BoardCorners = [
+      [0.325, 0.325],
+      [0.835, 0.218],
+      [0.856, 0.895],
+      [0.325, 0.75],
+    ];
+    expect(computeUprightPanelRotationDeg(sidewaysRightNear, 405, 720)).toBe(90);
+
+    // Standard upright angled view (near edge at bottom, far edge at top) -> 0°
+    const upright: BoardCorners = [
+      [0.2, 0.18],
+      [0.8, 0.18],
+      [0.92, 0.86],
+      [0.08, 0.86],
+    ];
+    expect(computeUprightPanelRotationDeg(upright, 1280, 720)).toBe(0);
+
+    // Upside-down angled view (near edge at top, far edge at bottom) -> 180°
+    const upsideDown: BoardCorners = [
+      [0.08, 0.14],
+      [0.92, 0.14],
+      [0.8, 0.82],
+      [0.2, 0.82],
+    ];
+    expect(computeUprightPanelRotationDeg(upsideDown, 1280, 720)).toBe(180);
+
+    // Flat top-down overhead view (equal opposite edge lengths) -> 0°
+    const overhead: BoardCorners = [
+      [0.2, 0.2],
+      [0.8, 0.2],
+      [0.8, 0.8],
+      [0.2, 0.8],
+    ];
+    expect(computeUprightPanelRotationDeg(overhead, 720, 720)).toBe(0);
   });
 });

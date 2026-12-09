@@ -533,4 +533,118 @@ describe('LegalMoveTracker — Classical Diff-Map (64-square) mode', () => {
       'MISMATCH'
     );
   });
+
+  it('prevents oblique 3D bleed from misreading collinear sliding moves (Re1-b1 as Re1-d1) and yields AMBIGUOUS for VLM', () => {
+    // White Rook on e1 with empty d1, c1, b1, a1 on a side-angle camera (bleedDir = [-1, 0])
+    const fen = '4k3/8/8/8/8/8/5PPP/4R1K1 w - - 0 1';
+    const tracker = new LegalMoveTracker(fen, { stabilityMs: 300 });
+
+    // Case 1: True Re1-b1 with strong vacated rook bleed on d1 (0.92), landing on b1 (0.72), bleed on a1 (0.65)
+    const re1b1Bleed = makeDiffObs(
+      100,
+      diffMapForSquares({ e1: 0.95, d1: 0.92, c1: 0.40, b1: 0.72, a1: 0.65 }),
+      { perspectiveBleedDir: [-1, 0] }
+    );
+    const res1 = tracker.evaluateFrame(re1b1Bleed);
+    expect(res1.kind).toBe('AMBIGUOUS');
+
+    // Case 2: Low-contrast White Rook on light square b1 (0.22) casting strong bleed onto dark a1 (0.72)
+    tracker.resetStability();
+    const re1b1LowContrast = makeDiffObs(
+      200,
+      diffMapForSquares({ e1: 0.94, d1: 0.88, b1: 0.22, a1: 0.72 }),
+      { perspectiveBleedDir: [-1, 0] }
+    );
+    const res2 = tracker.evaluateFrame(re1b1LowContrast);
+    expect(res2.kind).toBe('AMBIGUOUS');
+
+    // Case 3: Clean Re1-d1 with quiet c1/b1/a1 still confirms locally without escalation
+    tracker.resetStability();
+    tracker.evaluateFrame(
+      makeDiffObs(300, diffMapForSquares({ e1: 0.92, d1: 0.89 }), {
+        perspectiveBleedDir: [-1, 0],
+      })
+    );
+    const res3 = tracker.evaluateFrame(
+      makeDiffObs(700, diffMapForSquares({ e1: 0.92, d1: 0.89 }), {
+        perspectiveBleedDir: [-1, 0],
+      })
+    );
+    expect(res3.kind).toBe('MOVE_CANDIDATE');
+    expect(res3.bestCandidate?.move.uci).toBe('e1d1');
+    expect(res3.isStable).toBe(true);
+  });
+
+  it('detects fast back-to-back opponent move + player reply in both diff and probabilistic modes', () => {
+    const afterE4 = resolveUciMove(STARTING_FEN, 'e2e4')!;
+    const e5 = resolveUciMove(afterE4.fenAfter, 'e7e5')!;
+    const nf3 = resolveUciMove(e5.fenAfter, 'g1f3')!;
+    const tracker = new LegalMoveTracker(afterE4.fenAfter, { stabilityMs: 400 });
+
+    // Diff mode: opponent's e7->e5 AND player's g1->f3 both played back-to-back
+    const comboDiffObs = makeDiffObs(
+      100,
+      diffMapForSquares({ e7: 0.9, e5: 0.88, g1: 0.92, f3: 0.86 })
+    );
+    const comboRes = tracker.verifyOpponentMove(
+      comboDiffObs,
+      afterE4.fenAfter,
+      e5,
+      e5.fenAfter
+    );
+    expect(comboRes.kind).toBe('MATCH_EXPECTED_AND_PLAYER_MOVE');
+    expect(comboRes.playerReplyCandidate?.move.uci).toBe('g1f3');
+
+    // Diff mode capture + immediate recapture (3 net changed squares: d7, e4, d5)
+    const d5 = resolveUciMove(afterE4.fenAfter, 'd7d5')!;
+    tracker.resetStability();
+    const captureComboObs = makeDiffObs(
+      200,
+      diffMapForSquares({ d7: 0.91, e4: 0.89, d5: 0.87 })
+    );
+    const capRes = tracker.verifyOpponentMove(
+      captureComboObs,
+      afterE4.fenAfter,
+      d5,
+      d5.fenAfter
+    );
+    expect(capRes.kind).toBe('MATCH_EXPECTED_AND_PLAYER_MOVE');
+    expect(capRes.playerReplyCandidate?.move.uci).toBe('e4d5');
+
+    // Wrong opponent move (e7->e6) with no player move stays MISMATCH
+    tracker.resetStability();
+    const wrongOppObs = makeDiffObs(300, diffMapForSquares({ e7: 0.9, e6: 0.88 }));
+    expect(
+      tracker.verifyOpponentMove(wrongOppObs, afterE4.fenAfter, e5, e5.fenAfter).kind
+    ).toBe('MISMATCH');
+
+    // Probabilistic mode: board already shows S_2 (after e5 + Nf3)
+    tracker.resetStability();
+    const probCombo = tracker.verifyOpponentMove(
+      makeProbObs(400, probsFromFen(nf3.fenAfter)),
+      afterE4.fenAfter,
+      e5,
+      e5.fenAfter
+    );
+    expect(probCombo.kind).toBe('MATCH_EXPECTED_AND_PLAYER_MOVE');
+    expect(probCombo.playerReplyCandidate?.move.uci).toBe('g1f3');
+  });
+
+  it('never triggers a phantom local fast-combo when reply squares overlap the opponent move 3D bleed zone (Ne5 -> phantom c5)', () => {
+    // Exact game position before 10. Ne5 (f3->e5): White Knight on f3 moves to e5, casting
+    // oblique 3D bleed onto d5 & c5 (bleedDir = [-1, 0]) while Black's c6 pawn stays put.
+    const fenBeforeNe5 = 'rn1qk2r/pp2nppp/2p1p1b1/b7/3P4/2PB1NN1/PP3PPP/R1BQ1RK1 w kq - 2 10';
+    const ne5 = resolveUciMove(fenBeforeNe5, 'f3e5')!;
+    const tracker = new LegalMoveTracker(fenBeforeNe5, { stabilityMs: 400 });
+
+    const bleedObs = makeDiffObs(
+      100,
+      diffMapForSquares({ f3: 0.92, e5: 0.9, d5: 0.78, c5: 0.65, c6: 0.56 }),
+      { perspectiveBleedDir: [-1, 0] }
+    );
+    const res = tracker.verifyOpponentMove(bleedObs, fenBeforeNe5, ne5, ne5.fenAfter);
+    // Must NOT hallucinate c6->c5 locally; should escalate as MISMATCH to VLM instead
+    expect(res.kind).not.toBe('MATCH_EXPECTED_AND_PLAYER_MOVE');
+    expect(res.kind).toBe('MISMATCH');
+  });
 });
