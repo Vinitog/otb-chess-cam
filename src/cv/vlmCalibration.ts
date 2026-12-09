@@ -18,7 +18,14 @@ import {
 } from './homography.ts';
 import type { ImageDataLike } from './wakeOnMotion.ts';
 
-export type VlmMode = 'calibrate' | 'resync' | 'calibrate_and_sync';
+export type VlmMode = 'calibrate' | 'resync' | 'calibrate_and_sync' | 'disambiguate';
+
+export type VlmDisambiguationVerdict =
+  | 'matched_opponent_move'
+  | 'matched_legal_move'
+  | 'unchanged'
+  | 'mismatch'
+  | 'hand_present';
 
 export type VlmModelId =
   | 'google/gemini-4-neon'
@@ -98,6 +105,8 @@ export type PeriodicSyncIntervalSec = 0 | 30 | 60 | 120;
 
 export interface AiVisionSettings {
   model: VlmModelId;
+  /** Automatically ask the VLM to disambiguate when local CV is uncertain or mismatched. */
+  autoEscalateOnUncertain: boolean;
   /** Run a second model in parallel (shadow mode) to collect accuracy/latency/cost data. */
   shadowCompareEnabled: boolean;
   shadowModel: VlmModelId;
@@ -110,6 +119,7 @@ export interface AiVisionSettings {
 
 export const DEFAULT_AI_VISION_SETTINGS: AiVisionSettings = {
   model: DEFAULT_VLM_MODEL,
+  autoEscalateOnUncertain: true,
   shadowCompareEnabled: false,
   shadowModel: DEFAULT_SHADOW_VLM_MODEL,
   periodicIntervalSec: 0,
@@ -214,6 +224,8 @@ export interface VlmVisionResponse {
   matchesExpected: boolean | null;
   discrepancies: VlmDiscrepancy[];
   suggestedHint: string | null;
+  verdict?: VlmDisambiguationVerdict | null;
+  detectedUci?: string | null;
   confidence: number;
   issues: string[];
   latencyMs: number;
@@ -232,6 +244,10 @@ export interface VlmVisionRequestPayload {
   expectedFen?: string;
   expectedOrientation?: BoardOrientation;
   hintCorners?: BoardCorners | null;
+  legalMoves?: string[];
+  pendingOpponentMove?: string;
+  changedSquaresHint?: string[];
+  hasBeforeAfterSplit?: boolean;
 }
 
 export interface CornerRefinementOptions {
@@ -328,6 +344,287 @@ export function encodeFrameForVlm(
   dstCtx.imageSmoothingQuality = 'high';
   dstCtx.drawImage(srcCanvas, 0, 0, dstW, dstH);
   return dstCanvas.toDataURL('image/jpeg', quality);
+}
+
+export interface NormalizedCropRect {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+}
+
+/**
+ * Compute a tight bounding crop around calibrated board corners with padding for tall piece tops,
+ * removing irrelevant table/room background before sending to the VLM.
+ */
+export function computeBoardCropRect(
+  corners: BoardCorners | null | undefined,
+  padFraction = 0.16
+): NormalizedCropRect {
+  if (!corners || !isConvexQuad(corners, 0.01)) {
+    return { x0: 0, y0: 0, x1: 1, y1: 1 };
+  }
+  const xs = corners.map((p) => p[0]);
+  const ys = corners.map((p) => p[1]);
+  const minX = Math.min(...xs);
+  const maxX = Math.max(...xs);
+  const minY = Math.min(...ys);
+  const maxY = Math.max(...ys);
+  const w = Math.max(0.08, maxX - minX);
+  const h = Math.max(0.08, maxY - minY);
+  const padX = Math.max(0.05, w * padFraction);
+  const padY = Math.max(0.05, h * padFraction);
+
+  return {
+    x0: clamp01(minX - padX),
+    y0: clamp01(minY - padY),
+    x1: clamp01(maxX + padX),
+    y1: clamp01(maxY + padY),
+  };
+}
+
+/**
+ * Render a tightly cropped side-by-side `BEFORE | AFTER` JPEG composite around the chessboard
+ * with subtle calibrated 8x8 grid lines and a-h / 1-8 coordinate labels overlaid on each panel
+ * so the VLM can read the exact square under a piece's base without miscounting angled ranks.
+ */
+export function encodeBoardComparisonForVlm(
+  beforeFrame: ImageData | null,
+  afterFrame: ImageData,
+  corners: BoardCorners | null | undefined,
+  options?: { maxPanelDim?: number; quality?: number; padFraction?: number }
+): { dataUrl: string; hasBeforeAfterSplit: boolean } {
+  if (typeof document === 'undefined') {
+    throw new Error('Canvas encoding requires a browser environment.');
+  }
+
+  const maxPanelDim = options?.maxPanelDim ?? 560;
+  const quality = options?.quality ?? 0.85;
+  const crop = computeBoardCropRect(corners, options?.padFraction ?? 0.16);
+
+  const sx = Math.floor(crop.x0 * afterFrame.width);
+  const sy = Math.floor(crop.y0 * afterFrame.height);
+  const sw = Math.max(16, Math.ceil((crop.x1 - crop.x0) * afterFrame.width));
+  const sh = Math.max(16, Math.ceil((crop.y1 - crop.y0) * afterFrame.height));
+
+  const scale = Math.min(1, maxPanelDim / Math.max(sw, sh));
+  const panelW = Math.max(32, Math.round(sw * scale));
+  const panelH = Math.max(32, Math.round(sh * scale));
+
+  // Map full-frame normalized corners into a single panel's pixel space
+  const drawSubtleGrid = (
+    ctx: CanvasRenderingContext2D,
+    panelOffsetX: number
+  ) => {
+    if (!corners || !isConvexQuad(corners, 0.01)) return;
+    const srcBoard: [Point2D, Point2D, Point2D, Point2D] = [
+      [0, 0],
+      [8, 0],
+      [8, 8],
+      [0, 8],
+    ];
+    const dstPanel: [Point2D, Point2D, Point2D, Point2D] = corners.map(([nx, ny]) => [
+      panelOffsetX + ((nx * afterFrame.width - sx) / sw) * panelW,
+      ((ny * afterFrame.height - sy) / sh) * panelH,
+    ]) as [Point2D, Point2D, Point2D, Point2D];
+
+    let H;
+    try {
+      H = computeHomography(srcBoard, dstPanel);
+    } catch {
+      return;
+    }
+
+    ctx.save();
+    // Subtle translucent grid lines so pieces remain completely unobstructed
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.55)';
+    ctx.lineWidth = 1.25;
+    for (let i = 0; i <= 8; i++) {
+      const top = applyHomography(H, [i, 0]);
+      const bot = applyHomography(H, [i, 8]);
+      ctx.beginPath();
+      ctx.moveTo(top[0], top[1]);
+      ctx.lineTo(bot[0], bot[1]);
+      ctx.stroke();
+
+      const left = applyHomography(H, [0, i]);
+      const right = applyHomography(H, [8, i]);
+      ctx.beginPath();
+      ctx.moveTo(left[0], left[1]);
+      ctx.lineTo(right[0], right[1]);
+      ctx.stroke();
+    }
+
+    // Crisp rank (1-8) and file (a-h) badges right outside the grid perimeter
+    const files = 'abcdefgh';
+    ctx.font = '700 11px Inter, system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const badge = (txt: string, x: number, y: number) => {
+      ctx.fillStyle = 'rgba(2, 6, 23, 0.84)';
+      ctx.fillRect(x - 7, y - 7, 14, 14);
+      ctx.fillStyle = '#38bdf8';
+      ctx.fillText(txt, x, y + 0.5);
+    };
+
+    for (let f = 0; f < 8; f++) {
+      const pBot = applyHomography(H, [f + 0.5, 8.35]);
+      badge(files[f], pBot[0], pBot[1]);
+      const pTop = applyHomography(H, [f + 0.5, -0.35]);
+      badge(files[f], pTop[0], pTop[1]);
+    }
+    for (let r = 0; r < 8; r++) {
+      const rankLabel = String(8 - r);
+      const pLeft = applyHomography(H, [-0.35, r + 0.5]);
+      badge(rankLabel, pLeft[0], pLeft[1]);
+      const pRight = applyHomography(H, [8.35, r + 0.5]);
+      badge(rankLabel, pRight[0], pRight[1]);
+    }
+    ctx.restore();
+  };
+
+  const drawLabel = (ctx: CanvasRenderingContext2D, text: string, x: number, y: number) => {
+    ctx.save();
+    ctx.font = '700 13px Inter, system-ui, sans-serif';
+    const textW = ctx.measureText(text).width;
+    ctx.fillStyle = 'rgba(2, 6, 23, 0.85)';
+    ctx.fillRect(x, y, textW + 12, 20);
+    ctx.fillStyle = '#38bdf8';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(text, x + 6, y + 10.5);
+    ctx.restore();
+  };
+
+  const makeSourceCanvas = (img: ImageData) => {
+    const c = document.createElement('canvas');
+    c.width = img.width;
+    c.height = img.height;
+    const ctx = c.getContext('2d');
+    if (ctx) ctx.putImageData(img, 0, 0);
+    return c;
+  };
+
+  const afterCanvas = makeSourceCanvas(afterFrame);
+  const canSplit =
+    Boolean(beforeFrame) &&
+    beforeFrame!.width === afterFrame.width &&
+    beforeFrame!.height === afterFrame.height;
+
+  if (!canSplit || !beforeFrame) {
+    const out = document.createElement('canvas');
+    out.width = panelW;
+    out.height = panelH;
+    const ctx = out.getContext('2d');
+    if (!ctx) {
+      return { dataUrl: encodeFrameForVlm(afterFrame, maxPanelDim, quality), hasBeforeAfterSplit: false };
+    }
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(afterCanvas, sx, sy, sw, sh, 0, 0, panelW, panelH);
+    drawSubtleGrid(ctx, 0);
+    return { dataUrl: out.toDataURL('image/jpeg', quality), hasBeforeAfterSplit: false };
+  }
+
+  const beforeCanvas = makeSourceCanvas(beforeFrame);
+  const dividerW = 4;
+  const out = document.createElement('canvas');
+  out.width = panelW * 2 + dividerW;
+  out.height = panelH;
+  const ctx = out.getContext('2d');
+  if (!ctx) {
+    return { dataUrl: encodeFrameForVlm(afterFrame, maxPanelDim, quality), hasBeforeAfterSplit: false };
+  }
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+
+  // LEFT = BEFORE (reference position), RIGHT = AFTER (current live frame)
+  ctx.drawImage(beforeCanvas, sx, sy, sw, sh, 0, 0, panelW, panelH);
+  drawSubtleGrid(ctx, 0);
+  ctx.fillStyle = '#38bdf8';
+  ctx.fillRect(panelW, 0, dividerW, panelH);
+  ctx.drawImage(afterCanvas, sx, sy, sw, sh, panelW + dividerW, 0, panelW, panelH);
+  drawSubtleGrid(ctx, panelW + dividerW);
+
+  drawLabel(ctx, 'BEFORE', 6, 6);
+  drawLabel(ctx, 'AFTER', panelW + dividerW + 6, 6);
+
+  return { dataUrl: out.toDataURL('image/jpeg', quality), hasBeforeAfterSplit: true };
+}
+
+/**
+ * Extract top visually changed square names (e.g. ['c6', 'c7']) from a 64-element diff map.
+ */
+export function extractTopChangedSquares(
+  diffScores: readonly number[] | null | undefined,
+  threshold = 0.25,
+  limit = 6
+): string[] {
+  if (!diffScores || diffScores.length !== 64) return [];
+  const items: Array<{ sq: string; v: number }> = [];
+  for (let i = 0; i < 64; i++) {
+    const v = diffScores[i] ?? 0;
+    if (v >= threshold) {
+      items.push({ sq: indexToSquare(i), v });
+    }
+  }
+  items.sort((a, b) => b.v - a.v);
+  return items.slice(0, limit).map((x) => x.sq);
+}
+
+export interface AutoEscalationGateInput {
+  enabled: boolean;
+  cameraActive: boolean;
+  tabVisible: boolean;
+  isBusy: boolean;
+  isHandPresent: boolean;
+  phase: string;
+  uncertainDurationMs: number;
+  nowMs: number;
+  lastEscalatedAtMs: number;
+  frameDiffSinceLastEscalation: number;
+  cooldownMs?: number;
+}
+
+/**
+ * Decide whether local CV uncertainty should automatically escalate a single tight-cropped
+ * Before/After disambiguation call to the VLM (Hydrogen).
+ * Strict cooldown + frame-fingerprint deduplication guarantees at most 1 call per board change.
+ */
+export function shouldAutoEscalateToVlm(input: AutoEscalationGateInput): {
+  shouldRun: boolean;
+  reason: string;
+} {
+  if (!input.enabled) return { shouldRun: false, reason: 'disabled' };
+  if (!input.cameraActive) return { shouldRun: false, reason: 'camera_off' };
+  if (!input.tabVisible) return { shouldRun: false, reason: 'tab_hidden' };
+  if (input.isBusy) return { shouldRun: false, reason: 'busy' };
+  if (input.isHandPresent) return { shouldRun: false, reason: 'hand_present' };
+
+  const eligiblePhase =
+    input.phase === 'MISMATCH_RECOVERY' ||
+    input.phase === 'YOUR_TURN' ||
+    input.phase === 'AWAITING_OPPONENT_EXECUTION';
+  if (!eligiblePhase) return { shouldRun: false, reason: 'phase_not_eligible' };
+
+  const minUncertainMs = input.phase === 'MISMATCH_RECOVERY' ? 900 : 1800;
+  if (input.uncertainDurationMs < minUncertainMs) {
+    return { shouldRun: false, reason: 'settling' };
+  }
+
+  const cooldownMs = input.cooldownMs ?? 12_000;
+  if (input.lastEscalatedAtMs > 0 && input.nowMs - input.lastEscalatedAtMs < cooldownMs) {
+    return { shouldRun: false, reason: 'cooldown' };
+  }
+
+  // Never re-escalate on the exact same unchanged physical board image
+  if (input.lastEscalatedAtMs > 0 && input.frameDiffSinceLastEscalation < 0.015) {
+    return { shouldRun: false, reason: 'same_frame' };
+  }
+
+  return {
+    shouldRun: true,
+    reason: input.phase === 'MISMATCH_RECOVERY' ? 'mismatch_recovery' : 'local_cv_uncertain',
+  };
 }
 
 /* ============================================================================
@@ -1074,6 +1371,10 @@ export async function requestVisionProxy(
       expectedFen: payload.expectedFen,
       expectedOrientation: payload.expectedOrientation,
       hintCorners: payload.hintCorners ?? undefined,
+      legalMoves: payload.legalMoves,
+      pendingOpponentMove: payload.pendingOpponentMove,
+      changedSquaresHint: payload.changedSquaresHint,
+      hasBeforeAfterSplit: payload.hasBeforeAfterSplit,
     }),
   });
 

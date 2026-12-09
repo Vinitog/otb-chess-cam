@@ -14,7 +14,7 @@ import type {
   StartGameConfig,
 } from '../types/index.ts';
 import { GameSyncStateMachine } from '../core/gameSyncStateMachine.ts';
-import { enumerateLegalMoves, STARTING_FEN } from '../core/legalMoveTracker.ts';
+import { enumerateLegalMoves, resolveUciMove, STARTING_FEN } from '../core/legalMoveTracker.ts';
 import {
   AudioFeedbackManager,
   DEFAULT_AUDIO_SETTINGS,
@@ -50,11 +50,14 @@ import {
   computeFingerprintDiff,
   computeFrameFingerprint,
   computeMeanCornerShift,
+  encodeBoardComparisonForVlm,
   encodeFrameForVlm,
   estimateBoardCorners,
+  extractTopChangedSquares,
   refineBoardCornersLocally,
   requestVisionProxy,
   rotateCorners180,
+  shouldAutoEscalateToVlm,
   shouldTriggerPeriodicVlmSync,
   summarizeShadowComparisons,
   type AiVisionSettings,
@@ -150,6 +153,10 @@ function loadSavedAiVisionSettings(): AiVisionSettings {
         : DEFAULT_AI_VISION_SETTINGS.shadowModel;
     return {
       model,
+      autoEscalateOnUncertain:
+        typeof parsed.autoEscalateOnUncertain === 'boolean'
+          ? parsed.autoEscalateOnUncertain
+          : DEFAULT_AI_VISION_SETTINGS.autoEscalateOnUncertain,
       shadowCompareEnabled:
         typeof parsed.shadowCompareEnabled === 'boolean'
           ? parsed.shadowCompareEnabled
@@ -326,7 +333,7 @@ export interface OtbGameController {
   aiVisionHealth: VlmProxyHealth;
   aiVisionHealthLoading: boolean;
   checkAiVisionHealth: () => Promise<void>;
-  aiVisionBusy: null | 'calibrate' | 'resync' | 'periodic';
+  aiVisionBusy: null | 'calibrate' | 'resync' | 'periodic' | 'escalate';
   aiVisionError: string | null;
   clearAiVisionError: () => void;
   aiVisionLastResult: AiVisionLastResult | null;
@@ -499,9 +506,9 @@ export function useOtbGameController(): OtbGameController {
     configured: false,
   });
   const [aiVisionHealthLoading, setAiVisionHealthLoading] = useState<boolean>(false);
-  const [aiVisionBusy, setAiVisionBusy] = useState<null | 'calibrate' | 'resync' | 'periodic'>(
-    null
-  );
+  const [aiVisionBusy, setAiVisionBusy] = useState<
+    null | 'calibrate' | 'resync' | 'periodic' | 'escalate'
+  >(null);
   const aiVisionBusyRef = useRef<boolean>(false);
   const [aiVisionError, setAiVisionError] = useState<string | null>(null);
   const [aiVisionLastResult, setAiVisionLastResult] = useState<AiVisionLastResult | null>(null);
@@ -513,6 +520,13 @@ export function useOtbGameController(): OtbGameController {
   const lastAiFingerprintRef = useRef<Float32Array | null>(null);
   const hasCalibratedWithAiRef = useRef<boolean>(false);
   const lastObservationRef = useRef<BoardObservation | null>(null);
+  const referenceFrameImageDataRef = useRef<ImageData | null>(null);
+  const uncertainSinceMsRef = useRef<number | null>(null);
+  const lastEscalatedAtRef = useRef<number>(0);
+  const lastEscalatedFingerprintRef = useRef<Float32Array | null>(null);
+  const runAiDisambiguateRef = useRef<
+    ((img: ImageData, obs: BoardObservation) => Promise<void>) | null
+  >(null);
 
   // Simulator state
   const [simPhysicalFen, setSimPhysicalFen] = useState<string>(STARTING_FEN);
@@ -982,6 +996,7 @@ export function useOtbGameController(): OtbGameController {
         .then((obs) => {
           if (shouldCaptureRef && !obs.isHandPresent) {
             captureRefNextFrameRef.current = false;
+            referenceFrameImageDataRef.current = imageData;
             sm.acknowledgeReferenceFrame();
           }
           setLastObservation(obs);
@@ -995,7 +1010,49 @@ export function useOtbGameController(): OtbGameController {
           if (actions.length > 0) {
             executeSyncActions(actions);
           }
-          setSnapshot(sm.getSnapshot());
+          const nextSnap = sm.getSnapshot();
+          setSnapshot(nextSnap);
+
+          // Event-driven auto-escalation to Hydrogen when local CV is stuck/uncertain
+          const nowMs = Date.now();
+          let maxDiff = 0;
+          if (obs.diffScores) {
+            for (let i = 0; i < obs.diffScores.length; i++) {
+              if (obs.diffScores[i] > maxDiff) maxDiff = obs.diffScores[i];
+            }
+          }
+          const localUncertain =
+            !obs.isHandPresent &&
+            (nextSnap.phase === 'MISMATCH_RECOVERY' ||
+              (nextSnap.phase === 'YOUR_TURN' && maxDiff >= 0.35 && !nextSnap.candidateMove) ||
+              (nextSnap.phase === 'AWAITING_OPPONENT_EXECUTION' && maxDiff >= 0.35));
+
+          if (localUncertain) {
+            if (uncertainSinceMsRef.current === null) {
+              uncertainSinceMsRef.current = nowMs;
+            }
+            const uncertainDurationMs = nowMs - uncertainSinceMsRef.current;
+            const fp = computeFrameFingerprint(imageData);
+            const fpDiff = computeFingerprintDiff(lastEscalatedFingerprintRef.current, fp);
+            const gate = shouldAutoEscalateToVlm({
+              enabled: aiVisionSettingsRef.current.autoEscalateOnUncertain,
+              cameraActive: true,
+              tabVisible:
+                typeof document === 'undefined' ? true : document.visibilityState === 'visible',
+              isBusy: aiVisionBusyRef.current,
+              isHandPresent: obs.isHandPresent,
+              phase: nextSnap.phase,
+              uncertainDurationMs,
+              nowMs,
+              lastEscalatedAtMs: lastEscalatedAtRef.current,
+              frameDiffSinceLastEscalation: fpDiff,
+            });
+            if (gate.shouldRun && runAiDisambiguateRef.current) {
+              void runAiDisambiguateRef.current(imageData, obs);
+            }
+          } else {
+            uncertainSinceMsRef.current = null;
+          }
         })
         .catch((err) => {
           const msg = err instanceof Error ? err.message : String(err);
@@ -1314,6 +1371,7 @@ export function useOtbGameController(): OtbGameController {
     const img = captureCurrentFrameImageData();
     if (img && eng?.setReferenceFrame) {
       eng.setReferenceFrame(img, fen);
+      referenceFrameImageDataRef.current = img;
       sm.acknowledgeReferenceFrame();
       captureRefNextFrameRef.current = false;
     } else {
@@ -1471,6 +1529,7 @@ export function useOtbGameController(): OtbGameController {
             const eng = visionEngineRef.current;
             if (eng?.setReferenceFrame) {
               eng.setReferenceFrame(img, snap.currentFen);
+              referenceFrameImageDataRef.current = img;
               sm.acknowledgeReferenceFrame();
               captureRefNextFrameRef.current = false;
             }
@@ -1501,6 +1560,7 @@ export function useOtbGameController(): OtbGameController {
             const eng = visionEngineRef.current;
             if (eng?.setReferenceFrame) {
               eng.setReferenceFrame(img, snap.pendingOpponent.move.fenAfter);
+              referenceFrameImageDataRef.current = img;
               sm.acknowledgeReferenceFrame();
               captureRefNextFrameRef.current = false;
             }
@@ -1508,6 +1568,7 @@ export function useOtbGameController(): OtbGameController {
             const eng = visionEngineRef.current;
             if (eng?.setReferenceFrame) {
               eng.setReferenceFrame(img, snap.currentFen);
+              referenceFrameImageDataRef.current = img;
               sm.acknowledgeReferenceFrame();
               captureRefNextFrameRef.current = false;
             }
@@ -1582,6 +1643,190 @@ export function useOtbGameController(): OtbGameController {
     },
     [runAiVisionTask]
   );
+
+  // Event-driven Hydrogen disambiguation when local CV is stuck/uncertain:
+  // sends tightly cropped BEFORE|AFTER board composite + exact legal move list (~2-4s).
+  const runAiDisambiguate = useCallback(
+    async (frameImg: ImageData, obs: BoardObservation) => {
+      if (aiVisionBusyRef.current) return;
+
+      const sm = stateMachineRef.current!;
+      const snap = sm.getSnapshot();
+      const fp = computeFrameFingerprint(frameImg);
+
+      aiVisionBusyRef.current = true;
+      lastEscalatedAtRef.current = Date.now();
+      lastEscalatedFingerprintRef.current = fp;
+      setAiVisionBusy('escalate');
+
+      const settings = aiVisionSettingsRef.current;
+      try {
+        const { dataUrl, hasBeforeAfterSplit } = encodeBoardComparisonForVlm(
+          referenceFrameImageDataRef.current,
+          frameImg,
+          cornersRef.current
+        );
+
+        const pendingMove = snap.pendingOpponent?.move ?? null;
+        const legalMovesList = pendingMove
+          ? undefined
+          : enumerateLegalMoves(snap.currentFen).map((m) => `${m.uci} (${m.san})`);
+        const changedSquaresHint = extractTopChangedSquares(obs.diffScores, 0.25, 6);
+        const activeShadowModel =
+          settings.shadowCompareEnabled && settings.shadowModel !== settings.model
+            ? settings.shadowModel
+            : undefined;
+
+        const resp = await requestVisionProxy({
+          mode: 'disambiguate',
+          imageBase64: dataUrl,
+          hasBeforeAfterSplit,
+          model: settings.model,
+          shadowModel: activeShadowModel,
+          expectedFen: snap.currentFen,
+          expectedOrientation: orientationRef.current,
+          pendingOpponentMove: pendingMove
+            ? `${pendingMove.uci} (${pendingMove.san})`
+            : undefined,
+          legalMoves: legalMovesList,
+          changedSquaresHint,
+        });
+
+        setAiVisionCallCount((c) => c + 1);
+        lastAiFingerprintRef.current = fp;
+
+        const shadowEntry = buildShadowLogEntry(resp);
+        if (shadowEntry) {
+          setShadowComparisonLog((prev) => {
+            const next = [...prev, shadowEntry].slice(-MAX_SHADOW_LOG_ENTRIES);
+            try {
+              window.localStorage?.setItem(AI_SHADOW_LOG_STORAGE_KEY, JSON.stringify(next));
+            } catch {
+              // Ignore storage quota errors
+            }
+            return next;
+          });
+        }
+
+        // Verify game state did not already advance while waiting for AI
+        const latestSnap = sm.getSnapshot();
+        if (latestSnap.currentFen !== snap.currentFen) {
+          return;
+        }
+
+        const verdict = resp.verdict ?? null;
+        let syncKind: VlmSyncMatchKind | null = null;
+        let matchedLegalMove: MoveDetail | null = null;
+        let hint = resp.suggestedHint;
+
+        if (
+          verdict === 'matched_opponent_move' &&
+          resp.confidence >= 0.72 &&
+          latestSnap.pendingOpponent
+        ) {
+          syncKind = 'matched_opponent_move';
+          matchedLegalMove = latestSnap.pendingOpponent.move;
+          const actions = sm.confirmOpponentMoveManually(Date.now());
+          executeSyncActions(actions);
+          syncSnapshot();
+          const eng = visionEngineRef.current;
+          if (eng?.setReferenceFrame) {
+            eng.setReferenceFrame(frameImg, latestSnap.pendingOpponent.move.fenAfter);
+            referenceFrameImageDataRef.current = frameImg;
+            sm.acknowledgeReferenceFrame();
+            captureRefNextFrameRef.current = false;
+          }
+          uncertainSinceMsRef.current = null;
+        } else if (
+          verdict === 'matched_legal_move' &&
+          resp.detectedUci &&
+          latestSnap.phase === 'YOUR_TURN'
+        ) {
+          const resolved = resolveUciMove(latestSnap.currentFen, resp.detectedUci);
+          if (resolved) {
+            syncKind = 'matched_legal_move';
+            matchedLegalMove = resolved;
+            if (resp.confidence >= 0.78) {
+              const { result, actions } = sm.submitManualMove(resolved.uci, Date.now());
+              if (actions.length > 0) executeSyncActions(actions);
+              syncSnapshot();
+              if (result.ok) {
+                const eng = visionEngineRef.current;
+                if (eng?.setReferenceFrame) {
+                  eng.setReferenceFrame(frameImg, resolved.fenAfter);
+                  referenceFrameImageDataRef.current = frameImg;
+                  sm.acknowledgeReferenceFrame();
+                  captureRefNextFrameRef.current = false;
+                }
+                uncertainSinceMsRef.current = null;
+                hint = `AI confirmed your move ${resolved.san} (${resolved.from} → ${resolved.to}).`;
+              }
+            }
+          }
+        } else if (
+          verdict === 'unchanged' &&
+          resp.confidence >= 0.72 &&
+          !latestSnap.pendingOpponent &&
+          latestSnap.phase === 'YOUR_TURN'
+        ) {
+          syncKind = 'matched_current';
+          // Heal lighting/exposure drift by refreshing baseline to current unchanged frame
+          const eng = visionEngineRef.current;
+          if (eng?.setReferenceFrame) {
+            eng.setReferenceFrame(frameImg, latestSnap.currentFen);
+            referenceFrameImageDataRef.current = frameImg;
+            sm.acknowledgeReferenceFrame();
+            captureRefNextFrameRef.current = false;
+          }
+          uncertainSinceMsRef.current = null;
+          hint = hint || 'Board unchanged — refreshed camera reference.';
+        } else if (verdict === 'mismatch') {
+          syncKind = 'mismatch';
+          if (hint && latestSnap.phase === 'MISMATCH_RECOVERY') {
+            audioManagerRef.current?.playCue({
+              type: 'MISMATCH_WARNING',
+              text: hint,
+              priority: 'high',
+              timestamp: Date.now(),
+            });
+          }
+        }
+
+        setAiVisionLastResult({
+          mode: 'disambiguate',
+          trigger: 'periodic',
+          timestamp: Date.now(),
+          latencyMs: resp.latencyMs,
+          model: resp.model,
+          boardVisible: resp.boardVisible,
+          handPresent: resp.handPresent,
+          orientation: resp.orientation,
+          confidence: resp.confidence,
+          cornersUpdated: false,
+          refinedLocally: false,
+          meanRefinementShift: 0,
+          issues: resp.issues,
+          fenPlacement: resp.fenPlacement,
+          syncKind,
+          discrepancies: resp.discrepancies,
+          matchedLegalMove,
+          hint,
+          fallbackUsed: Boolean(resp.fallbackUsed),
+          fallbackFromModel: resp.fallbackFromModel ?? null,
+          shadowComparison: resp.shadowComparison ?? null,
+        });
+      } catch {
+        // Silent fail on background escalation — user can still tap AI Re-sync manually
+      } finally {
+        lastAiRunAtRef.current = Date.now();
+        aiVisionBusyRef.current = false;
+        setAiVisionBusy(null);
+      }
+    },
+    [executeSyncActions, syncSnapshot]
+  );
+
+  runAiDisambiguateRef.current = runAiDisambiguate;
 
   // Gated Periodic Auto-Calibrate & Sync Scheduler (checks every 5s; skips static/hidden/hand frames)
   useEffect(() => {
@@ -1854,6 +2099,9 @@ export function useOtbGameController(): OtbGameController {
     setMaiaEval(null);
     setMaiaTopMoves([]);
     setIsSeeking(false);
+    uncertainSinceMsRef.current = null;
+    lastEscalatedAtRef.current = 0;
+    lastEscalatedFingerprintRef.current = null;
     const eng = visionEngineRef.current;
     if (eng instanceof SimulatedCameraEngine) {
       eng.reset(STARTING_FEN);

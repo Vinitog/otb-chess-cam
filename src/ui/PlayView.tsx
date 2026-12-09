@@ -713,9 +713,11 @@ export function PlayView({ controller, showMaiaEval }: PlayViewProps) {
             </span>
           </div>
           <div className="banner-headline">
-            {snapshot.candidateMove
-              ? `Holding ${snapshot.candidateMove.san} (${snapshot.candidateMove.from} → ${snapshot.candidateMove.to})...`
-              : 'Make your move on the physical board'}
+            {controller.aiVisionBusy === 'escalate'
+              ? 'AI checking move on board...'
+              : snapshot.candidateMove
+                ? `Holding ${snapshot.candidateMove.san} (${snapshot.candidateMove.from} → ${snapshot.candidateMove.to})...`
+                : 'Make your move on the physical board'}
           </div>
           {snapshot.stabilityProgress > 0 && (
             <div className="banner-progress-wrap">
@@ -989,7 +991,11 @@ export function PlayView({ controller, showMaiaEval }: PlayViewProps) {
                 onClick={() => void controller.aiResyncBoard({ alsoRecalibrate: true })}
               >
                 <Sparkles size={14} />{' '}
-                {controller.aiVisionBusy ? 'Syncing...' : 'AI Re-sync'}
+                {controller.aiVisionBusy === 'escalate'
+                  ? 'AI Checking...'
+                  : controller.aiVisionBusy
+                    ? 'Syncing...'
+                    : 'AI Re-sync'}
               </button>
             )}
 

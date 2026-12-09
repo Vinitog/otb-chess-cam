@@ -3,13 +3,16 @@ import {
   buildShadowLogEntry,
   checkVisionProxyHealth,
   compareVlmPlacementWithGame,
+  computeBoardCropRect,
   computeFingerprintDiff,
   computeFrameFingerprint,
   computeMeanCornerShift,
   estimateUsageCostUsd,
+  extractTopChangedSquares,
   isValidFenPlacement,
   refineBoardCornersLocally,
   requestVisionProxy,
+  shouldAutoEscalateToVlm,
   shouldTriggerPeriodicVlmSync,
   summarizeShadowComparisons,
 } from '../vlmCalibration.ts';
@@ -293,5 +296,63 @@ describe('VLM Calibration & Sync Client', () => {
     expect(summary.fenExactMatchRate).toBe(1);
     expect(summary.totalPrimaryCostUsd).toBeCloseTo(0.0075, 6);
     expect(summary.totalShadowCostUsd).toBeCloseTo(0.0038, 6);
+  });
+
+  it('computes tight padded board crop rects, top changed squares, and auto-escalation gating', () => {
+    const crop = computeBoardCropRect(
+      [
+        [0.72, 0.73],
+        [0.32, 0.88],
+        [0.36, 0.24],
+        [0.73, 0.36],
+      ],
+      0.16
+    );
+    expect(crop.x0).toBeLessThan(0.32);
+    expect(crop.x1).toBeGreaterThan(0.73);
+    expect(crop.y0).toBeLessThan(0.24);
+    expect(crop.y1).toBeGreaterThan(0.88);
+
+    const diffs = new Array<number>(64).fill(0.02);
+    diffs[18] = 0.99; // c6
+    diffs[10] = 0.57; // c7
+    diffs[0] = 0.62; // a8
+    expect(extractTopChangedSquares(diffs, 0.25, 4)).toEqual(['c6', 'a8', 'c7']);
+
+    const baseGate = {
+      enabled: true,
+      cameraActive: true,
+      tabVisible: true,
+      isBusy: false,
+      isHandPresent: false,
+      phase: 'YOUR_TURN',
+      uncertainDurationMs: 2200,
+      nowMs: 30_000,
+      lastEscalatedAtMs: 0,
+      frameDiffSinceLastEscalation: 0.08,
+    };
+    expect(shouldAutoEscalateToVlm(baseGate).shouldRun).toBe(true);
+    // Dedupes unchanged board after prior escalation
+    expect(
+      shouldAutoEscalateToVlm({
+        ...baseGate,
+        lastEscalatedAtMs: 10_000,
+        frameDiffSinceLastEscalation: 0.005,
+      })
+    ).toEqual({ shouldRun: false, reason: 'same_frame' });
+    // Respects cooldown
+    expect(
+      shouldAutoEscalateToVlm({
+        ...baseGate,
+        lastEscalatedAtMs: 25_000,
+      })
+    ).toEqual({ shouldRun: false, reason: 'cooldown' });
+    // Waits for settle duration
+    expect(
+      shouldAutoEscalateToVlm({
+        ...baseGate,
+        uncertainDurationMs: 500,
+      })
+    ).toEqual({ shouldRun: false, reason: 'settling' });
   });
 });

@@ -54,6 +54,7 @@ function extractClientIp(
 
 function inferModeFromPath(path: string, bodyMode?: unknown): unknown {
   if (typeof bodyMode === 'string' && bodyMode.trim()) return bodyMode;
+  if (path.endsWith('/disambiguate')) return 'disambiguate';
   if (path.endsWith('/resync')) return 'resync';
   if (path.endsWith('/sync')) return 'calibrate_and_sync';
   if (path.endsWith('/calibrate')) return 'calibrate';
@@ -341,7 +342,7 @@ export const visionProxy = onRequest(
           : DEFAULT_OPENROUTER_MODEL,
         defaultShadowModel: DEFAULT_SHADOW_MODEL,
         allowedModels: Array.from(ALLOWED_OPENROUTER_MODELS),
-        modes: ['calibrate', 'resync', 'calibrate_and_sync'],
+        modes: ['calibrate', 'resync', 'calibrate_and_sync', 'disambiguate'],
       });
       return;
     }
@@ -394,9 +395,13 @@ export const visionProxy = onRequest(
       expectedFen: payload.expectedFen,
       expectedOrientation: payload.expectedOrientation,
       hintCorners: payload.hintCorners,
+      legalMoves: payload.legalMoves,
+      pendingOpponentMove: payload.pendingOpponentMove,
+      changedSquaresHint: payload.changedSquaresHint,
+      hasBeforeAfterSplit: payload.hasBeforeAfterSplit,
     });
     const fallbackOrientation = payload.expectedOrientation ?? 'white';
-    // Use minimal effort for calibration (avoids 28s stalls) and low effort for full FEN resync
+    // Use minimal effort for calibration and low effort for move disambiguation / full FEN resync
     const reasoningEffort: 'minimal' | 'low' =
       payload.mode === 'calibrate' ? 'minimal' : 'low';
 
@@ -505,6 +510,8 @@ export const visionProxy = onRequest(
         matchesExpected: primary.matchesExpected,
         discrepancies: primary.discrepancies,
         suggestedHint: primary.suggestedHint,
+        verdict: primary.verdict ?? null,
+        detectedUci: primary.detectedUci ?? null,
         confidence: primary.confidence,
         issues: primary.issues,
         usage: primary.usage ?? null,

@@ -166,6 +166,25 @@ export function SettingsModal({
                   </select>
                 </div>
 
+                <label className="toggle-row">
+                  <span>
+                    <strong>Auto-Ask AI When Unsure</strong>
+                    <small>
+                      Automatically send a cropped Before/After check to Hydrogen when local tracking
+                      is uncertain or sees a mismatch
+                    </small>
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={controller.aiVisionSettings.autoEscalateOnUncertain}
+                    onChange={(e) =>
+                      controller.updateAiVisionSettings({
+                        autoEscalateOnUncertain: e.target.checked,
+                      })
+                    }
+                  />
+                </label>
+
                 <div className="field-group">
                   <span className="field-label">Periodic Auto-Align &amp; Sync</span>
                   <div className="chip-row">

@@ -1,10 +1,14 @@
-export type VisionProxyMode = 'calibrate' | 'resync' | 'calibrate_and_sync';
+export type VisionProxyMode = 'calibrate' | 'resync' | 'calibrate_and_sync' | 'disambiguate';
 
 export interface PromptContext {
   mode: VisionProxyMode;
   expectedFen?: string;
   expectedOrientation?: 'white' | 'black';
   hintCorners?: [[number, number], [number, number], [number, number], [number, number]];
+  legalMoves?: string[];
+  pendingOpponentMove?: string;
+  changedSquaresHint?: string[];
+  hasBeforeAfterSplit?: boolean;
 }
 
 export const SYSTEM_PROMPT = `You are a precision computer-vision assistant for an Over-The-Board (OTB) chess camera app.
@@ -90,6 +94,65 @@ Rules:
 - "fenPlacement" MUST be a valid 8-rank FEN piece-placement string from rank 8 down to rank 1, files a to h (uppercase = White PNBRQK, lowercase = Black pnbrqk, digits 1-8 = empty squares, each rank sums to 8).
 - Piece labels in discrepancies must use: "Empty", "wP", "wN", "wB", "wR", "wQ", "wK", "bP", "bN", "bB", "bR", "bQ", "bK".
 - Keep "suggestedHint" concise (max 1 sentence) and directly actionable for the player.`;
+  }
+
+  if (ctx.mode === 'disambiguate') {
+    const splitDesc = ctx.hasBeforeAfterSplit
+      ? 'The image is a side-by-side comparison of the cropped chessboard with the calibrated 8x8 square grid and rank/file labels (a-h, 1-8) overlaid: LEFT = BEFORE (the known reference position), RIGHT = AFTER (the current live camera frame). Compare LEFT vs RIGHT directly and read the exact grid square containing the piece BASE.'
+      : 'The image shows the current live cropped chessboard with the calibrated 8x8 square grid and rank/file labels (a-h, 1-8) overlaid.';
+
+    const changedHint =
+      ctx.changedSquaresHint && ctx.changedSquaresHint.length > 0
+        ? `\n- Local visual sensor flagged changes near squares: ${ctx.changedSquaresHint.join(', ')} (note: on angled views, a tall piece can cast visual bleed 1-2 squares behind its base).`
+        : '';
+
+    if (ctx.pendingOpponentMove) {
+      return `Task: Verify whether the opponent's expected move was executed on the physical board.
+${splitDesc}${hintBlock}
+- Expected opponent move to verify: "${ctx.pendingOpponentMove}"${changedHint}
+
+Return ONLY this JSON object:
+{
+  "verdict": "matched_opponent_move",
+  "uci": "e2e4",
+  "handPresent": false,
+  "confidence": 0.95,
+  "suggestedHint": "Confirmed opponent move e4 on the board.",
+  "issues": []
+}
+Rules:
+- "verdict" MUST be one of:
+  * "matched_opponent_move": the expected opponent move IS now executed on the RIGHT (current) board. Set "uci" to that move's UCI string.
+  * "unchanged": the board still looks like the BEFORE position (move not made yet). Set "uci": null.
+  * "mismatch": a piece was moved to the wrong square or castling is incomplete. Set "uci": null and give a concise 1-sentence fix in "suggestedHint".
+  * "hand_present": a hand/arm is currently blocking the board. Set "uci": null.
+- Ignore shadows, lighting shifts, or tall pieces leaning over adjacent empty squares.`;
+    }
+
+    const movesList =
+      ctx.legalMoves && ctx.legalMoves.length > 0
+        ? `\n- Legal moves available from BEFORE position (format "uci (SAN)"): ${ctx.legalMoves.join(', ')}`
+        : '';
+
+    return `Task: Identify which single legal move (if any) was just played on the physical board.
+${splitDesc}${hintBlock}${movesList}${changedHint}
+
+Return ONLY this JSON object:
+{
+  "verdict": "matched_legal_move",
+  "uci": "c7c6",
+  "handPresent": false,
+  "confidence": 0.94,
+  "suggestedHint": "Black played c6 (c7 to c6).",
+  "issues": []
+}
+Rules:
+- "verdict" MUST be one of:
+  * "matched_legal_move": a single legal move from the provided legal moves list was clearly played between LEFT (BEFORE) and RIGHT (AFTER). "uci" MUST exactly match one of the provided UCI strings!
+  * "unchanged": no piece actually moved (only lighting/shadow/camera jitter). Set "uci": null.
+  * "mismatch": an illegal move, multiple pieces moved, or half-completed castling occurred. Set "uci": null and explain concisely in "suggestedHint".
+  * "hand_present": a hand/arm is currently blocking the board. Set "uci": null.
+- Focus on the base square where a piece disappeared and the base square where it landed; ignore 3D projection of piece tops onto neighboring squares.`;
   }
 
   // calibrate_and_sync

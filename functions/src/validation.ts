@@ -18,6 +18,13 @@ export const ALLOWED_OPENROUTER_MODELS = new Set<string>([
 
 export const MAX_IMAGE_BASE64_LENGTH = 1_800_000; // ~1.35 MB binary JPEG ceiling
 
+export type DisambiguationVerdict =
+  | 'matched_opponent_move'
+  | 'matched_legal_move'
+  | 'unchanged'
+  | 'mismatch'
+  | 'hand_present';
+
 export interface ValidatedVisionRequest {
   mode: VisionProxyMode;
   imageDataUrl: string;
@@ -26,6 +33,10 @@ export interface ValidatedVisionRequest {
   expectedFen?: string;
   expectedOrientation?: 'white' | 'black';
   hintCorners?: BoardCorners;
+  legalMoves?: string[];
+  pendingOpponentMove?: string;
+  changedSquaresHint?: string[];
+  hasBeforeAfterSplit?: boolean;
 }
 
 export interface VisionDiscrepancy {
@@ -78,6 +89,8 @@ export interface NormalizedVisionResult {
   matchesExpected: boolean | null;
   discrepancies: VisionDiscrepancy[];
   suggestedHint: string | null;
+  verdict?: DisambiguationVerdict | null;
+  detectedUci?: string | null;
   confidence: number;
   issues: string[];
   latencyMs: number;
@@ -88,7 +101,14 @@ export interface NormalizedVisionResult {
   shadowComparison?: VisionShadowComparison | null;
 }
 
-const VALID_MODES = new Set<string>(['calibrate', 'resync', 'calibrate_and_sync']);
+const VALID_MODES = new Set<string>(['calibrate', 'resync', 'calibrate_and_sync', 'disambiguate']);
+const VALID_VERDICTS = new Set<string>([
+  'matched_opponent_move',
+  'matched_legal_move',
+  'unchanged',
+  'mismatch',
+  'hand_present',
+]);
 const VALID_PIECE_CHARS = new Set<string>(['p', 'n', 'b', 'r', 'q', 'k', 'P', 'N', 'B', 'R', 'Q', 'K']);
 
 function clamp01(v: number): number {
@@ -306,6 +326,31 @@ export function validateVisionRequest(
 
   const hintCorners = parseHintCorners(rec.hintCorners);
 
+  let legalMoves: string[] | undefined;
+  if (Array.isArray(rec.legalMoves)) {
+    const cleaned = rec.legalMoves
+      .filter((m): m is string => typeof m === 'string' && m.trim().length >= 4)
+      .map((m) => m.trim().slice(0, 24))
+      .slice(0, 120);
+    if (cleaned.length > 0) legalMoves = cleaned;
+  }
+
+  const pendingOpponentMove =
+    typeof rec.pendingOpponentMove === 'string' && rec.pendingOpponentMove.trim()
+      ? rec.pendingOpponentMove.trim().slice(0, 32)
+      : undefined;
+
+  let changedSquaresHint: string[] | undefined;
+  if (Array.isArray(rec.changedSquaresHint)) {
+    const cleaned = rec.changedSquaresHint
+      .filter((s): s is string => typeof s === 'string' && /^[a-h][1-8]$/i.test(s.trim()))
+      .map((s) => s.trim().toLowerCase())
+      .slice(0, 12);
+    if (cleaned.length > 0) changedSquaresHint = cleaned;
+  }
+
+  const hasBeforeAfterSplit = Boolean(rec.hasBeforeAfterSplit);
+
   return {
     ok: true,
     value: {
@@ -316,6 +361,10 @@ export function validateVisionRequest(
       expectedFen,
       expectedOrientation,
       hintCorners,
+      legalMoves,
+      pendingOpponentMove,
+      changedSquaresHint,
+      hasBeforeAfterSplit,
     },
   };
 }
@@ -468,6 +517,14 @@ export function normalizeModelResponse(
       ? obj.suggestedHint.trim().slice(0, 240)
       : null;
 
+  const rawVerdict = typeof obj.verdict === 'string' ? obj.verdict.trim().toLowerCase() : '';
+  const verdict: DisambiguationVerdict | null = VALID_VERDICTS.has(rawVerdict)
+    ? (rawVerdict as DisambiguationVerdict)
+    : null;
+
+  const rawUci = typeof obj.uci === 'string' ? obj.uci.trim().toLowerCase() : '';
+  const detectedUci = /^[a-h][1-8][a-h][1-8][qrbn]?$/.test(rawUci) ? rawUci : null;
+
   const rawConf = Number(obj.confidence);
   const confidence = Number.isFinite(rawConf)
     ? clamp01(rawConf > 1 ? rawConf / 100 : rawConf)
@@ -496,6 +553,8 @@ export function normalizeModelResponse(
     matchesExpected,
     discrepancies,
     suggestedHint,
+    verdict,
+    detectedUci,
     confidence,
     issues,
     latencyMs: Math.round(meta.latencyMs),
