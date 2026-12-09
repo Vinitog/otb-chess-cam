@@ -354,5 +354,20 @@ describe('VLM Calibration & Sync Client', () => {
         uncertainDurationMs: 500,
       })
     ).toEqual({ shouldRun: false, reason: 'settling' });
+    // Faster opponent verification escalation (1.1s vs 1.6s on YOUR_TURN) and MISMATCH_RECOVERY (0.6s)
+    expect(
+      shouldAutoEscalateToVlm({
+        ...baseGate,
+        phase: 'AWAITING_OPPONENT_EXECUTION',
+        uncertainDurationMs: 1200,
+      }).shouldRun
+    ).toBe(true);
+    expect(
+      shouldAutoEscalateToVlm({
+        ...baseGate,
+        phase: 'MISMATCH_RECOVERY',
+        uncertainDurationMs: 650,
+      }).shouldRun
+    ).toBe(true);
   });
 });

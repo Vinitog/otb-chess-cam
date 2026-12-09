@@ -606,12 +606,17 @@ export function shouldAutoEscalateToVlm(input: AutoEscalationGateInput): {
     input.phase === 'AWAITING_OPPONENT_EXECUTION';
   if (!eligiblePhase) return { shouldRun: false, reason: 'phase_not_eligible' };
 
-  const minUncertainMs = input.phase === 'MISMATCH_RECOVERY' ? 900 : 1800;
+  const minUncertainMs =
+    input.phase === 'MISMATCH_RECOVERY'
+      ? 600
+      : input.phase === 'AWAITING_OPPONENT_EXECUTION'
+        ? 1100
+        : 1600;
   if (input.uncertainDurationMs < minUncertainMs) {
     return { shouldRun: false, reason: 'settling' };
   }
 
-  const cooldownMs = input.cooldownMs ?? 12_000;
+  const cooldownMs = input.cooldownMs ?? 8_000;
   if (input.lastEscalatedAtMs > 0 && input.nowMs - input.lastEscalatedAtMs < cooldownMs) {
     return { shouldRun: false, reason: 'cooldown' };
   }

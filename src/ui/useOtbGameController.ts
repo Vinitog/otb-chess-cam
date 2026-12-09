@@ -524,6 +524,8 @@ export function useOtbGameController(): OtbGameController {
   const uncertainSinceMsRef = useRef<number | null>(null);
   const lastEscalatedAtRef = useRef<number>(0);
   const lastEscalatedFingerprintRef = useRef<Float32Array | null>(null);
+  const lastEscalationPosKeyRef = useRef<string>('');
+  const aiCheckedCurrentPendingRef = useRef<boolean>(false);
   const runAiDisambiguateRef = useRef<
     ((img: ImageData, obs: BoardObservation) => Promise<void>) | null
   >(null);
@@ -569,6 +571,40 @@ export function useOtbGameController(): OtbGameController {
       for (const action of actions) {
         switch (action.type) {
           case 'AUDIO_CUE': {
+            const obs = lastObservationRef.current;
+            let obsMaxDiff = 0;
+            if (obs?.diffScores) {
+              for (let i = 0; i < obs.diffScores.length; i++) {
+                if (obs.diffScores[i] > obsMaxDiff) obsMaxDiff = obs.diffScores[i];
+              }
+            }
+            const aiEscalationActive =
+              aiVisionSettingsRef.current.autoEscalateOnUncertain &&
+              !(visionEngineRef.current instanceof SimulatedCameraEngine);
+
+            // Don't nag the user with opponent move repeats while they are actively moving,
+            // while Hydrogen is verifying, or right after they already changed the board.
+            if (
+              action.cue.type === 'REPEAT_OPPONENT_MOVE' &&
+              (aiVisionBusyRef.current ||
+                obs?.isHandPresent ||
+                (aiEscalationActive && obsMaxDiff >= 0.32 && !aiCheckedCurrentPendingRef.current))
+            ) {
+              break;
+            }
+
+            // When AI auto-escalation is enabled on a real camera, suppress premature local-CV
+            // mismatch warnings during opponent verification until AI has had a chance to verify.
+            if (
+              action.cue.type === 'MISMATCH_WARNING' &&
+              snap.phase === 'MISMATCH_RECOVERY' &&
+              snap.pendingOpponent &&
+              aiEscalationActive &&
+              (aiVisionBusyRef.current || !aiCheckedCurrentPendingRef.current)
+            ) {
+              break;
+            }
+
             const detail: MoveDetail | undefined =
               (snap.pendingOpponent?.move.uci === action.cue.uci
                 ? snap.pendingOpponent?.move
@@ -584,6 +620,11 @@ export function useOtbGameController(): OtbGameController {
           }
 
           case 'SUBMIT_MOVE': {
+            // New position after player move -> clear escalation cooldown immediately
+            uncertainSinceMsRef.current = null;
+            lastEscalatedAtRef.current = 0;
+            lastEscalatedFingerprintRef.current = null;
+            aiCheckedCurrentPendingRef.current = false;
             const adapter = getActivePlatform();
             void adapter.submitMove(action.uci).catch((err) => {
               const reason = err instanceof Error ? err.message : String(err);
@@ -1013,19 +1054,33 @@ export function useOtbGameController(): OtbGameController {
           const nextSnap = sm.getSnapshot();
           setSnapshot(nextSnap);
 
+          // Reset auto-escalation cooldown whenever the logical position or pending opponent move advances
+          const posKey = `${nextSnap.currentFen}|${nextSnap.pendingOpponent?.move.uci ?? ''}`;
+          if (posKey !== lastEscalationPosKeyRef.current) {
+            lastEscalationPosKeyRef.current = posKey;
+            uncertainSinceMsRef.current = null;
+            lastEscalatedAtRef.current = 0;
+            lastEscalatedFingerprintRef.current = null;
+            aiCheckedCurrentPendingRef.current = false;
+          }
+
           // Event-driven auto-escalation to Hydrogen when local CV is stuck/uncertain
           const nowMs = Date.now();
           let maxDiff = 0;
+          let moderateDiffCount = 0;
           if (obs.diffScores) {
             for (let i = 0; i < obs.diffScores.length; i++) {
-              if (obs.diffScores[i] > maxDiff) maxDiff = obs.diffScores[i];
+              const v = obs.diffScores[i];
+              if (v > maxDiff) maxDiff = v;
+              if (v >= 0.22) moderateDiffCount++;
             }
           }
+          const hasBoardChange = maxDiff >= 0.35 || (maxDiff >= 0.28 && moderateDiffCount >= 2);
           const localUncertain =
             !obs.isHandPresent &&
             (nextSnap.phase === 'MISMATCH_RECOVERY' ||
-              (nextSnap.phase === 'YOUR_TURN' && maxDiff >= 0.35 && !nextSnap.candidateMove) ||
-              (nextSnap.phase === 'AWAITING_OPPONENT_EXECUTION' && maxDiff >= 0.35));
+              (nextSnap.phase === 'YOUR_TURN' && hasBoardChange && !nextSnap.candidateMove) ||
+              (nextSnap.phase === 'AWAITING_OPPONENT_EXECUTION' && hasBoardChange));
 
           if (localUncertain) {
             if (uncertainSinceMsRef.current === null) {
@@ -1737,6 +1792,9 @@ export function useOtbGameController(): OtbGameController {
             captureRefNextFrameRef.current = false;
           }
           uncertainSinceMsRef.current = null;
+          lastEscalatedAtRef.current = 0;
+          lastEscalatedFingerprintRef.current = null;
+          aiCheckedCurrentPendingRef.current = false;
         } else if (
           verdict === 'matched_legal_move' &&
           resp.detectedUci &&
@@ -1759,10 +1817,19 @@ export function useOtbGameController(): OtbGameController {
                   captureRefNextFrameRef.current = false;
                 }
                 uncertainSinceMsRef.current = null;
+                lastEscalatedAtRef.current = 0;
+                lastEscalatedFingerprintRef.current = null;
+                aiCheckedCurrentPendingRef.current = false;
                 hint = `AI confirmed your move ${resolved.san} (${resolved.from} → ${resolved.to}).`;
               }
             }
           }
+        } else if (verdict === 'hand_present' || resp.handPresent) {
+          // Hand was caught mid-move — allow a prompt retry (~2s) once the hand clears
+          // instead of sitting on the full cooldown.
+          lastEscalatedFingerprintRef.current = null;
+          lastEscalatedAtRef.current = Date.now() - 6000;
+          uncertainSinceMsRef.current = null;
         } else if (
           verdict === 'unchanged' &&
           resp.confidence >= 0.72 &&
@@ -1770,19 +1837,39 @@ export function useOtbGameController(): OtbGameController {
           latestSnap.phase === 'YOUR_TURN'
         ) {
           syncKind = 'matched_current';
-          // Heal lighting/exposure drift by refreshing baseline to current unchanged frame
-          const eng = visionEngineRef.current;
-          if (eng?.setReferenceFrame) {
-            eng.setReferenceFrame(frameImg, latestSnap.currentFen);
-            referenceFrameImageDataRef.current = frameImg;
-            sm.acknowledgeReferenceFrame();
-            captureRefNextFrameRef.current = false;
+          // Only heal global exposure/lighting drift (many mildly changed squares with no localized
+          // piece-move peak). Never overwrite referenceFrame on a localized diff, or a subtle move
+          // missed by the VLM would permanently lose its BEFORE baseline!
+          let mildChanged = 0;
+          let peakDiff = 0;
+          if (obs.diffScores) {
+            for (let i = 0; i < obs.diffScores.length; i++) {
+              const v = obs.diffScores[i];
+              if (v > peakDiff) peakDiff = v;
+              if (v >= 0.25) mildChanged++;
+            }
+          }
+          if (mildChanged >= 12 && peakDiff < 0.55) {
+            const eng = visionEngineRef.current;
+            if (eng?.setReferenceFrame) {
+              eng.setReferenceFrame(frameImg, latestSnap.currentFen);
+              referenceFrameImageDataRef.current = frameImg;
+              sm.acknowledgeReferenceFrame();
+              captureRefNextFrameRef.current = false;
+            }
+            hint = hint || 'Lighting drift healed — refreshed camera reference.';
           }
           uncertainSinceMsRef.current = null;
-          hint = hint || 'Board unchanged — refreshed camera reference.';
         } else if (verdict === 'mismatch') {
           syncKind = 'mismatch';
-          if (hint && latestSnap.phase === 'MISMATCH_RECOVERY') {
+          if (latestSnap.pendingOpponent) {
+            aiCheckedCurrentPendingRef.current = true;
+          }
+          if (
+            hint &&
+            (latestSnap.phase === 'MISMATCH_RECOVERY' ||
+              latestSnap.phase === 'AWAITING_OPPONENT_EXECUTION')
+          ) {
             audioManagerRef.current?.playCue({
               type: 'MISMATCH_WARNING',
               text: hint,
@@ -1790,6 +1877,8 @@ export function useOtbGameController(): OtbGameController {
               timestamp: Date.now(),
             });
           }
+        } else if (verdict === 'unchanged' && latestSnap.pendingOpponent) {
+          aiCheckedCurrentPendingRef.current = true;
         }
 
         setAiVisionLastResult({
@@ -1816,7 +1905,8 @@ export function useOtbGameController(): OtbGameController {
           shadowComparison: resp.shadowComparison ?? null,
         });
       } catch {
-        // Silent fail on background escalation — user can still tap AI Re-sync manually
+        // Fallback: if AI escalation fails while in MISMATCH_RECOVERY, unblock local mismatch cue
+        aiCheckedCurrentPendingRef.current = true;
       } finally {
         lastAiRunAtRef.current = Date.now();
         aiVisionBusyRef.current = false;
@@ -2102,6 +2192,8 @@ export function useOtbGameController(): OtbGameController {
     uncertainSinceMsRef.current = null;
     lastEscalatedAtRef.current = 0;
     lastEscalatedFingerprintRef.current = null;
+    lastEscalationPosKeyRef.current = '';
+    aiCheckedCurrentPendingRef.current = false;
     const eng = visionEngineRef.current;
     if (eng instanceof SimulatedCameraEngine) {
       eng.reset(STARTING_FEN);

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'otb-chess-cam-v1';
+const CACHE_NAME = 'otb-chess-cam-v2';
 const APP_SHELL = ['/', '/index.html', '/manifest.webmanifest', '/icon.svg'];
 const PRESERVED_MODEL_CACHES = new Set([
   'otb-chess-cam-models-v1',
@@ -36,11 +36,34 @@ self.addEventListener('fetch', (event) => {
   if (request.method !== 'GET') return;
 
   const url = new URL(request.url);
-  // Never intercept Lichess API streams, local CV server API/WS, or cross-origin model downloads
+  // Never intercept Lichess API streams, local CV server API/WS, Vision proxy, or cross-origin model downloads
   if (url.origin !== self.location.origin || url.pathname.startsWith('/api/')) {
     return;
   }
 
+  // Network-first for HTML navigations and app shell metadata so deployments take effect immediately
+  const isNavigationOrShell =
+    request.mode === 'navigate' ||
+    url.pathname === '/' ||
+    url.pathname === '/index.html' ||
+    url.pathname === '/manifest.webmanifest';
+
+  if (isNavigationOrShell) {
+    event.respondWith(
+      fetch(request)
+        .then((response) => {
+          if (response && response.status === 200 && response.type === 'basic') {
+            const clone = response.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(request, clone));
+          }
+          return response;
+        })
+        .catch(() => caches.match(request).then((cached) => cached || caches.match('/index.html')))
+    );
+    return;
+  }
+
+  // Cache-first for content-hashed Vite /assets/* and versioned /litert/* static assets
   event.respondWith(
     caches.match(request).then((cached) => {
       const networkFetch = fetch(request)

@@ -463,4 +463,74 @@ describe('LegalMoveTracker — Classical Diff-Map (64-square) mode', () => {
     expect(c6Res.bestCandidate?.move.uci).toBe('c7c6');
     expect(c6Res.isStable).toBe(true);
   });
+
+  it('handles radial 3D perspective bleed for tall knights, lower-half moves, and oblique rim vibration without false positives', () => {
+    // 1) Upper-half opponent pawn move 1... d5 with diagonal radial bleed onto b8
+    const afterD4 = resolveUciMove(STARTING_FEN, 'd2d4')!;
+    const d5 = resolveUciMove(afterD4.fenAfter, 'd7d5')!;
+    const tracker = new LegalMoveTracker(afterD4.fenAfter, { stabilityMs: 300 });
+    const d5Obs = makeDiffObs(
+      100,
+      diffMapForSquares({ d5: 0.99, d7: 0.96, b5: 0.96, b8: 0.51, c5: 0.25 }),
+      { perspectiveBleedDir: [-1, 0] }
+    );
+    expect(tracker.verifyOpponentMove(d5Obs, afterD4.fenAfter, d5, d5.fenAfter).kind).toBe(
+      'MATCH_EXPECTED'
+    );
+
+    // 2) Tall knight jump 3... Nf6 projecting radially across e6, d7, c7, e7, and intermediate f7
+    const fenBeforeNf6 = 'rnbqkbnr/ppp1pppp/8/8/2pPP3/8/PP3PPP/RNBQKBNR b KQkq - 0 3';
+    const nf6 = resolveUciMove(fenBeforeNf6, 'g8f6')!;
+    const nh6 = resolveUciMove(fenBeforeNf6, 'g8h6')!;
+    tracker.setFen(fenBeforeNf6);
+    const nf6Obs = makeDiffObs(
+      200,
+      diffMapForSquares({ d7: 0.99, g8: 0.94, e6: 0.92, f6: 0.73, c7: 0.69, f7: 0.53, e7: 0.5 }),
+      { perspectiveBleedDir: [-1, 0] }
+    );
+    expect(tracker.verifyOpponentMove(nf6Obs, fenBeforeNf6, nf6, nf6.fenAfter).kind).toBe(
+      'MATCH_EXPECTED'
+    );
+    tracker.resetStability();
+    expect(tracker.verifyOpponentMove(nf6Obs, fenBeforeNf6, nh6, nh6.fenAfter).kind).toBe(
+      'MISMATCH'
+    );
+
+    // 3) Lower-half player move 3. e4 with radial downward-left bleed onto c1
+    const fenBeforeE4 = 'rnbqkbnr/ppp1pppp/8/8/2pP4/8/PP2PPPP/RNBQKBNR w KQkq - 0 3';
+    tracker.setFen(fenBeforeE4);
+    const e4Obs1 = makeDiffObs(
+      1000,
+      diffMapForSquares({ e4: 0.97, e2: 0.96, c1: 0.78 }),
+      { perspectiveBleedDir: [-1, 0] }
+    );
+    const e4Obs2 = makeDiffObs(
+      1400,
+      diffMapForSquares({ e4: 0.97, e2: 0.96, c1: 0.78 }),
+      { perspectiveBleedDir: [-1, 0] }
+    );
+    tracker.evaluateFrame(e4Obs1);
+    const e4Res = tracker.evaluateFrame(e4Obs2);
+    expect(e4Res.kind).toBe('MOVE_CANDIDATE');
+    expect(e4Res.bestCandidate?.move.uci).toBe('e2e4');
+
+    // 4) Oblique opponent move 4... e6 with mild outer-rim vibration on h7/c8/g8:
+    //    accepts true e7e6, rejects competing c8e6 (Be6) and d7d6!
+    const fenBeforeE6 = 'rnbqkb1r/ppp1pppp/5n2/8/2BPP3/8/PP3PPP/RNBQK1NR b KQkq - 0 4';
+    const e6 = resolveUciMove(fenBeforeE6, 'e7e6')!;
+    const be6 = resolveUciMove(fenBeforeE6, 'c8e6')!;
+    tracker.setFen(fenBeforeE6);
+    const e6Obs = makeDiffObs(
+      2000,
+      diffMapForSquares({ e6: 0.91, h7: 0.62, c8: 0.54, g8: 0.49, e7: 0.37 }),
+      { perspectiveBleedDir: [-1, 0] }
+    );
+    expect(tracker.verifyOpponentMove(e6Obs, fenBeforeE6, e6, e6.fenAfter).kind).toBe(
+      'MATCH_EXPECTED'
+    );
+    tracker.resetStability();
+    expect(tracker.verifyOpponentMove(e6Obs, fenBeforeE6, be6, be6.fenAfter).kind).toBe(
+      'MISMATCH'
+    );
+  });
 });

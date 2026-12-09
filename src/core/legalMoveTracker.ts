@@ -798,30 +798,86 @@ export class LegalMoveTracker {
    * ======================================================================== */
 
   /**
-   * Build the set of squares behind `changedSquares` (1..2 squares along `bleedDir`)
-   * where tall 3D chess pieces naturally project in oblique/side-angle camera views.
+   * Build the set of squares behind `changedSquares` along the camera's perspective
+   * projection cone where tall 3D chess pieces naturally project in oblique views.
+   *
+   * Because a real perspective camera looks radially outward from near the board midline,
+   * pieces on the upper half (ranks 8–6) also lean slightly toward rank 8 and pieces on
+   * the lower half (ranks 3–1) lean slightly toward rank 1 (symmetrically across files
+   * for front/back oblique cameras).
    */
   private getPerspectiveBleedSet(
     changedSquares: readonly SquareIndex[],
-    bleedDir: [number, number] | null
+    bleedDir: [number, number] | null,
+    options?: { tallPiece?: boolean }
   ): Set<SquareIndex> {
     const bleed = new Set<SquareIndex>();
     if (!bleedDir) return bleed;
     const [df, dr] = bleedDir;
     if (df === 0 && dr === 0) return bleed;
 
+    const tall = Boolean(options?.tallPiece);
+    const maxStep = tall ? 3 : 2;
+    const addSq = (f: number, r: number) => {
+      if (f >= 0 && f < 8 && r >= 0 && r < 8) {
+        bleed.add((r << 3) | f);
+      }
+    };
+    const isAdjacentToOtherExpected = (f: number, r: number, selfIdx: SquareIndex): boolean => {
+      for (const other of changedSquares) {
+        if (other === selfIdx) continue;
+        const of = other & 7;
+        const or = other >> 3;
+        if (Math.abs(of - f) <= 1 && Math.abs(or - r) <= 1) return true;
+      }
+      return false;
+    };
+
     for (const idx of changedSquares) {
       const r0 = idx >> 3;
       const f0 = idx & 7;
-      for (let step = 1; step <= 2; step++) {
-        const nf = f0 + df * step;
-        const nr = r0 + dr * step;
-        if (nf >= 0 && nf < 8 && nr >= 0 && nr < 8) {
-          bleed.add((nr << 3) | nf);
+
+      // Primary sightline projection
+      for (let step = 1; step <= maxStep; step++) {
+        addSq(f0 + df * step, r0 + dr * step);
+      }
+
+      if (df !== 0 && dr === 0) {
+        // Side-angle camera: perspective rays fan radially toward rank 8 (r<=2) or rank 1 (r>=5)
+        const fanR = r0 <= 2 ? -1 : r0 >= 5 ? 1 : 0;
+        if (fanR !== 0) {
+          for (let step = 1; step <= maxStep; step++) {
+            addSq(f0 + df * step, r0 + fanR);
+          }
+          if (tall && isAdjacentToOtherExpected(f0, r0 + fanR, idx)) {
+            // Tall pieces (e.g. knight jumping g8->f6) overhang/shadow the intermediate square between from & to
+            addSq(f0, r0 + fanR);
+          }
         }
+      } else if (dr !== 0 && df === 0) {
+        // Front/back-angle camera: perspective rays fan radially toward a-file (f<=2) or h-file (f>=5)
+        const fanF = f0 <= 2 ? -1 : f0 >= 5 ? 1 : 0;
+        if (fanF !== 0) {
+          for (let step = 1; step <= maxStep; step++) {
+            addSq(f0 + fanF, r0 + dr * step);
+          }
+          if (tall && isAdjacentToOtherExpected(f0 + fanF, r0, idx)) {
+            addSq(f0 + fanF, r0);
+          }
+        }
+      } else {
+        // Diagonal corner camera
+        addSq(f0 + df, r0);
+        addSq(f0, r0 + dr);
       }
     }
     return bleed;
+  }
+
+  private isOuterRimSquare(idx: SquareIndex): boolean {
+    const r = idx >> 3;
+    const f = idx & 7;
+    return r === 0 || r === 7 || f === 0 || f === 7;
   }
 
   private isFarEdgeSquare(idx: SquareIndex, bleedDir: [number, number] | null): boolean {
@@ -1155,7 +1211,9 @@ export class LegalMoveTracker {
 
     const expected = expectedMove.changedSquares;
     const expectedSet = new Set(expected);
-    const bleedSet = this.getPerspectiveBleedSet(expected, bleedDir);
+    const bleedSet = this.getPerspectiveBleedSet(expected, bleedDir, {
+      tallPiece: expectedMove.piece !== 'p',
+    });
     const isOblique = bleedDir !== null;
 
     const missingIndices = expected.filter((idx) => (diffScores[idx] ?? 0) < minInRequired);
@@ -1164,14 +1222,18 @@ export class LegalMoveTracker {
       (idx) => !expectedSet.has(idx) && !bleedSet.has(idx)
     );
 
-    const inMean =
-      expected.reduce((sum, idx) => sum + (diffScores[idx] ?? 0), 0) / expected.length;
+    const expectedVals = expected.map((idx) => diffScores[idx] ?? 0);
+    const inMean = expectedVals.reduce((sum, v) => sum + v, 0) / expected.length;
+    const inMax = Math.max(...expectedVals);
 
     let outExcess = 0;
+    let nonRimOutExcess = 0;
     for (let i = 0; i < 64; i++) {
       if (expectedSet.has(i) || bleedSet.has(i)) continue;
       const ex = (diffScores[i] ?? 0) - diffNoiseFloor;
       if (ex > 0) {
+        const isRim = this.isOuterRimSquare(i);
+        if (!isRim) nonRimOutExcess += ex;
         outExcess += isOblique && this.isFarEdgeSquare(i, bleedDir) ? ex * 0.45 : ex;
       }
     }
@@ -1188,6 +1250,32 @@ export class LegalMoveTracker {
         mode: 'diff',
         confidence: Math.min(1, inMean),
       };
+    }
+
+    // In oblique phone-stand views, a tiny 1-2px stand/mat vibration while placing the opponent's piece
+    // can trigger mild edge-diff spikes on occupied outer-rim squares (ranks 1/8 or files a/h).
+    // Accept when every expected square clearly changed (strong peak) and all unexpected diffs are
+    // strictly weaker outer-rim vibration with quiet interior squares.
+    if (
+      isOblique &&
+      missingIndices.length === 0 &&
+      inMean >= 0.55 &&
+      inMax >= 0.7 &&
+      unexpectedIndices.length > 0 &&
+      unexpectedIndices.length <= 3 &&
+      nonRimOutExcess < 0.35
+    ) {
+      const rimCap = Math.min(0.75, Math.max(inMean, 0.65));
+      const onlyMildRimVibration = unexpectedIndices.every(
+        (idx) => this.isOuterRimSquare(idx) && (diffScores[idx] ?? 0) < rimCap
+      );
+      if (onlyMildRimVibration) {
+        return {
+          kind: 'MATCH_EXPECTED',
+          mode: 'diff',
+          confidence: Math.min(0.92, inMean),
+        };
+      }
     }
 
     // Check king-first or rook-first partial castling
