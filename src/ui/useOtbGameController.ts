@@ -74,13 +74,17 @@ import {
 } from '../cv/index.ts';
 import {
   DEFAULT_BOARD_CORNERS,
+  DEFAULT_CAMERA_ZOOM,
+  applyTrackZoom,
   enumerateVideoDevices,
   extractSquareHeatmap,
+  readTrackZoomCapabilities,
   requestCameraStream,
   stopMediaStreamTracks,
   syncEngineOrientationAndCorners,
   transitionCanonicalCorners,
   type CameraDeviceOption,
+  type CameraZoomState,
   type ExtractedHeatmap,
 } from './cameraUtils.ts';
 
@@ -293,6 +297,8 @@ export interface OtbGameController {
   cameraDevices: CameraDeviceOption[];
   selectedDeviceId: string | null;
   cameraStream: MediaStream | null;
+  cameraZoom: CameraZoomState;
+  setCameraZoom: (zoom: number) => Promise<void>;
   startCamera: (opts?: { deviceId?: string | null; facingMode?: 'environment' | 'user' }) => Promise<void>;
   stopCamera: () => void;
   switchCameraFacing: () => Promise<void>;
@@ -468,6 +474,9 @@ export function useOtbGameController(): OtbGameController {
   const [cameraFacingMode, setCameraFacingMode] = useState<'environment' | 'user'>('environment');
   const [cameraDevices, setCameraDevices] = useState<CameraDeviceOption[]>([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
+  const [cameraZoom, setCameraZoomState] = useState<CameraZoomState>(() => ({
+    ...DEFAULT_CAMERA_ZOOM,
+  }));
 
   const [corners, setCornersState] = useState<BoardCorners>(DEFAULT_BOARD_CORNERS);
   const cornersRef = useRef<BoardCorners>(DEFAULT_BOARD_CORNERS);
@@ -1014,6 +1023,20 @@ export function useOtbGameController(): OtbGameController {
     }
     setCameraStream(null);
     setCameraActive(false);
+    setCameraZoomState({ ...DEFAULT_CAMERA_ZOOM });
+  }, []);
+
+  const setCameraZoom = useCallback(async (zoom: number) => {
+    const stream = streamRef.current;
+    if (!stream) return;
+    try {
+      const nextZoom = await applyTrackZoom(stream, zoom);
+      setCameraZoomState(nextZoom);
+      // Changing focal length changes board framing — prompt fresh alignment
+      setIsBoardCalibrated(false);
+    } catch {
+      // Ignore transient zoom constraint rejections on mobile drivers
+    }
   }, []);
 
   const startCamera = useCallback(
@@ -1054,6 +1077,7 @@ export function useOtbGameController(): OtbGameController {
         }
 
         setCameraActive(true);
+        setCameraZoomState(readTrackZoomCapabilities(nextStream));
         await refreshCameraDevices();
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -2191,6 +2215,8 @@ export function useOtbGameController(): OtbGameController {
     cameraDevices,
     selectedDeviceId,
     cameraStream,
+    cameraZoom,
+    setCameraZoom,
     startCamera,
     stopCamera,
     switchCameraFacing,

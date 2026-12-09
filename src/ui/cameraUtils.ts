@@ -26,6 +26,144 @@ export interface CameraDeviceOption {
   label: string;
 }
 
+export interface CameraZoomState {
+  supported: boolean;
+  min: number;
+  max: number;
+  step: number;
+  value: number;
+}
+
+export const DEFAULT_CAMERA_ZOOM: CameraZoomState = {
+  supported: false,
+  min: 1,
+  max: 1,
+  step: 0.1,
+  value: 1,
+};
+
+/**
+ * Inspect optical/digital zoom range exposed by the active video track (including 0.5x/0.7x ultra-wide on supported phones).
+ */
+export function readTrackZoomCapabilities(stream: MediaStream | null | undefined): CameraZoomState {
+  if (!stream) return { ...DEFAULT_CAMERA_ZOOM };
+  const track = stream.getVideoTracks()[0];
+  if (!track || typeof track.getCapabilities !== 'function') {
+    return { ...DEFAULT_CAMERA_ZOOM };
+  }
+  try {
+    const caps = track.getCapabilities() as MediaTrackCapabilities & {
+      zoom?: { min?: number; max?: number; step?: number };
+    };
+    const z = caps?.zoom;
+    if (
+      !z ||
+      typeof z.min !== 'number' ||
+      typeof z.max !== 'number' ||
+      !Number.isFinite(z.min) ||
+      !Number.isFinite(z.max) ||
+      z.max <= z.min + 0.01
+    ) {
+      return { ...DEFAULT_CAMERA_ZOOM };
+    }
+    const settings = (typeof track.getSettings === 'function' ? track.getSettings() : {}) as MediaTrackSettings & {
+      zoom?: number;
+    };
+    const current =
+      typeof settings.zoom === 'number' && Number.isFinite(settings.zoom)
+        ? Math.min(z.max, Math.max(z.min, settings.zoom))
+        : Math.min(z.max, Math.max(z.min, 1));
+    const step = typeof z.step === 'number' && z.step > 0 ? z.step : 0.1;
+    return {
+      supported: true,
+      min: Number(z.min.toFixed(2)),
+      max: Number(z.max.toFixed(2)),
+      step,
+      value: Number(current.toFixed(2)),
+    };
+  } catch {
+    return { ...DEFAULT_CAMERA_ZOOM };
+  }
+}
+
+/**
+ * Apply a requested zoom factor on the active MediaStreamTrack (clamped to hardware [min, max]).
+ */
+export async function applyTrackZoom(
+  stream: MediaStream | null | undefined,
+  requestedZoom: number
+): Promise<CameraZoomState> {
+  const caps = readTrackZoomCapabilities(stream);
+  if (!stream || !caps.supported) return caps;
+  const track = stream.getVideoTracks()[0];
+  if (!track || typeof track.applyConstraints !== 'function') return caps;
+
+  const clamped = Math.min(caps.max, Math.max(caps.min, requestedZoom));
+  const snapped =
+    caps.step > 0
+      ? Math.min(
+          caps.max,
+          Math.max(caps.min, Math.round((clamped - caps.min) / caps.step) * caps.step + caps.min)
+        )
+      : clamped;
+
+  try {
+    await track.applyConstraints({
+      advanced: [{ zoom: snapped } as MediaTrackConstraintSet],
+    });
+  } catch {
+    // Fallback for browsers expecting top-level zoom constraint
+    await track.applyConstraints({ zoom: snapped } as MediaTrackConstraints);
+  }
+
+  return {
+    ...caps,
+    value: Number(snapped.toFixed(2)),
+  };
+}
+
+/**
+ * Locate a dedicated Ultra-Wide rear camera device when a phone exposes 0.5x/0.7x as a separate lens
+ * rather than via track zoom capabilities.
+ */
+export function findUltraWideCameraDevice(
+  devices: readonly CameraDeviceOption[]
+): CameraDeviceOption | null {
+  for (const dev of devices) {
+    if (/ultra[\s-]*wide|0\.[567]x?/i.test(dev.label)) {
+      return dev;
+    }
+  }
+  return null;
+}
+
+/**
+ * Compute clean quick-tap zoom preset buttons for the hardware zoom range (e.g. [0.7, 1, 1.5, 2]).
+ */
+export function buildZoomPresets(zoom: CameraZoomState): number[] {
+  if (!zoom.supported) return [];
+  const candidates: number[] = [];
+  if (zoom.min < 0.95) {
+    candidates.push(Number(zoom.min.toFixed(1)));
+    if (zoom.min <= 0.65 && zoom.max >= 0.7) {
+      candidates.push(0.7);
+    }
+  }
+  if (zoom.min <= 1 && zoom.max >= 1) candidates.push(1);
+  if (zoom.max >= 1.5) candidates.push(1.5);
+  if (zoom.max >= 2) candidates.push(2);
+
+  // Deduplicate closely spaced values
+  const unique: number[] = [];
+  for (const val of candidates) {
+    const clamped = Number(Math.min(zoom.max, Math.max(zoom.min, val)).toFixed(2));
+    if (!unique.some((u) => Math.abs(u - clamped) < 0.08)) {
+      unique.push(clamped);
+    }
+  }
+  return unique;
+}
+
 export interface RequestCameraOptions {
   deviceId?: string | null;
   facingMode?: 'environment' | 'user';
@@ -101,21 +239,32 @@ export async function requestCameraStream(
 
   try {
     return await navigator.mediaDevices.getUserMedia({
-      video: videoConstraints,
+      video: {
+        ...videoConstraints,
+        // Request zoom capability permission on Chrome/Android where supported
+        zoom: true,
+      } as MediaTrackConstraints,
       audio: false,
     });
   } catch (err) {
-    // Fallback if exact deviceId or ideal facingMode fails on constrained desktop webcams
-    if (options.deviceId || options.facingMode) {
-      return navigator.mediaDevices.getUserMedia({
-        video: {
-          width: { ideal: maxW, max: 1280 },
-          height: { ideal: maxH, max: 720 },
-        },
+    // Fallback without zoom constraint or exact deviceId/facingMode
+    try {
+      return await navigator.mediaDevices.getUserMedia({
+        video: videoConstraints,
         audio: false,
       });
+    } catch {
+      if (options.deviceId || options.facingMode) {
+        return navigator.mediaDevices.getUserMedia({
+          video: {
+            width: { ideal: maxW, max: 1280 },
+            height: { ideal: maxH, max: 720 },
+          },
+          audio: false,
+        });
+      }
+      throw err;
     }
-    throw err;
   }
 }
 
@@ -136,6 +285,43 @@ export function clampNormalized(v: number): number {
   return Math.min(0.99, Math.max(0.01, v));
 }
 
+export interface RenderedVideoRect {
+  offsetX: number;
+  offsetY: number;
+  width: number;
+  height: number;
+}
+
+/**
+ * Compute the exact pixel rectangle where an `object-fit: contain` video of intrinsic
+ * size `(videoWidth, videoHeight)` renders inside a stage of size `(stageWidth, stageHeight)`.
+ * Guarantees 1:1 pixel alignment between normalized video coordinates [0..1] and overlay/handles
+ * across portrait (9:16), landscape (16:9), and 4:3 camera streams.
+ */
+export function computeContainedVideoRect(
+  stageWidth: number,
+  stageHeight: number,
+  videoWidth: number,
+  videoHeight: number
+): RenderedVideoRect {
+  if (stageWidth <= 0 || stageHeight <= 0 || videoWidth <= 0 || videoHeight <= 0) {
+    return { offsetX: 0, offsetY: 0, width: Math.max(1, stageWidth), height: Math.max(1, stageHeight) };
+  }
+  const stageAspect = stageWidth / stageHeight;
+  const videoAspect = videoWidth / videoHeight;
+
+  if (videoAspect > stageAspect) {
+    // Letterboxed top/bottom
+    const width = stageWidth;
+    const height = stageWidth / videoAspect;
+    return { offsetX: 0, offsetY: (stageHeight - height) / 2, width, height };
+  }
+  // Pillarboxed left/right
+  const height = stageHeight;
+  const width = stageHeight * videoAspect;
+  return { offsetX: (stageWidth - width) / 2, offsetY: 0, width, height };
+}
+
 /**
  * Draw an 8x8 perspective-warped chessboard grid + corner labels onto a 2D canvas.
  */
@@ -148,9 +334,12 @@ export function drawPerspectiveGridOverlay(
     heatmap?: number[] | null;
     heatmapMode?: 'confidence' | 'diff';
     showHeatmap?: boolean;
+    videoRect?: RenderedVideoRect | null;
   }
 ): void {
   ctx.clearRect(0, 0, width, height);
+
+  const vr = options?.videoRect ?? { offsetX: 0, offsetY: 0, width, height };
 
   const srcBoard: [Point2D, Point2D, Point2D, Point2D] = [
     [0, 0],
@@ -159,10 +348,10 @@ export function drawPerspectiveGridOverlay(
     [0, 8],
   ];
   const dstImg: [Point2D, Point2D, Point2D, Point2D] = [
-    [corners[0][0] * width, corners[0][1] * height],
-    [corners[1][0] * width, corners[1][1] * height],
-    [corners[2][0] * width, corners[2][1] * height],
-    [corners[3][0] * width, corners[3][1] * height],
+    [vr.offsetX + corners[0][0] * vr.width, vr.offsetY + corners[0][1] * vr.height],
+    [vr.offsetX + corners[1][0] * vr.width, vr.offsetY + corners[1][1] * vr.height],
+    [vr.offsetX + corners[2][0] * vr.width, vr.offsetY + corners[2][1] * vr.height],
+    [vr.offsetX + corners[3][0] * vr.width, vr.offsetY + corners[3][1] * vr.height],
   ];
 
   const H = computeHomography(srcBoard, dstImg);

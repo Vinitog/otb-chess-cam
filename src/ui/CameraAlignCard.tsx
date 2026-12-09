@@ -9,13 +9,18 @@ import {
   Sparkles,
   SwitchCamera,
   X,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import type { BoardCorners, NormalizedPoint } from '../types/index.ts';
 import {
   CORNER_LABELS,
   DEFAULT_BOARD_CORNERS,
+  buildZoomPresets,
   clampNormalized,
+  computeContainedVideoRect,
   drawPerspectiveGridOverlay,
+  findUltraWideCameraDevice,
 } from './cameraUtils.ts';
 import type { OtbGameController } from './useOtbGameController.ts';
 
@@ -41,6 +46,8 @@ export function CameraAlignCard({
   const [manualAdjust, setManualAdjust] = useState<boolean>(false);
   const [draggingIdx, setDraggingIdx] = useState<number | null>(null);
   const [forceExpanded, setForceExpanded] = useState<boolean>(false);
+  const [videoDims, setVideoDims] = useState<{ w: number; h: number } | null>(null);
+  const [stageDims, setStageDims] = useState<{ w: number; h: number }>({ w: 400, h: 300 });
 
   const isSimulated = controller.engineId === 'simulated';
   const showCollapsedReadyBar =
@@ -51,21 +58,38 @@ export function CameraAlignCard({
     controller.isBoardCalibrated &&
     !controller.aiVisionError;
 
-  // Attach controller's live MediaStream to the visible <video> element
+  // Attach controller's live MediaStream to the visible <video> element & track intrinsic video dimensions
   useEffect(() => {
     const video = videoRef.current;
     if (!video || showCollapsedReadyBar) return;
+
+    const syncDims = () => {
+      if (video.videoWidth > 0 && video.videoHeight > 0) {
+        setVideoDims({ w: video.videoWidth, h: video.videoHeight });
+      }
+    };
+
+    video.addEventListener('loadedmetadata', syncDims);
+    video.addEventListener('resize', syncDims);
+
     if (controller.cameraStream) {
       video.srcObject = controller.cameraStream;
       void video.play().catch(() => {
         // Ignore muted autoplay promise rejection
       });
+      syncDims();
     } else {
       video.srcObject = null;
+      setVideoDims(null);
     }
+
+    return () => {
+      video.removeEventListener('loadedmetadata', syncDims);
+      video.removeEventListener('resize', syncDims);
+    };
   }, [controller.cameraStream, showCollapsedReadyBar]);
 
-  // Draw 8x8 perspective grid overlay only once aligned or when manually adjusting
+  // Draw 8x8 perspective grid overlay aligned 1:1 with the contained video rectangle
   useEffect(() => {
     if (showCollapsedReadyBar) return;
     const canvas = overlayCanvasRef.current;
@@ -78,6 +102,7 @@ export function CameraAlignCard({
       const rect = stage.getBoundingClientRect();
       const w = Math.max(200, Math.round(rect.width));
       const h = Math.max(150, Math.round(rect.height));
+      setStageDims((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
       if (canvas.width !== w || canvas.height !== h) {
         canvas.width = w;
         canvas.height = h;
@@ -88,7 +113,13 @@ export function CameraAlignCard({
         ctx.clearRect(0, 0, w, h);
         return;
       }
-      drawPerspectiveGridOverlay(ctx, w, h, controller.corners, { showHeatmap: false });
+      const videoRect = videoDims
+        ? computeContainedVideoRect(w, h, videoDims.w, videoDims.h)
+        : null;
+      drawPerspectiveGridOverlay(ctx, w, h, controller.corners, {
+        showHeatmap: false,
+        videoRect,
+      });
     };
 
     renderOverlay();
@@ -96,7 +127,11 @@ export function CameraAlignCard({
       typeof ResizeObserver !== 'undefined' ? new ResizeObserver(renderOverlay) : null;
     observer?.observe(stage);
     return () => observer?.disconnect();
-  }, [controller.corners, controller.isBoardCalibrated, manualAdjust, showCollapsedReadyBar]);
+  }, [controller.corners, controller.isBoardCalibrated, manualAdjust, showCollapsedReadyBar, videoDims]);
+
+  const activeVideoRect = videoDims
+    ? computeContainedVideoRect(stageDims.w, stageDims.h, videoDims.w, videoDims.h)
+    : { offsetX: 0, offsetY: 0, width: stageDims.w, height: stageDims.h };
 
   const updateCornerFromPointer = (idx: number, clientX: number, clientY: number) => {
     const stage = stageRef.current;
@@ -104,8 +139,12 @@ export function CameraAlignCard({
     const rect = stage.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
 
-    const nx = clampNormalized((clientX - rect.left) / rect.width);
-    const ny = clampNormalized((clientY - rect.top) / rect.height);
+    const vr = videoDims
+      ? computeContainedVideoRect(rect.width, rect.height, videoDims.w, videoDims.h)
+      : { offsetX: 0, offsetY: 0, width: rect.width, height: rect.height };
+
+    const nx = clampNormalized((clientX - rect.left - vr.offsetX) / vr.width);
+    const ny = clampNormalized((clientY - rect.top - vr.offsetY) / vr.height);
     const next: BoardCorners = [
       controller.corners[0],
       controller.corners[1],
@@ -172,6 +211,21 @@ export function CameraAlignCard({
     await controller.aiCalibrateBoard();
   };
 
+  const zoomPresets = buildZoomPresets(controller.cameraZoom);
+  const ultraWideDevice = findUltraWideCameraDevice(controller.cameraDevices);
+  const showUltraWideLensBtn =
+    Boolean(ultraWideDevice) &&
+    (!controller.cameraZoom.supported || controller.cameraZoom.min >= 0.95);
+  const isUsingUltraWide =
+    Boolean(ultraWideDevice) && controller.selectedDeviceId === ultraWideDevice?.deviceId;
+
+  const stepZoom = (delta: number) => {
+    const z = controller.cameraZoom;
+    if (!z.supported) return;
+    const step = Math.max(0.1, z.step);
+    void controller.setCameraZoom(Number((z.value + delta * step).toFixed(2)));
+  };
+
   return (
     <section className="panel flow-card stack-sm">
       <div className="panel-header">
@@ -223,10 +277,11 @@ export function CameraAlignCard({
         </div>
       )}
 
-      {/* Camera Viewport */}
+      {/* Camera Viewport — matches live camera aspect ratio cleanly with 1:1 overlay mapping */}
       <div
         ref={stageRef}
         className="camera-stage camera-stage-compact"
+        style={videoDims ? { aspectRatio: `${videoDims.w} / ${videoDims.h}` } : undefined}
         onPointerMove={(e) => {
           if (draggingIdx === null) return;
           e.preventDefault();
@@ -266,28 +321,32 @@ export function CameraAlignCard({
         {/* Draggable corner handles ONLY shown when user taps "Adjust" */}
         {controller.cameraActive &&
           manualAdjust &&
-          controller.corners.map(([nx, ny], idx) => (
-            <button
-              key={CORNER_LABELS[idx]}
-              type="button"
-              className={`corner-handle ${draggingIdx === idx ? 'is-dragging' : ''}`}
-              style={{
-                left: `${nx * 100}%`,
-                top: `${ny * 100}%`,
-                borderColor: CORNER_COLORS[idx],
-              }}
-              aria-label={`Drag corner ${CORNER_LABELS[idx]}`}
-              onPointerDown={(e) => {
-                e.preventDefault();
-                e.currentTarget.setPointerCapture(e.pointerId);
-                setDraggingIdx(idx);
-              }}
-            >
-              <span className="corner-tag" style={{ backgroundColor: CORNER_COLORS[idx] }}>
-                {CORNER_LABELS[idx]}
-              </span>
-            </button>
-          ))}
+          controller.corners.map(([nx, ny], idx) => {
+            const leftPct = ((activeVideoRect.offsetX + nx * activeVideoRect.width) / stageDims.w) * 100;
+            const topPct = ((activeVideoRect.offsetY + ny * activeVideoRect.height) / stageDims.h) * 100;
+            return (
+              <button
+                key={CORNER_LABELS[idx]}
+                type="button"
+                className={`corner-handle ${draggingIdx === idx ? 'is-dragging' : ''}`}
+                style={{
+                  left: `${leftPct}%`,
+                  top: `${topPct}%`,
+                  borderColor: CORNER_COLORS[idx],
+                }}
+                aria-label={`Drag corner ${CORNER_LABELS[idx]}`}
+                onPointerDown={(e) => {
+                  e.preventDefault();
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                  setDraggingIdx(idx);
+                }}
+              >
+                <span className="corner-tag" style={{ backgroundColor: CORNER_COLORS[idx] }}>
+                  {CORNER_LABELS[idx]}
+                </span>
+              </button>
+            );
+          })}
       </div>
 
       {/* Primary Action Row when camera is active */}
@@ -336,6 +395,65 @@ export function CameraAlignCard({
                   </button>
                 )}
               </div>
+
+              {/* Optical / Digital Zoom & Ultra-Wide (0.5x / 0.7x) Controls */}
+              {(controller.cameraZoom.supported || showUltraWideLensBtn) && (
+                <div className="zoom-bar" aria-label="Camera zoom controls">
+                  {showUltraWideLensBtn && ultraWideDevice && (
+                    <button
+                      type="button"
+                      className={`chip-btn ${isUsingUltraWide ? 'active' : ''}`}
+                      onClick={() =>
+                        void (isUsingUltraWide
+                          ? controller.startCamera({ deviceId: null, facingMode: 'environment' })
+                          : controller.selectCameraDevice(ultraWideDevice.deviceId))
+                      }
+                    >
+                      0.5× Wide
+                    </button>
+                  )}
+
+                  {controller.cameraZoom.supported && (
+                    <>
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        aria-label="Zoom out"
+                        disabled={controller.cameraZoom.value <= controller.cameraZoom.min + 0.01}
+                        onClick={() => stepZoom(-2)}
+                      >
+                        <ZoomOut size={15} />
+                      </button>
+
+                      {zoomPresets.map((preset) => {
+                        const active = Math.abs(controller.cameraZoom.value - preset) < 0.08;
+                        return (
+                          <button
+                            key={preset}
+                            type="button"
+                            className={`chip-btn ${active ? 'active' : ''}`}
+                            onClick={() => void controller.setCameraZoom(preset)}
+                          >
+                            {preset}×
+                          </button>
+                        );
+                      })}
+
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        aria-label="Zoom in"
+                        disabled={controller.cameraZoom.value >= controller.cameraZoom.max - 0.01}
+                        onClick={() => stepZoom(2)}
+                      >
+                        <ZoomIn size={15} />
+                      </button>
+
+                      <span className="mono-sm">{controller.cameraZoom.value.toFixed(1)}×</span>
+                    </>
+                  )}
+                </div>
+              )}
             </>
           ) : (
             <div className="stack-xs">

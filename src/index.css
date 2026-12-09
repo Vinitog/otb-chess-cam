@@ -1496,7 +1496,7 @@ input[type='range'] {
 .camera-video {
   width: 100%;
   height: 100%;
-  object-fit: cover;
+  object-fit: contain;
   display: block;
 }
 
@@ -1882,7 +1882,7 @@ input[type='range'] {
 
 .camera-stage-compact {
   aspect-ratio: 4 / 3;
-  max-height: 380px;
+  max-height: 60dvh;
 }
 
 .text-link-btn {
@@ -1985,4 +1985,16 @@ input[type='range'] {
     border-radius: var(--radius-lg);
     max-height: 84dvh;
   }
+}
+
+.zoom-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 0.35rem;
+  padding: 0.35rem 0.5rem;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-subtle);
 }

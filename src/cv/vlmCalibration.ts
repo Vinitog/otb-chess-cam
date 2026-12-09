@@ -554,8 +554,7 @@ export function refineBoardCornersLocally(
   rawCorners: BoardCorners,
   options?: CornerRefinementOptions
 ): CornerRefinementResult {
-  const maxShift = options?.maxShift ?? 0.035;
-  const priorWeight = options?.priorWeight ?? 0.08;
+  const priorWeight = options?.priorWeight ?? 0.12;
 
   if (
     imageData.width < 32 ||
@@ -570,6 +569,16 @@ export function refineBoardCornersLocally(
       meanShift: 0,
     };
   }
+
+  // Scale search radius & step sizes proportionally to the board's actual span
+  // so narrow oblique/side-view boards never jump across a full rank/file.
+  const xs = rawCorners.map((p) => p[0]);
+  const ys = rawCorners.map((p) => p[1]);
+  const minSpan = Math.max(
+    0.05,
+    Math.min(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys))
+  );
+  const maxShift = Math.min(options?.maxShift ?? 0.028, Math.max(0.008, minSpan * 0.12));
 
   const gray = buildGrayscaleBuffer(imageData);
   const { width, height } = imageData;
@@ -592,7 +601,7 @@ export function refineBoardCornersLocally(
   let bestScore = initialScore;
 
   // Coarse-to-fine coordinate descent across 3 decreasing step sizes
-  const stepSizes = [0.014, 0.006, 0.0025];
+  const stepSizes = [maxShift * 0.48, maxShift * 0.22, maxShift * 0.09];
   const dirs: ReadonlyArray<[number, number]> = [
     [1, 0],
     [-1, 0],

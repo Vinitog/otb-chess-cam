@@ -3,6 +3,7 @@ import { onRequest } from 'firebase-functions/v2/https';
 import { defineSecret } from 'firebase-functions/params';
 import * as logger from 'firebase-functions/logger';
 import { buildUserPrompt, SYSTEM_PROMPT, type VisionProxyMode } from './prompts';
+import { saveDebugCapture } from './debugStorage';
 import {
   ALLOWED_OPENROUTER_MODELS,
   computeShadowComparison,
@@ -486,7 +487,7 @@ export const visionProxy = onRequest(
         primary.shadowComparison = comparison;
       }
 
-      logger.info('vision_proxy_response', {
+      const logRecord = {
         requestId,
         mode: payload.mode,
         model: primary.model,
@@ -494,6 +495,8 @@ export const visionProxy = onRequest(
         finishReason,
         nativeFinishReason,
         fallbackUsed: false,
+        expectedFen: payload.expectedFen ?? null,
+        expectedOrientation: payload.expectedOrientation ?? null,
         boardVisible: primary.boardVisible,
         handPresent: primary.handPresent,
         orientation: primary.orientation,
@@ -514,6 +517,17 @@ export const visionProxy = onRequest(
             }
           : null,
         shadowComparison: primary.shadowComparison ?? null,
+      };
+
+      const debugUri = await saveDebugCapture({
+        requestId,
+        imageDataUrl: payload.imageDataUrl,
+        metadata: logRecord,
+      });
+
+      logger.info('vision_proxy_response', {
+        ...logRecord,
+        debugCaptureUri: debugUri,
       });
 
       res.status(200).json(primary);
@@ -525,7 +539,7 @@ export const visionProxy = onRequest(
     const status = err instanceof UpstreamHttpError ? err.status : 502;
     const msg = err instanceof Error ? err.message : 'Unexpected vision proxy error.';
 
-    logger.error('vision_proxy_error', {
+    const errorRecord = {
       requestId,
       mode: payload.mode,
       model: payload.model,
@@ -537,6 +551,24 @@ export const visionProxy = onRequest(
       rawContentPreview: err instanceof UpstreamHttpError ? err.rawContentPreview : null,
       hasReasoning: err instanceof UpstreamHttpError ? err.hasReasoning : false,
       shadowFallbackAvailable: Boolean(shadowOutcome?.fullResult),
+      shadow: shadowOutcome
+        ? {
+            ...shadowOutcome.shadow,
+            finishReason: shadowOutcome.finishReason,
+            rawContent: shadowOutcome.rawContent?.slice(0, 800) ?? null,
+          }
+        : null,
+    };
+
+    const errorDebugUri = await saveDebugCapture({
+      requestId,
+      imageDataUrl: payload.imageDataUrl,
+      metadata: errorRecord,
+    });
+
+    logger.error('vision_proxy_error', {
+      ...errorRecord,
+      debugCaptureUri: errorDebugUri,
     });
 
     // If parallel shadow model succeeded, gracefully promote it instead of failing the user!

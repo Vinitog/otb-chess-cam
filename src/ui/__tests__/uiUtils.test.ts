@@ -5,7 +5,10 @@ import {
   DEFAULT_BOARD_CORNERS,
   SYNTHETIC_TEST_PRESETS,
   buildPgnFromHistory,
+  buildZoomPresets,
+  computeContainedVideoRect,
   extractSquareHeatmap,
+  findUltraWideCameraDevice,
   formatClockMs,
   getPhaseDisplay,
   renderSyntheticChessboardFrame,
@@ -278,5 +281,39 @@ describe('UI & Camera Utilities', () => {
     expect(swSource).toContain('otb-chess-cam-models-v1');
     expect(swSource).toContain('maia3-onnx-models-v1');
     expect(swSource).toContain('/^otb-chess-cam-v\\d+$/');
+  });
+
+  it('computes exact contained video rectangles for portrait and landscape streams', () => {
+    // Portrait 9:16 phone camera (720x1280) inside 400x300 stage -> pillarboxed left/right
+    const portrait = computeContainedVideoRect(400, 300, 720, 1280);
+    expect(portrait.height).toBeCloseTo(300, 2);
+    expect(portrait.width).toBeCloseTo(168.75, 2);
+    expect(portrait.offsetY).toBe(0);
+    expect(portrait.offsetX).toBeCloseTo((400 - 168.75) / 2, 2);
+
+    // Landscape 16:9 camera (1280x720) inside 400x300 stage -> letterboxed top/bottom
+    const landscape = computeContainedVideoRect(400, 300, 1280, 720);
+    expect(landscape.width).toBeCloseTo(400, 2);
+    expect(landscape.height).toBeCloseTo(225, 2);
+    expect(landscape.offsetX).toBe(0);
+    expect(landscape.offsetY).toBeCloseTo(37.5, 2);
+  });
+
+  it('builds zoom presets including 0.7x ultra-wide and detects dedicated ultra-wide lenses', () => {
+    expect(
+      buildZoomPresets({ supported: true, min: 0.6, max: 5, step: 0.1, value: 1 })
+    ).toEqual([0.6, 0.7, 1, 1.5, 2]);
+    expect(
+      buildZoomPresets({ supported: true, min: 0.7, max: 4, step: 0.1, value: 1 })
+    ).toEqual([0.7, 1, 1.5, 2]);
+    expect(
+      buildZoomPresets({ supported: false, min: 1, max: 1, step: 0.1, value: 1 })
+    ).toEqual([]);
+
+    const found = findUltraWideCameraDevice([
+      { deviceId: 'cam1', label: 'Back Camera' },
+      { deviceId: 'cam2', label: 'Back Ultra Wide Camera' },
+    ]);
+    expect(found?.deviceId).toBe('cam2');
   });
 });
