@@ -498,12 +498,52 @@ export function PlayView({ controller, showMaiaEval, onBackLayersChange }: PlayV
                 </div>
               </div>
 
+              {controller.maiaLoadProgress.status !== 'ready' && (
+                <div className="subcard stack-xs">
+                  <div className="progress-meta-row">
+                    <span className="muted-sm">
+                      {controller.maiaLoadProgress.status === 'error'
+                        ? `Maia-3 23M download failed${controller.maiaLoadProgress.error ? `: ${controller.maiaLoadProgress.error}` : ''}`
+                        : controller.maiaLoadProgress.status === 'initializing'
+                          ? 'Initializing Maia-3 23M ONNX…'
+                          : 'Downloading Maia-3 23M (45.8 MB)…'}
+                    </span>
+                    {controller.maiaLoadProgress.status === 'error' ? (
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        onClick={() => void controller.preloadMaiaModel()}
+                      >
+                        <RefreshCw size={12} /> Retry
+                      </button>
+                    ) : (
+                      <span className="mono-sm">
+                        {Math.round(controller.maiaLoadProgress.percent)}%
+                      </span>
+                    )}
+                  </div>
+                  {controller.maiaLoadProgress.status !== 'error' && (
+                    <div className="progress-track">
+                      <div
+                        className="progress-fill fill-cyan"
+                        style={{
+                          width: `${Math.min(100, controller.maiaLoadProgress.percent)}%`,
+                        }}
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
+
               <button
                 type="button"
                 className="btn btn-primary btn-lg full-width"
                 onClick={handleStartBot}
               >
-                <Play size={17} /> Start Game
+                <Play size={17} />{' '}
+                {controller.maiaLoadProgress.status === 'downloading'
+                  ? `Start Game (Loading Maia-3 23M ${Math.round(controller.maiaLoadProgress.percent)}%)`
+                  : 'Start Game'}
               </button>
             </div>
           ) : (
@@ -1301,7 +1341,7 @@ export function PlayView({ controller, showMaiaEval, onBackLayersChange }: PlayV
             <button
               type="button"
               className="btn btn-ghost btn-sm"
-              onClick={() => void controller.selectVisionEngine('classical-diff')}
+              onClick={() => void controller.selectVisionEngine('hybrid-neural')}
             >
               Switch to Camera
             </button>

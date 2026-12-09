@@ -595,7 +595,11 @@ class LiteRtWasmRunner implements NeuralInferenceRunner {
       threaded: this.threaded,
     });
 
-    this.compiledModel = await litert.loadAndCompile(modelBytes, { accelerator: 'wasm' });
+    const compiled = await litert.loadAndCompile(modelBytes, { accelerator: 'wasm' });
+    if (this.compiledModel && !this.compiledModel.deleted) {
+      this.compiledModel.delete();
+    }
+    this.compiledModel = compiled;
 
     emit({
       stage: 'ready',
@@ -786,6 +790,11 @@ export class NeuralWasmEngine implements BoardVisionEngine {
       this.orientation = orientation;
       this.wakeOnMotion.forceNextInference();
     }
+  }
+
+  /** Force neural inference on the next clean frame (bypasses static cache). */
+  forceNextInference(): void {
+    this.wakeOnMotion.forceNextInference();
   }
 
   getOrientation(): BoardOrientation {

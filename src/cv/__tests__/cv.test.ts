@@ -8,9 +8,11 @@ import {
 } from '../../types/index.ts';
 import {
   ClassicalDiffEngine,
+  HybridVisionEngine,
   NeuralWasmEngine,
   RemotePythonEngine,
   SimulatedCameraEngine,
+  VISION_ENGINE_CATALOG,
   WakeOnMotionGate,
   analyzeBoardLighting,
   applyHomography,
@@ -921,10 +923,188 @@ describe('RemotePythonEngine', () => {
     expect(cornersRes.debugOverlayDataUrl).toBe('data:image/jpeg;base64,QkJC');
   });
 
-  it('factory instantiates all 4 engines cleanly', () => {
+  it('factory instantiates all 5 engines cleanly with hybrid-neural as default catalog entry', () => {
+    expect(VISION_ENGINE_CATALOG[0].id).toBe('hybrid-neural');
+    expect(createVisionEngine('hybrid-neural').id).toBe('hybrid-neural');
     expect(createVisionEngine('classical-diff').id).toBe('classical-diff');
     expect(createVisionEngine('neural-wasm').id).toBe('neural-wasm');
     expect(createVisionEngine('remote-python').id).toBe('remote-python');
     expect(createVisionEngine('simulated').id).toBe('simulated');
+  });
+
+  it('HybridVisionEngine runs Classical Diff immediately, fuses MobileNetV4 once loaded, and degrades cleanly on neural init failure', async () => {
+    const corners: BoardCorners = [
+      [0.1, 0.1],
+      [0.9, 0.1],
+      [0.9, 0.9],
+      [0.1, 0.9],
+    ];
+    const frame = renderSyntheticBoardImage({
+      fen: STARTING_FEN,
+      width: 256,
+      height: 256,
+      boardMargin: 0.1,
+    });
+
+    // 1. Deferred neural runner: Classical Diff works immediately while MobileNetV4 is still downloading
+    let resolveNeuralInit!: () => void;
+    const deferredRunner: NeuralInferenceRunner = {
+      init: () =>
+        new Promise((resolve) => {
+          resolveNeuralInit = () => resolve({ threaded: true });
+        }),
+      run: async () => {
+        const probs = fenToSyntheticProbs(STARTING_FEN, 0.04);
+        const flatProbs = new Float32Array(64 * 13);
+        for (let sq = 0; sq < 64; sq++) {
+          for (let c = 0; c < 13; c++) flatProbs[sq * 13 + c] = probs[sq][c];
+        }
+        return [flatProbs];
+      },
+      dispose: () => {},
+    };
+
+    const hybrid = new HybridVisionEngine({
+      corners,
+      orientation: 'white',
+      neural: { runner: deferredRunner },
+    });
+
+    await hybrid.init();
+    expect(hybrid.isReady()).toBe(true);
+    expect(hybrid.isNeuralReady()).toBe(false);
+    hybrid.setReferenceFrameLike(frame, STARTING_FEN);
+
+    const ctx: VisionFrameContext = {
+      timestamp: 1000,
+      fen: STARTING_FEN,
+      playerColor: 'w',
+      corners,
+    };
+
+    const obsBeforeNeural = await hybrid.processFrameLike(frame, ctx);
+    expect(obsBeforeNeural.engineId).toBe('hybrid-neural');
+    expect(obsBeforeNeural.diffScores).toHaveLength(64);
+    expect(obsBeforeNeural.probs ?? null).toBeNull();
+
+    // Finish neural download/compile -> next frame fuses BOTH probs and diffScores!
+    resolveNeuralInit();
+    await hybrid.startNeuralInit();
+    expect(hybrid.isNeuralReady()).toBe(true);
+
+    const obsFused = await hybrid.processFrameLike(frame, { ...ctx, timestamp: 1600 });
+    expect(obsFused.engineId).toBe('hybrid-neural');
+    expect(obsFused.diffScores).toHaveLength(64);
+    expect(obsFused.probs).toHaveLength(64);
+    await hybrid.dispose();
+
+    // 2. Failing neural runner (offline first visit) -> degrades gracefully to Classical Diff
+    const failingRunner: NeuralInferenceRunner = {
+      init: async () => {
+        throw new Error('Offline simulated');
+      },
+      run: async () => [],
+      dispose: () => {},
+    };
+    const offlineHybrid = new HybridVisionEngine({
+      corners,
+      neural: { runner: failingRunner },
+    });
+    await offlineHybrid.init();
+    await offlineHybrid.startNeuralInit();
+    expect(offlineHybrid.isReady()).toBe(true);
+    expect(offlineHybrid.isNeuralReady()).toBe(false);
+    expect(offlineHybrid.getNeuralError()).toMatch(/Offline simulated/);
+    offlineHybrid.setReferenceFrameLike(frame, STARTING_FEN);
+    const offlineObs = await offlineHybrid.processFrameLike(frame, ctx);
+    expect(offlineObs.diffScores).toHaveLength(64);
+    await offlineHybrid.dispose();
+  });
+
+  it('HybridVisionEngine forces fresh MobileNetV4 inference immediately after a hand clears or a move occurs without waiting for heartbeat', async () => {
+    const corners: BoardCorners = [
+      [0.1, 0.1],
+      [0.9, 0.1],
+      [0.9, 0.9],
+      [0.1, 0.9],
+    ];
+    const startFrame = renderSyntheticBoardImage({
+      fen: STARTING_FEN,
+      width: 256,
+      height: 256,
+      boardMargin: 0.1,
+    });
+    const handFrame = renderSyntheticBoardImage({
+      fen: STARTING_FEN,
+      width: 256,
+      height: 256,
+      boardMargin: 0.1,
+      handRect: { x0: 0.25, y0: 0.25, x1: 0.8, y1: 0.8 },
+    });
+    const e4Fen = 'rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1';
+    const e4Frame = renderSyntheticBoardImage({
+      fen: e4Fen,
+      width: 256,
+      height: 256,
+      boardMargin: 0.1,
+    });
+
+    let currentTrueFen = STARTING_FEN;
+    let neuralRunCalls = 0;
+    const runner: NeuralInferenceRunner = {
+      init: async () => ({ threaded: true }),
+      run: async () => {
+        neuralRunCalls++;
+        const probs = fenToSyntheticProbs(currentTrueFen, 0.04);
+        const flat = new Float32Array(64 * 13);
+        for (let sq = 0; sq < 64; sq++) {
+          for (let c = 0; c < 13; c++) flat[sq * 13 + c] = probs[sq][c];
+        }
+        return [flat];
+      },
+      dispose: () => {},
+    };
+
+    const hybrid = new HybridVisionEngine({
+      corners,
+      orientation: 'white',
+      neural: { runner },
+    });
+    await hybrid.init();
+    await hybrid.startNeuralInit();
+    hybrid.setReferenceFrameLike(startFrame, STARTING_FEN);
+
+    const baseCtx: VisionFrameContext = {
+      timestamp: 1000,
+      fen: STARTING_FEN,
+      playerColor: 'w',
+      corners,
+    };
+
+    // Frame 1 (initial still): neural runs once
+    await hybrid.processFrameLike(startFrame, { ...baseCtx, timestamp: 1000 });
+    expect(neuralRunCalls).toBe(1);
+
+    // Frame 2 (unchanged static 100ms later): WakeOnMotion skips neural inference
+    await hybrid.processFrameLike(startFrame, { ...baseCtx, timestamp: 1100 });
+    expect(neuralRunCalls).toBe(1);
+
+    // Frame 3 (hand sweeps over board): neural is NOT run, dirty flag is armed
+    const handObs = await hybrid.processFrameLike(handFrame, { ...baseCtx, timestamp: 1200 });
+    expect(handObs.isHandPresent).toBe(true);
+    expect(neuralRunCalls).toBe(1);
+
+    // Frame 4 (hand clears 100ms later, still board on e4 — well before 2000ms heartbeat):
+    // Classical sees still frame after hand clears on Frame 5; neural MUST refresh immediately with e4 probs!
+    currentTrueFen = e4Fen;
+    await hybrid.processFrameLike(e4Frame, { ...baseCtx, timestamp: 1300 });
+    const settledObs = await hybrid.processFrameLike(e4Frame, { ...baseCtx, timestamp: 1400 });
+    expect(settledObs.isHandPresent).toBe(false);
+    expect(neuralRunCalls).toBeGreaterThanOrEqual(2);
+    // Verify e4 square (index 36) reflects fresh wP probability, not stale Empty from startFrame
+    const e4Idx = squareToIndex('e4');
+    expect(settledObs.probs?.[e4Idx]?.[PieceClassIndex.wP] ?? 0).toBeGreaterThan(0.8);
+
+    await hybrid.dispose();
   });
 });

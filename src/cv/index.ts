@@ -105,6 +105,8 @@ export {
   computeFrameFingerprint,
   computeFingerprintDiff,
   computeMeanCornerShift,
+  computeObservationSquareChangeScores,
+  hasObservationBoardChange,
   refineBoardCornersLocally,
   compareVlmPlacementWithGame,
   shouldTriggerPeriodicVlmSync,
@@ -137,14 +139,24 @@ export {
   type VlmSyncComparison,
   type PeriodicVlmGateInput,
 } from './vlmCalibration.ts';
+export {
+  HybridVisionEngine,
+  type HybridVisionEngineOptions,
+} from './hybridVisionEngine.ts';
 
 import type { BoardVisionEngine, VisionEngineMode } from '../types/index.ts';
 import { ClassicalDiffEngine, type ClassicalDiffEngineOptions } from './classicalDiffEngine.ts';
+import { HybridVisionEngine, type HybridVisionEngineOptions } from './hybridVisionEngine.ts';
 import { NeuralWasmEngine, type NeuralWasmEngineOptions } from './neuralWasmEngine.ts';
 import { RemotePythonEngine, type RemotePythonEngineOptions } from './remotePythonEngine.ts';
 import { SimulatedCameraEngine, type SimulatedEngineOptions } from './simulatedEngine.ts';
 
-export type VisionEngineId = 'classical-diff' | 'neural-wasm' | 'remote-python' | 'simulated';
+export type VisionEngineId =
+  | 'hybrid-neural'
+  | 'classical-diff'
+  | 'neural-wasm'
+  | 'remote-python'
+  | 'simulated';
 
 export interface VisionEngineDescriptor {
   id: VisionEngineId;
@@ -159,24 +171,35 @@ export interface VisionEngineDescriptor {
 
 export const VISION_ENGINE_CATALOG: readonly VisionEngineDescriptor[] = [
   {
-    id: 'classical-diff',
-    name: 'Classical Diff (Zero Download)',
-    shortName: 'Classical Diff',
+    id: 'hybrid-neural',
+    name: 'Hybrid (MobileNetV4 v5 + Classical Diff)',
+    shortName: 'Hybrid Neural + Diff',
     description:
-      '0 MB on-device 4-corner perspective warp + illumination-normalized color & Sobel edge diff.',
-    mode: 'diff',
-    downloadLabel: '0 MB (Instant)',
+      'Default fused engine: runs Classical Diff (~3ms) and MobileNetV4-320 v5 LiteRT together to veto false reads, heal lighting drift, and escalate disagreements to Hydrogen.',
+    mode: 'hybrid',
+    downloadLabel: '21.8 MB (Default · Cached)',
     requiresCamera: true,
     requiresServer: false,
   },
   {
     id: 'neural-wasm',
-    name: 'Browser Neural (MobileNetV4 LiteRT)',
-    shortName: 'Browser Neural',
+    name: 'Browser Neural Only (MobileNetV4 v5 LiteRT)',
+    shortName: 'Neural Only',
     description:
-      'On-device MobileNetV4-320 FP16 square-query model via LiteRT.js WASM with auto-corner IRLS and Wake-on-Motion.',
+      'Pure on-device MobileNetV4-320 v5 FP16 square-query model via LiteRT.js WASM without Classical Diff fusion.',
     mode: 'probabilistic',
     downloadLabel: '21.8 MB (Cached)',
+    requiresCamera: true,
+    requiresServer: false,
+  },
+  {
+    id: 'classical-diff',
+    name: 'Classical Diff Only (Zero Download)',
+    shortName: 'Classical Diff',
+    description:
+      '0 MB on-device 4-corner perspective warp + illumination-normalized color & Sobel edge diff.',
+    mode: 'diff',
+    downloadLabel: '0 MB (Instant)',
     requiresCamera: true,
     requiresServer: false,
   },
@@ -205,6 +228,7 @@ export const VISION_ENGINE_CATALOG: readonly VisionEngineDescriptor[] = [
 ] as const;
 
 export interface CreateVisionEngineOptionsMap {
+  'hybrid-neural'?: HybridVisionEngineOptions;
   'classical-diff'?: ClassicalDiffEngineOptions;
   'neural-wasm'?: NeuralWasmEngineOptions;
   'remote-python'?: RemotePythonEngineOptions;
@@ -212,13 +236,15 @@ export interface CreateVisionEngineOptionsMap {
 }
 
 /**
- * Factory helper to instantiate any of the 4 pluggable BoardVisionEngine implementations by ID.
+ * Factory helper to instantiate any of the pluggable BoardVisionEngine implementations by ID.
  */
 export function createVisionEngine<K extends VisionEngineId>(
   id: K,
   options?: CreateVisionEngineOptionsMap[K]
 ): BoardVisionEngine {
   switch (id) {
+    case 'hybrid-neural':
+      return new HybridVisionEngine(options as HybridVisionEngineOptions | undefined);
     case 'classical-diff':
       return new ClassicalDiffEngine(options as ClassicalDiffEngineOptions | undefined);
     case 'neural-wasm':

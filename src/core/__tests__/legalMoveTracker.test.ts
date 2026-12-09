@@ -647,4 +647,89 @@ describe('LegalMoveTracker — Classical Diff-Map (64-square) mode', () => {
     expect(res.kind).not.toBe('MATCH_EXPECTED_AND_PLAYER_MOVE');
     expect(res.kind).toBe('MISMATCH');
   });
+
+  it('fuses MobileNetV4 probs + Classical Diff scores in hybrid mode (vetoes hallucinations & shadow diffs, escalates disagreements)', () => {
+    const e4 = resolveUciMove(STARTING_FEN, 'e2e4')!;
+    const tracker = new LegalMoveTracker(STARTING_FEN, { stabilityMs: 300 });
+
+    const makeHybridObs = (
+      timestamp: number,
+      probs: ReturnType<typeof probsFromFen>,
+      diffScores: ReturnType<typeof diffMapForSquares>
+    ) => ({
+      timestamp,
+      isHandPresent: false,
+      motionScore: 0.01,
+      probs,
+      diffScores,
+      confidence: 0.94,
+      latencyMs: 12,
+      engineId: 'hybrid-neural',
+    });
+
+    // 1. Both agree on e2e4 -> MOVE_CANDIDATE
+    const bothAgree = tracker.evaluateFrame(
+      makeHybridObs(100, probsFromFen(e4.fenAfter), diffMapForSquares({ e2: 0.9, e4: 0.88 }))
+    );
+    expect(bothAgree.kind).toBe('MOVE_CANDIDATE');
+    expect(bothAgree.bestCandidate?.move.uci).toBe('e2e4');
+
+    // 2. Neural hallucinates e2e4 on physically untouched board (all diffs ~0) -> VETOED (STAY)!
+    tracker.resetStability();
+    const neuralHallucination = tracker.evaluateFrame(
+      makeHybridObs(200, probsFromFen(e4.fenAfter), diffMapForSquares({}))
+    );
+    expect(neuralHallucination.kind).toBe('STAY');
+
+    // 3. Classical Diff sees lighting/shadow false move on e2/e4 while Neural is confident board unchanged -> VETOED (STAY)!
+    tracker.resetStability();
+    const shadowFalseDiff = tracker.evaluateFrame(
+      makeHybridObs(300, probsFromFen(STARTING_FEN), diffMapForSquares({ e2: 0.72, e4: 0.7 }))
+    );
+    expect(shadowFalseDiff.kind).toBe('STAY');
+
+    // 4. Genuine disagreement (Neural says e2e4, Diff says d2d4) -> AMBIGUOUS (escalates to Hydrogen)
+    tracker.resetStability();
+    const disagreement = tracker.evaluateFrame(
+      makeHybridObs(400, probsFromFen(e4.fenAfter), diffMapForSquares({ d2: 0.9, d4: 0.88 }))
+    );
+    expect(disagreement.kind).toBe('AMBIGUOUS');
+
+    // 5. Subtle dark-on-dark pixel change (0.22, below diff-only threshold) + confident Neural e2e4 -> accepted!
+    tracker.resetStability();
+    const subtlePhysicalMove = tracker.evaluateFrame(
+      makeHybridObs(500, probsFromFen(e4.fenAfter), diffMapForSquares({ e2: 0.24, e4: 0.22 }))
+    );
+    expect(subtlePhysicalMove.kind).toBe('MOVE_CANDIDATE');
+    expect(subtlePhysicalMove.bestCandidate?.move.uci).toBe('e2e4');
+
+    // 6. Opponent verification hybrid: Neural confirms MATCH_EXPECTED with zero physical diff -> vetoed (MATCH_PREV)
+    const e5 = resolveUciMove(e4.fenAfter, 'e7e5')!;
+    tracker.setFen(e4.fenAfter);
+    const phantomOppConfirm = tracker.verifyOpponentMove(
+      makeHybridObs(600, probsFromFen(e5.fenAfter), diffMapForSquares({})),
+      e4.fenAfter,
+      e5,
+      e5.fenAfter
+    );
+    expect(phantomOppConfirm.kind).toBe('MATCH_PREV');
+
+    // 7. Opponent verification hybrid: Neural confirms MATCH_EXPECTED with real physical diff -> MATCH_EXPECTED
+    const validOppConfirm = tracker.verifyOpponentMove(
+      makeHybridObs(700, probsFromFen(e5.fenAfter), diffMapForSquares({ e7: 0.25, e5: 0.22 })),
+      e4.fenAfter,
+      e5,
+      e5.fenAfter
+    );
+    expect(validOppConfirm.kind).toBe('MATCH_EXPECTED');
+
+    // 8. Opponent verification hybrid: mild lighting jitter (< 0.35) while Neural still sees pre-move board -> MATCH_PREV (not false MISMATCH)
+    const mildLightingJitter = tracker.verifyOpponentMove(
+      makeHybridObs(800, probsFromFen(e4.fenAfter), diffMapForSquares({ a4: 0.24, b4: 0.22 })),
+      e4.fenAfter,
+      e5,
+      e5.fenAfter
+    );
+    expect(mildLightingJitter.kind).toBe('MATCH_PREV');
+  });
 });

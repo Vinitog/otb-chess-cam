@@ -17,6 +17,7 @@ import {
   type Point2D,
 } from '../cv/homography.ts';
 import { ClassicalDiffEngine } from '../cv/classicalDiffEngine.ts';
+import { HybridVisionEngine } from '../cv/hybridVisionEngine.ts';
 import { NeuralWasmEngine } from '../cv/neuralWasmEngine.ts';
 import { RemotePythonEngine } from '../cv/remotePythonEngine.ts';
 import { fenToBoardClasses, STARTING_FEN } from '../core/legalMoveTracker.ts';
@@ -844,7 +845,11 @@ export function syncEngineOrientationAndCorners(
     return;
   }
 
-  if (engine instanceof ClassicalDiffEngine || engine instanceof NeuralWasmEngine) {
+  if (
+    engine instanceof HybridVisionEngine ||
+    engine instanceof ClassicalDiffEngine ||
+    engine instanceof NeuralWasmEngine
+  ) {
     engine.setOrientation(boardOrientation);
   }
 

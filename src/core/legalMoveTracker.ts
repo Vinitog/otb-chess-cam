@@ -489,10 +489,19 @@ export class LegalMoveTracker {
 
     let raw: Omit<FrameEvaluation, 'isStable' | 'stableDurationMs'>;
 
-    if (observation.probs && observation.probs.length === 64) {
-      raw = this.evaluateProbabilistic(observation.probs);
-    } else if (observation.diffScores && observation.diffScores.length === 64) {
-      raw = this.evaluateDiff(observation.diffScores, observation.perspectiveBleedDir ?? null);
+    const hasProbs = Boolean(observation.probs && observation.probs.length === 64);
+    const hasDiff = Boolean(observation.diffScores && observation.diffScores.length === 64);
+
+    if (hasProbs && hasDiff) {
+      raw = this.evaluateHybrid(
+        observation.probs!,
+        observation.diffScores!,
+        observation.perspectiveBleedDir ?? null
+      );
+    } else if (hasProbs) {
+      raw = this.evaluateProbabilistic(observation.probs!);
+    } else if (hasDiff) {
+      raw = this.evaluateDiff(observation.diffScores!, observation.perspectiveBleedDir ?? null);
     } else {
       this.activeHypothesisKey = null;
       this.hypothesisStartedAtMs = null;
@@ -546,16 +555,28 @@ export class LegalMoveTracker {
     }
 
     let raw: Omit<OpponentVerificationEvaluation, 'stableDurationMs'>;
-    if (observation.probs && observation.probs.length === 64) {
+    const hasProbs = Boolean(observation.probs && observation.probs.length === 64);
+    const hasDiff = Boolean(observation.diffScores && observation.diffScores.length === 64);
+
+    if (hasProbs && hasDiff) {
+      raw = this.verifyOpponentHybrid(
+        observation.probs!,
+        observation.diffScores!,
+        prevFen,
+        expectedMove,
+        expectedFen,
+        observation.perspectiveBleedDir ?? null
+      );
+    } else if (hasProbs) {
       raw = this.verifyOpponentProbabilistic(
-        observation.probs,
+        observation.probs!,
         prevFen,
         expectedMove,
         expectedFen
       );
-    } else if (observation.diffScores && observation.diffScores.length === 64) {
+    } else if (hasDiff) {
       raw = this.verifyOpponentDiff(
-        observation.diffScores,
+        observation.diffScores!,
         prevFen,
         expectedMove,
         expectedFen,
@@ -580,6 +601,242 @@ export class LegalMoveTracker {
     return {
       ...raw,
       stableDurationMs,
+    };
+  }
+
+  private maxDiffOnSquares(diffScores: SquareChangeMap, squares: readonly SquareIndex[]): number {
+    let best = 0;
+    for (const idx of squares) {
+      const v = diffScores[idx] ?? 0;
+      if (v > best) best = v;
+    }
+    return best;
+  }
+
+  private maxDiffOverall(diffScores: SquareChangeMap): number {
+    let best = 0;
+    for (let i = 0; i < 64; i++) {
+      const v = diffScores[i] ?? 0;
+      if (v > best) best = v;
+    }
+    return best;
+  }
+
+  /**
+   * Fuse MobileNetV4 (64x13 probs) with Classical Diff (64-square physical change map):
+   * - Both agree -> high-confidence local move confirmation
+   * - Neural move on physically untouched board -> hallucination veto (STAY)
+   * - Diff move on neural-confirmed unchanged squares -> lighting/shadow veto (STAY)
+   * - Genuine disagreement between engines -> AMBIGUOUS (escalates cleanly to Hydrogen)
+   */
+  private evaluateHybrid(
+    probs: SquareProbabilities,
+    diffScores: SquareChangeMap,
+    perspectiveBleedDir: [number, number] | null
+  ): Omit<FrameEvaluation, 'isStable' | 'stableDurationMs'> {
+    const probRaw = this.evaluateProbabilistic(probs);
+    const diffRaw = this.evaluateDiff(diffScores, perspectiveBleedDir);
+    const overallMaxDiff = this.maxDiffOverall(diffScores);
+
+    // 1. Both engines agree on the exact same legal move
+    if (
+      probRaw.kind === 'MOVE_CANDIDATE' &&
+      diffRaw.kind === 'MOVE_CANDIDATE' &&
+      probRaw.bestCandidate &&
+      diffRaw.bestCandidate &&
+      probRaw.bestCandidate.move.uci === diffRaw.bestCandidate.move.uci
+    ) {
+      return probRaw;
+    }
+
+    // 2. Both engines agree on STAY, MISMATCH, or PARTIAL_CASTLE
+    if (
+      (probRaw.kind === 'STAY' && diffRaw.kind === 'STAY') ||
+      (probRaw.kind === 'MISMATCH' && diffRaw.kind === 'MISMATCH') ||
+      (probRaw.kind === 'PARTIAL_CASTLE' && diffRaw.kind === 'PARTIAL_CASTLE')
+    ) {
+      return probRaw;
+    }
+
+    // 3. Neural engine proposes a legal move
+    if (probRaw.kind === 'MOVE_CANDIDATE' && probRaw.bestCandidate) {
+      // Disagreement on two different legal moves -> never guess; escalate to Hydrogen
+      if (diffRaw.kind === 'MOVE_CANDIDATE') {
+        return {
+          kind: 'AMBIGUOUS',
+          mode: 'probabilistic',
+          bestCandidate: probRaw.bestCandidate,
+          secondBestCandidate: diffRaw.bestCandidate,
+          margin: 0,
+        };
+      }
+      const moveMaxDiff = this.maxDiffOnSquares(diffScores, probRaw.bestCandidate.move.changedSquares);
+      // Veto neural hallucination if zero physical pixels changed on the move's squares
+      if (moveMaxDiff < 0.18) {
+        return overallMaxDiff < 0.25
+          ? { kind: 'STAY', mode: 'probabilistic', margin: 0 }
+          : { kind: 'AMBIGUOUS', mode: 'probabilistic', margin: 0 };
+      }
+      // Physical change confirmed on the move's squares + confident neural piece read
+      return probRaw;
+    }
+
+    // 4. Classical Diff proposes a legal move while Neural says STAY / AMBIGUOUS / MISMATCH
+    if (diffRaw.kind === 'MOVE_CANDIDATE' && diffRaw.bestCandidate) {
+      const m = diffRaw.bestCandidate.move;
+      const fromIdx = squareToIndex(m.from);
+      const toIdx = squareToIndex(m.to);
+      const pFromOrig = probs[fromIdx]?.[this.baseClasses[fromIdx]] ?? 0;
+      const pToOrig = probs[toIdx]?.[this.baseClasses[toIdx]] ?? 0;
+
+      // Neural is highly confident BOTH squares still hold their original pieces -> lighting/shadow false diff
+      if (probRaw.kind === 'STAY' && pFromOrig >= 0.8 && pToOrig >= 0.8) {
+        return { kind: 'STAY', mode: 'probabilistic', margin: 0 };
+      }
+
+      // Neural agrees the piece clearly left `from` (e.g. non-Staunton set or oblique destination)
+      // and Diff nailed a unique non-promotion move cleanly -> accept Diff locally
+      if (pFromOrig < 0.35 && !m.promotion && diffRaw.margin >= 0.18) {
+        return diffRaw;
+      }
+
+      return {
+        kind: 'AMBIGUOUS',
+        mode: 'probabilistic',
+        bestCandidate: diffRaw.bestCandidate,
+        margin: 0,
+      };
+    }
+
+    // 5. Static-board veto: if literally no pixels moved since verified reference,
+    //    suppress static neural MISMATCH / AMBIGUOUS false alarms
+    if (
+      (probRaw.kind === 'MISMATCH' || probRaw.kind === 'AMBIGUOUS') &&
+      diffRaw.kind === 'STAY' &&
+      overallMaxDiff < 0.18
+    ) {
+      return { kind: 'STAY', mode: 'probabilistic', margin: 0 };
+    }
+
+    // 6. Partial castling detected by either engine with real physical movement
+    if (probRaw.kind === 'PARTIAL_CASTLE' && overallMaxDiff >= 0.18) {
+      return probRaw;
+    }
+    if (diffRaw.kind === 'PARTIAL_CASTLE' && probRaw.kind !== 'STAY') {
+      return diffRaw;
+    }
+
+    // 7. Physical change exists but engines don't agree -> AMBIGUOUS for Hydrogen rescue
+    if (overallMaxDiff >= 0.28) {
+      return {
+        kind: 'AMBIGUOUS',
+        mode: 'probabilistic',
+        mismatch: probRaw.mismatch ?? diffRaw.mismatch,
+        margin: 0,
+      };
+    }
+
+    return probRaw;
+  }
+
+  /**
+   * Hybrid opponent-move verification fusing MobileNetV4 (probs) + Classical Diff (diffScores).
+   */
+  private verifyOpponentHybrid(
+    probs: SquareProbabilities,
+    diffScores: SquareChangeMap,
+    prevFen: string,
+    expectedMove: MoveDetail,
+    expectedFen: string,
+    perspectiveBleedDir: [number, number] | null
+  ): Omit<OpponentVerificationEvaluation, 'stableDurationMs'> {
+    const probRaw = this.verifyOpponentProbabilistic(probs, prevFen, expectedMove, expectedFen);
+    const diffRaw = this.verifyOpponentDiff(
+      diffScores,
+      prevFen,
+      expectedMove,
+      expectedFen,
+      perspectiveBleedDir
+    );
+    const overallMaxDiff = this.maxDiffOverall(diffScores);
+    const oppMaxDiff = this.maxDiffOnSquares(diffScores, expectedMove.changedSquares);
+
+    // 1. Exact agreement between both engines
+    if (
+      probRaw.kind === diffRaw.kind &&
+      (probRaw.kind !== 'MATCH_EXPECTED_AND_PLAYER_MOVE' ||
+        probRaw.playerReplyCandidate?.move.uci === diffRaw.playerReplyCandidate?.move.uci)
+    ) {
+      return probRaw;
+    }
+
+    // 2. Neural confirms opponent move: require physical movement on opponent's squares
+    if (probRaw.kind === 'MATCH_EXPECTED') {
+      if (oppMaxDiff < 0.15) {
+        return { kind: 'MATCH_PREV', mode: 'probabilistic', confidence: 0 };
+      }
+      return probRaw;
+    }
+
+    // 3. Neural detects combo (opponent move + player reply): require physical diff on both
+    if (probRaw.kind === 'MATCH_EXPECTED_AND_PLAYER_MOVE' && probRaw.playerReplyCandidate) {
+      const replyFromIdx = squareToIndex(probRaw.playerReplyCandidate.move.from);
+      const replyFromDiff = diffScores[replyFromIdx] ?? 0;
+      if (oppMaxDiff >= 0.15 && replyFromDiff >= 0.18) {
+        return probRaw;
+      }
+      // If opponent's squares moved but reply's origin square didn't, safely confirm ONLY opponent move
+      if (oppMaxDiff >= 0.15) {
+        return { kind: 'MATCH_EXPECTED', mode: 'probabilistic', confidence: probRaw.confidence };
+      }
+      return { kind: 'MATCH_PREV', mode: 'probabilistic', confidence: 0 };
+    }
+
+    // 4. Diff confirms opponent move cleanly while Neural is uncertain/noisy:
+    //    accept if Neural agrees the opponent's origin square emptied
+    if (diffRaw.kind === 'MATCH_EXPECTED') {
+      const prevClasses = fenToBoardClasses(prevFen);
+      const oppFromIdx = squareToIndex(expectedMove.from);
+      const pFromStillPrev = probs[oppFromIdx]?.[prevClasses[oppFromIdx]] ?? 0;
+      if (pFromStillPrev < 0.45) {
+        return diffRaw;
+      }
+      return { kind: 'NO_DATA', mode: 'probabilistic', confidence: 0 };
+    }
+
+    // 5. Partial castle from either engine when physical movement occurred
+    if (probRaw.kind === 'PARTIAL_CASTLE' && overallMaxDiff >= 0.18) {
+      return probRaw;
+    }
+    if (diffRaw.kind === 'PARTIAL_CASTLE' && probRaw.kind !== 'MATCH_PREV') {
+      return diffRaw;
+    }
+
+    // 6. Suppress false neural MISMATCH if literally nothing moved on the board yet
+    if (probRaw.kind === 'MISMATCH' && diffRaw.kind === 'MATCH_PREV' && overallMaxDiff < 0.18) {
+      return { kind: 'MATCH_PREV', mode: 'probabilistic', confidence: 0 };
+    }
+
+    // 7. Neural still sees the pre-move board (MATCH_PREV):
+    //    only raise MISMATCH if a strong physical diff (>= 0.35) contradicts it;
+    //    mild lighting jitter (< 0.35) stays MATCH_PREV instead of triggering false MISMATCH_RECOVERY.
+    if (probRaw.kind === 'MATCH_PREV') {
+      if (overallMaxDiff >= 0.35) {
+        return {
+          kind: 'MISMATCH',
+          mode: 'probabilistic',
+          confidence: 0,
+          mismatch: diffRaw.mismatch,
+        };
+      }
+      return probRaw;
+    }
+
+    return {
+      kind: 'MISMATCH',
+      mode: 'probabilistic',
+      confidence: 0,
+      mismatch: probRaw.mismatch ?? diffRaw.mismatch,
     };
   }
 

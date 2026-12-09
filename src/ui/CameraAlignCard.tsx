@@ -191,7 +191,7 @@ export function CameraAlignCard({
         <button
           type="button"
           className="btn btn-secondary btn-sm"
-          onClick={() => void controller.selectVisionEngine('classical-diff')}
+          onClick={() => void controller.selectVisionEngine('hybrid-neural')}
         >
           Use Camera
         </button>
@@ -249,6 +249,14 @@ export function CameraAlignCard({
     void controller.setCameraZoom(Number((z.value + delta * step).toFixed(2)));
   };
 
+  const showNeuralStatus =
+    (controller.engineId === 'hybrid-neural' || controller.engineId === 'neural-wasm') &&
+    (controller.neuralProgress.stage === 'checking-cache' ||
+      controller.neuralProgress.stage === 'downloading' ||
+      controller.neuralProgress.stage === 'loading-wasm' ||
+      controller.neuralProgress.stage === 'compiling' ||
+      controller.neuralProgress.stage === 'error');
+
   return (
     <section className="panel flow-card stack-sm">
       <div className="panel-header">
@@ -282,6 +290,37 @@ export function CameraAlignCard({
           )}
         </div>
       </div>
+
+      {showNeuralStatus && (
+        <div className="subcard stack-xs">
+          <div className="progress-meta-row">
+            <span className="muted-sm">
+              {controller.neuralProgress.stage === 'error'
+                ? `MobileNetV4 v5 offline (${controller.neuralProgress.message}) — Classical Diff active`
+                : controller.neuralProgress.message}
+            </span>
+            {controller.neuralProgress.stage === 'error' ? (
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => void controller.retryNeuralDownload()}
+              >
+                <RefreshCw size={12} /> Retry
+              </button>
+            ) : (
+              <span className="mono-sm">{Math.round(controller.neuralProgress.percent)}%</span>
+            )}
+          </div>
+          {controller.neuralProgress.stage !== 'error' && (
+            <div className="progress-track">
+              <div
+                className="progress-fill fill-emerald"
+                style={{ width: `${Math.min(100, controller.neuralProgress.percent)}%` }}
+              />
+            </div>
+          )}
+        </div>
+      )}
 
       {controller.cameraError && (
         <div className="inline-alert alert-rose">{controller.cameraError}</div>

@@ -819,6 +819,13 @@ describe('Maia3PlatformAdapter lifecycle', () => {
 
     await adapter.disconnect();
   });
+
+  it('defaults to Maia-3 23M model tier with heuristic fallback disabled', () => {
+    const adapter = new Maia3PlatformAdapter();
+    expect(adapter.getLoadProgress().modelTier).toBe('23m');
+    expect(adapter.getLoadProgress().totalBytes).toBe(MAIA3_MODELS['23m'].approxBytes);
+    expect(adapter.isUsingFallback()).toBe(false);
+  });
 });
 
 describe('iOS Safari WebAssembly.Memory clamp', () => {

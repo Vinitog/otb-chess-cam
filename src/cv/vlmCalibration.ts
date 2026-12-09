@@ -1,6 +1,7 @@
 import {
   PIECE_CLASSES,
   type BoardCorners,
+  type BoardObservation,
   type BoardOrientation,
   type MoveDetail,
   type NormalizedPoint,
@@ -809,6 +810,66 @@ export function verifyVlmMoveAgainstLocalDiff(
   }
 
   return { supported: true, fromDiff, toDiff, toBleedDiff, reason: 'supported' };
+}
+
+/**
+ * Compute per-square change/disagreement scores in [0, 1] for ANY vision engine:
+ * - For diff-based / hybrid engines (`ClassicalDiffEngine`, `HybridVisionEngine`), returns `obs.diffScores` directly.
+ * - For probabilistic neural engines (`NeuralWasmEngine` / MobileNetV4), computes
+ *   `1 - P(expectedClass)` on each square against `referenceFen`.
+ */
+export function computeObservationSquareChangeScores(
+  obs: Pick<BoardObservation, 'diffScores' | 'probs'> | null | undefined,
+  referenceFen: string | null | undefined
+): readonly number[] | null {
+  if (!obs) return null;
+  if (obs.diffScores && obs.diffScores.length === 64) {
+    return obs.diffScores;
+  }
+  if (obs.probs && obs.probs.length === 64 && referenceFen) {
+    try {
+      const expectedClasses = fenToBoardClasses(referenceFen);
+      const scores = new Array<number>(64);
+      for (let i = 0; i < 64; i++) {
+        const expectedClass = expectedClasses[i];
+        const row = obs.probs[i];
+        const pExpected = row ? (row[expectedClass] ?? 0) : 1;
+        scores[i] = clamp01(1 - pExpected);
+      }
+      return scores;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+/**
+ * Decide whether an observation shows a meaningful physical board change relative to
+ * `referenceFen` (works for diff-based, hybrid, and neural probabilistic engines).
+ */
+export function hasObservationBoardChange(
+  obs: Pick<BoardObservation, 'diffScores' | 'probs'> | null | undefined,
+  referenceFen: string | null | undefined
+): boolean {
+  if (!obs) return false;
+  if (obs.diffScores && obs.diffScores.length === 64) {
+    return hasMeaningfulBoardChange(obs.diffScores);
+  }
+
+  const probScores = computeObservationSquareChangeScores(obs, referenceFen);
+  if (!probScores) return false;
+
+  let maxDisagree = 0;
+  let moderateCount = 0;
+  for (let i = 0; i < 64; i++) {
+    const v = probScores[i] ?? 0;
+    if (v > maxDisagree) maxDisagree = v;
+    if (v >= 0.35) moderateCount++;
+  }
+  // Require either strong disagreement on >=1 square or paired disagreement on >=2 squares
+  // so mild single-square neural uncertainty does not spuriously trigger cloud escalation.
+  return maxDisagree >= 0.65 || (maxDisagree >= 0.45 && moderateCount >= 2);
 }
 
 export interface AutoEscalationGateInput {

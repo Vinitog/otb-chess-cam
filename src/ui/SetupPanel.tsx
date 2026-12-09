@@ -271,36 +271,27 @@ export function SetupPanel({ controller, defaultOpen = true }: SetupPanelProps) 
                     />
                   </div>
 
-                  {/* Model Tier + Preload */}
+                  {/* Maia-3 23M Status & Progress */}
                   <div className="field-group">
-                    <span className="field-label">Maia-3 Model Tier</span>
-                    <div className="chip-row">
-                      {(['5m', '23m'] as const).map((tier) => {
-                        const spec = MAIA3_MODELS[tier];
-                        return (
-                          <button
-                            key={tier}
-                            type="button"
-                            className={`chip-btn ${
-                              controller.maiaSettings.modelTier === tier ? 'active' : ''
-                            }`}
-                            onClick={() => controller.updateMaiaSettings({ modelTier: tier })}
-                          >
-                            {tier.toUpperCase()} ({(spec.approxBytes / 1_048_576).toFixed(1)} MB)
-                          </button>
-                        );
-                      })}
-                      <button
-                        type="button"
-                        className="btn btn-secondary btn-sm"
-                        onClick={() => void controller.preloadMaiaModel()}
-                        disabled={
-                          controller.maiaLoadProgress.status === 'downloading' ||
-                          controller.maiaLoadProgress.status === 'initializing'
-                        }
-                      >
-                        <Download size={14} /> Preload
-                      </button>
+                    <div className="row-between">
+                      <span className="field-label">
+                        Maia-3 23M Engine ({(MAIA3_MODELS['23m'].approxBytes / 1_048_576).toFixed(1)}{' '}
+                        MB)
+                      </span>
+                      {controller.maiaLoadProgress.status !== 'ready' && (
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          onClick={() => void controller.preloadMaiaModel()}
+                          disabled={
+                            controller.maiaLoadProgress.status === 'downloading' ||
+                            controller.maiaLoadProgress.status === 'initializing'
+                          }
+                        >
+                          <Download size={14} />{' '}
+                          {controller.maiaLoadProgress.status === 'error' ? 'Retry' : 'Download'}
+                        </button>
+                      )}
                     </div>
 
                     <div className="progress-meta-row">
@@ -310,7 +301,6 @@ export function SetupPanel({ controller, defaultOpen = true }: SetupPanelProps) 
                         {controller.maiaLoadProgress.provider
                           ? ` · ${controller.maiaLoadProgress.provider.toUpperCase()}`
                           : ''}
-                        {controller.maiaUsingFallback ? ' · Offline Heuristic Active' : ''}
                       </span>
                       <span className="mono-sm">
                         {Math.round(controller.maiaLoadProgress.percent)}%
@@ -323,23 +313,6 @@ export function SetupPanel({ controller, defaultOpen = true }: SetupPanelProps) 
                       />
                     </div>
                   </div>
-
-                  {/* Offline Fallback Toggle */}
-                  <label className="toggle-row">
-                    <span>
-                      <strong>Offline Heuristic Fallback</strong>
-                      <small>Keep practicing instantly if ONNX weights cannot download</small>
-                    </span>
-                    <input
-                      type="checkbox"
-                      checked={controller.maiaSettings.allowHeuristicFallback}
-                      onChange={(e) =>
-                        controller.updateMaiaSettings({
-                          allowHeuristicFallback: e.target.checked,
-                        })
-                      }
-                    />
-                  </label>
 
                   {/* Color & Time Control */}
                   <div className="two-col">
@@ -710,17 +683,29 @@ export function SetupPanel({ controller, defaultOpen = true }: SetupPanelProps) 
                 <div className="inline-alert alert-rose">{controller.engineError}</div>
               )}
 
-              {controller.engineId === 'neural-wasm' && (
+              {(controller.engineId === 'hybrid-neural' ||
+                controller.engineId === 'neural-wasm') && (
                 <div className="subcard stack-xs">
                   <div className="row-between">
-                    <strong>MobileNetV4-320 LiteRT WASM</strong>
-                    <button
-                      type="button"
-                      className="btn btn-ghost btn-sm"
-                      onClick={() => void controller.clearNeuralCache()}
-                    >
-                      <Trash2 size={13} /> Clear Cache
-                    </button>
+                    <strong>MobileNetV4-320 v5 LiteRT WASM</strong>
+                    <div className="btn-row">
+                      {controller.neuralProgress.stage === 'error' && (
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          onClick={() => void controller.retryNeuralDownload()}
+                        >
+                          <Download size={13} /> Retry
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        onClick={() => void controller.clearNeuralCache()}
+                      >
+                        <Trash2 size={13} /> Clear Cache
+                      </button>
+                    </div>
                   </div>
                   <div className="progress-meta-row">
                     <span className="muted-sm">{controller.neuralProgress.message}</span>

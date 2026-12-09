@@ -89,7 +89,7 @@ export interface Maia3AdapterConfig {
   maiaElo?: number;
   /** Assumed human opponent Elo for conditioning (600..2600). Default: 1500. */
   playerElo?: number;
-  /** Model tier: '5m' (10.8 MB fast/mobile) or '23m' (45.8 MB high-accuracy). Default: '5m'. */
+  /** Model tier: '23m' (45.8 MB high-accuracy, default) or '5m' (10.8 MB). Default: '23m'. */
   modelTier?: Maia3ModelTier;
   /** Optional custom ONNX model URL override. */
   modelUrl?: string;
@@ -203,7 +203,7 @@ export class Maia3PlatformAdapter implements PlatformAdapter {
   constructor(config: Maia3AdapterConfig = {}) {
     this.maiaElo = clampMaia3Elo(config.maiaElo ?? 1500);
     this.playerElo = clampMaia3Elo(config.playerElo ?? 1500);
-    this.modelTier = config.modelTier ?? '5m';
+    this.modelTier = config.modelTier ?? '23m';
     this.modelUrl = config.modelUrl;
     this.temperature = Math.max(0, config.temperature ?? 0.0);
     this.topP = config.topP ?? 0.95;

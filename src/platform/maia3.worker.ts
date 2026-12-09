@@ -432,7 +432,7 @@ function postToMain(msg: Maia3WorkerResponse): void {
 }
 
 async function handleInit(req: Extract<Maia3WorkerRequest, { type: 'init' }>): Promise<void> {
-  const spec = MAIA3_MODELS[req.modelTier] ?? MAIA3_MODELS['5m'];
+  const spec = MAIA3_MODELS[req.modelTier] ?? MAIA3_MODELS['23m'];
   const candidateUrls = req.modelUrl
     ? [req.modelUrl]
     : [spec.url, ...spec.fallbackUrls];

@@ -7,11 +7,13 @@ import {
   computeFingerprintDiff,
   computeFrameFingerprint,
   computeMeanCornerShift,
+  computeObservationSquareChangeScores,
   computeUprightPanelRotationDeg,
   estimateUsageCostUsd,
   extractDisambiguationChangedSquares,
   extractTopChangedSquares,
   hasMeaningfulBoardChange,
+  hasObservationBoardChange,
   isValidFenPlacement,
   refineBoardCornersLocally,
   requestVisionProxy,
@@ -20,6 +22,7 @@ import {
   summarizeShadowComparisons,
   verifyVlmMoveAgainstLocalDiff,
 } from '../vlmCalibration.ts';
+import { fenToSyntheticProbs } from '../simulatedEngine.ts';
 import { renderSyntheticChessboardFrame } from '../../ui/cameraUtils.ts';
 import { resolveUciMove, squareToIndex, STARTING_FEN } from '../../core/legalMoveTracker.ts';
 import type { BoardCorners } from '../../types/index.ts';
@@ -506,5 +509,25 @@ describe('VLM Calibration & Sync Client', () => {
     halfCastle[squareToIndex('h1')] = 0.58;
     halfCastle[squareToIndex('f1')] = 0.54;
     expect(verifyVlmMoveAgainstLocalDiff(ooo, halfCastle, null).supported).toBe(true);
+  });
+
+  it('detects board changes and extracts changed squares from probabilistic neural observations (no diffScores)', () => {
+    const startProbs = fenToSyntheticProbs(STARTING_FEN, 0.04);
+    const e4 = resolveUciMove(STARTING_FEN, 'e2e4')!;
+    const e4Probs = fenToSyntheticProbs(e4.fenAfter, 0.04);
+
+    // Unchanged starting board -> no change
+    expect(hasObservationBoardChange({ probs: startProbs, diffScores: null }, STARTING_FEN)).toBe(
+      false
+    );
+
+    // After 1. e4 -> detects board change and flags e2 & e4 as top changed squares
+    const obsE4 = { probs: e4Probs, diffScores: null };
+    expect(hasObservationBoardChange(obsE4, STARTING_FEN)).toBe(true);
+    const scores = computeObservationSquareChangeScores(obsE4, STARTING_FEN);
+    expect(scores).toHaveLength(64);
+    const topChanged = extractTopChangedSquares(scores, 0.35, 6);
+    expect(topChanged).toContain('e2');
+    expect(topChanged).toContain('e4');
   });
 });

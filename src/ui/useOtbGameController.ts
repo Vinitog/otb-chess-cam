@@ -28,7 +28,6 @@ import {
 import {
   Maia3PlatformAdapter,
   type Maia3LoadProgress,
-  type Maia3ModelTier,
   type Maia3ScoredMove,
   type Maia3ValueEval,
 } from '../platform/maia3.ts';
@@ -43,6 +42,7 @@ import {
   ClassicalDiffEngine,
   DEFAULT_AI_VISION_SETTINGS,
   DEFAULT_REMOTE_WS_URL,
+  HybridVisionEngine,
   NeuralWasmEngine,
   RemotePythonEngine,
   SimulatedCameraEngine,
@@ -54,11 +54,12 @@ import {
   computeFingerprintDiff,
   computeFrameFingerprint,
   computeMeanCornerShift,
+  computeObservationSquareChangeScores,
   encodeBoardComparisonForVlm,
   encodeFrameForVlm,
   estimateBoardCorners,
   extractDisambiguationChangedSquares,
-  hasMeaningfulBoardChange,
+  hasObservationBoardChange,
   isConvexQuad,
   refineBoardCornersLocally,
   requestVisionProxy,
@@ -103,8 +104,6 @@ export type PlatformId = 'maia3' | 'lichess';
 export interface Maia3UiSettings {
   maiaElo: number;
   playerElo: number;
-  modelTier: Maia3ModelTier;
-  allowHeuristicFallback: boolean;
   temperature: number;
 }
 
@@ -244,7 +243,7 @@ export interface OtbGameController {
   maiaEval: Maia3ValueEval | null;
   maiaTopMoves: Maia3ScoredMove[];
   maiaUsingFallback: boolean;
-  preloadMaiaModel: (tier?: Maia3ModelTier) => Promise<void>;
+  preloadMaiaModel: () => Promise<void>;
 
   // Lichess specific
   lichessAuthenticated: boolean;
@@ -298,6 +297,7 @@ export interface OtbGameController {
   engineError: string | null;
   neuralProgress: NeuralDownloadProgress;
   clearNeuralCache: () => Promise<void>;
+  retryNeuralDownload: () => Promise<void>;
   remoteSettings: RemoteServerUiSettings;
   updateRemoteSettings: (patch: Partial<RemoteServerUiSettings>) => void;
   remoteHealth: RemoteHealthResponse | null;
@@ -382,8 +382,8 @@ export function useOtbGameController(): OtbGameController {
     maiaAdapterRef.current = new Maia3PlatformAdapter({
       maiaElo: 1500,
       playerElo: 1500,
-      modelTier: '5m',
-      allowHeuristicFallback: true,
+      modelTier: '23m',
+      allowHeuristicFallback: false,
     });
   }
 
@@ -392,12 +392,14 @@ export function useOtbGameController(): OtbGameController {
     lichessAdapterRef.current = new LichessPlatformAdapter();
   }
 
-  // Vision engine ref (defaults to 'classical-diff' so live camera tracking works immediately with 0 MB download)
+  // Vision engine ref (defaults to 'hybrid-neural': Classical Diff ready instantly + MobileNetV4 v5 auto-cached in background)
   const visionEngineRef = useRef<BoardVisionEngine | null>(null);
   if (!visionEngineRef.current) {
-    const classical = new ClassicalDiffEngine({ corners: DEFAULT_BOARD_CORNERS });
-    void classical.init();
-    visionEngineRef.current = classical;
+    const hybrid = new HybridVisionEngine({
+      corners: DEFAULT_BOARD_CORNERS,
+      orientation: 'white',
+    });
+    visionEngineRef.current = hybrid;
   }
 
   // Hidden offscreen video + canvas elements for camera frame capture
@@ -422,16 +424,14 @@ export function useOtbGameController(): OtbGameController {
   const [platformId, setPlatformIdState] = useState<PlatformId>('maia3');
   const platformIdRef = useRef<PlatformId>('maia3');
   const [platformConnected, setPlatformConnected] = useState<boolean>(false);
-  const [platformStatusText, setPlatformStatusText] = useState<string>('Maia-3 ready');
+  const [platformStatusText, setPlatformStatusText] = useState<string>('Maia-3 23M');
   const [platformError, setPlatformError] = useState<string | null>(null);
   const [isSeeking, setIsSeeking] = useState<boolean>(false);
 
-  // Maia-3 state
+  // Maia-3 state (locked to 23M ONNX model)
   const [maiaSettings, setMaiaSettings] = useState<Maia3UiSettings>({
     maiaElo: 1500,
     playerElo: 1500,
-    modelTier: '5m',
-    allowHeuristicFallback: true,
     temperature: 0.0,
   });
   const [maiaLoadProgress, setMaiaLoadProgress] = useState<Maia3LoadProgress>(() =>
@@ -464,9 +464,9 @@ export function useOtbGameController(): OtbGameController {
   const [wakeLockEnabled, setWakeLockEnabled] = useState<boolean>(true);
   const [wakeLockActive, setWakeLockActive] = useState<boolean>(false);
 
-  // Vision engine state
-  const [engineId, setEngineId] = useState<VisionEngineId>('classical-diff');
-  const engineIdRef = useRef<VisionEngineId>('classical-diff');
+  // Vision engine state (defaults to fused Hybrid: Classical Diff + MobileNetV4 v5 LiteRT WASM)
+  const [engineId, setEngineId] = useState<VisionEngineId>('hybrid-neural');
+  const engineIdRef = useRef<VisionEngineId>('hybrid-neural');
   const [engineReady, setEngineReady] = useState<boolean>(true);
   const [engineLoading, setEngineLoading] = useState<boolean>(false);
   const [engineError, setEngineError] = useState<string | null>(null);
@@ -494,7 +494,12 @@ export function useOtbGameController(): OtbGameController {
 
   const [corners, setCornersState] = useState<BoardCorners>(DEFAULT_BOARD_CORNERS);
   const cornersRef = useRef<BoardCorners>(DEFAULT_BOARD_CORNERS);
-  const [isBoardCalibrated, setIsBoardCalibrated] = useState<boolean>(false);
+  const [isBoardCalibrated, setIsBoardCalibratedState] = useState<boolean>(false);
+  const isBoardCalibratedRef = useRef<boolean>(false);
+  const setIsBoardCalibrated = useCallback((next: boolean) => {
+    isBoardCalibratedRef.current = next;
+    setIsBoardCalibratedState(next);
+  }, []);
   const [boardOrientation, setBoardOrientation] = useState<BoardOrientation>('white');
   const orientationRef = useRef<BoardOrientation>('white');
   const [autoDetectingCorners, setAutoDetectingCorners] = useState<boolean>(false);
@@ -582,7 +587,7 @@ export function useOtbGameController(): OtbGameController {
         switch (action.type) {
           case 'AUDIO_CUE': {
             const obs = lastObservationRef.current;
-            const obsHasBoardChange = hasMeaningfulBoardChange(obs?.diffScores);
+            const obsHasBoardChange = hasObservationBoardChange(obs, snap.currentFen);
             const aiEscalationActive =
               aiVisionSettingsRef.current.autoEscalateOnUncertain &&
               !(visionEngineRef.current instanceof SimulatedCameraEngine);
@@ -653,10 +658,11 @@ export function useOtbGameController(): OtbGameController {
               engine.setReferenceFen(action.fen);
               sm.acknowledgeReferenceFrame();
               captureRefNextFrameRef.current = false;
-            } else if (verifiedFrame && engine?.setReferenceFrame) {
+            } else if (verifiedFrame) {
               // Anchor the verified hand-free frame IMMEDIATELY so fast back-to-back moves
-              // are never swallowed into a delayed future reference capture.
-              engine.setReferenceFrame(verifiedFrame, action.fen);
+              // are never swallowed into a delayed future reference capture (and Hydrogen's
+              // BEFORE panel stays fresh for both Hybrid and pure Neural engines).
+              engine?.setReferenceFrame?.(verifiedFrame, action.fen);
               referenceFrameImageDataRef.current = verifiedFrame;
               sm.acknowledgeReferenceFrame();
               captureRefNextFrameRef.current = false;
@@ -680,7 +686,7 @@ export function useOtbGameController(): OtbGameController {
 
   // StrictMode-safe resource lifecycle:
   // Re-creates AudioFeedbackManager if disposed during React dev double-mount, subscribes log
-  // updates, re-initializes any disposed vision engine (e.g. SimulatedCameraEngine), and cleans up.
+  // updates, auto-downloads/caches MobileNetV4 v5 + Maia-3 23M in background, and cleans up.
   useEffect(() => {
     let cancelled = false;
 
@@ -696,17 +702,51 @@ export function useOtbGameController(): OtbGameController {
     });
 
     const eng = visionEngineRef.current;
-    if (eng && eng.isReady && !eng.isReady()) {
-      void eng.init().then(() => {
-        if (!cancelled && visionEngineRef.current === eng) {
-          setEngineReady(true);
-        }
+    let unsubNeuralProg: (() => void) | null = null;
+    if (eng instanceof HybridVisionEngine || eng instanceof NeuralWasmEngine) {
+      unsubNeuralProg = eng.onProgress((p) => {
+        if (!cancelled) setNeuralProgress(p);
+      });
+    }
+
+    if (eng) {
+      if (eng instanceof HybridVisionEngine) {
+        void eng.init().then(() => {
+          if (!cancelled && visionEngineRef.current === eng) {
+            setEngineReady(true);
+            setEngineLoading(false);
+          }
+        });
+      } else if (eng.isReady && !eng.isReady()) {
+        setEngineLoading(true);
+        void eng
+          .init()
+          .then(() => {
+            if (!cancelled && visionEngineRef.current === eng) {
+              setEngineReady(true);
+              setEngineLoading(false);
+            }
+          })
+          .catch((err) => {
+            if (!cancelled && visionEngineRef.current === eng) {
+              setEngineError(err instanceof Error ? err.message : String(err));
+              setEngineLoading(false);
+            }
+          });
+      }
+    }
+
+    // Auto-download & cache Maia-3 23M ONNX (45.8 MB) in the background on app load
+    if (typeof window !== 'undefined' && maiaAdapterRef.current) {
+      void maiaAdapterRef.current.preloadModel('23m').catch(() => {
+        // Error state is surfaced via maiaLoadProgress & UI retry button
       });
     }
 
     return () => {
       cancelled = true;
       unsubAudioLog();
+      unsubNeuralProg?.();
     };
   }, []);
 
@@ -750,7 +790,7 @@ export function useOtbGameController(): OtbGameController {
           event.username
             ? `Connected as ${event.username}`
             : source === 'maia3'
-              ? 'Maia-3 ready'
+              ? 'Maia-3 23M ready'
               : 'Connected to Lichess'
         );
       } else if (event.type === 'disconnected') {
@@ -760,13 +800,14 @@ export function useOtbGameController(): OtbGameController {
           speakSystemError('Connection lost. Attempting to reconnect.', 'high');
         }
       } else if (event.type === 'error') {
-        setPlatformError(event.message);
         if (event.code === 'MAIA3_LOAD_FAILED') {
-          setMaiaUsingFallback(maia.isUsingFallback());
-          if (!maia.isUsingFallback()) {
+          setMaiaUsingFallback(false);
+          if (sm.getSnapshot().phase !== 'IDLE') {
+            setPlatformError(event.message);
             speakSystemError(`Maia 3 model could not load. ${event.message}`, 'high');
           }
         } else {
+          setPlatformError(event.message);
           speakSystemError(event.message, 'urgent');
         }
       } else if (event.type === 'gameStart') {
@@ -1081,7 +1122,11 @@ export function useOtbGameController(): OtbGameController {
           setLastObservation(obs);
           lastObservationRef.current = obs;
           setLastHeatmap(extractSquareHeatmap(obs));
-          if (obs.detectedCorners && engineIdRef.current === 'neural-wasm') {
+          if (
+            obs.detectedCorners &&
+            !isBoardCalibratedRef.current &&
+            (engineIdRef.current === 'neural-wasm' || engineIdRef.current === 'hybrid-neural')
+          ) {
             cornersRef.current = obs.detectedCorners;
             setCornersState(obs.detectedCorners);
           }
@@ -1102,6 +1147,43 @@ export function useOtbGameController(): OtbGameController {
           const nextSnap = sm.getSnapshot();
           setSnapshot(nextSnap);
 
+          // Hybrid self-healing: when Classical Diff sees global lighting/shadow drift
+          // (>=12 mild squares, peak <0.55) while MobileNetV4 confirms every square still
+          // matches currentFen, refresh Classical Diff's baseline locally at 0ms / $0!
+          if (
+            isStillCleanFrame &&
+            obs.probs &&
+            obs.diffScores &&
+            nextSnap.phase === 'YOUR_TURN' &&
+            !nextSnap.pendingOpponent &&
+            !nextSnap.candidateMove &&
+            obs.confidence >= 0.78
+          ) {
+            let mildDiffCount = 0;
+            let peakDiff = 0;
+            for (let i = 0; i < obs.diffScores.length; i++) {
+              const v = obs.diffScores[i] ?? 0;
+              if (v > peakDiff) peakDiff = v;
+              if (v >= 0.25) mildDiffCount++;
+            }
+            if (mildDiffCount >= 12 && peakDiff < 0.55) {
+              const probScores = computeObservationSquareChangeScores(
+                { probs: obs.probs, diffScores: null },
+                nextSnap.currentFen
+              );
+              let maxProbDisagree = 0;
+              if (probScores) {
+                for (let i = 0; i < probScores.length; i++) {
+                  if (probScores[i] > maxProbDisagree) maxProbDisagree = probScores[i];
+                }
+              }
+              if (probScores && maxProbDisagree < 0.35) {
+                engine.setReferenceFrame?.(imageData, nextSnap.currentFen);
+                referenceFrameImageDataRef.current = imageData;
+              }
+            }
+          }
+
           // Reset auto-escalation cooldown whenever the logical position or pending opponent move advances
           const posKey = `${nextSnap.currentFen}|${nextSnap.pendingOpponent?.move.uci ?? ''}`;
           if (posKey !== lastEscalationPosKeyRef.current) {
@@ -1117,7 +1199,7 @@ export function useOtbGameController(): OtbGameController {
 
           // Event-driven auto-escalation to Hydrogen when local CV is stuck/uncertain
           const nowMs = Date.now();
-          const hasBoardChange = hasMeaningfulBoardChange(obs.diffScores);
+          const hasBoardChange = hasObservationBoardChange(obs, nextSnap.currentFen);
           const localUncertain =
             !obs.isHandPresent &&
             (nextSnap.phase === 'MISMATCH_RECOVERY' ||
@@ -1304,6 +1386,15 @@ export function useOtbGameController(): OtbGameController {
           setSimPhysicalFen(sim.getPhysicalFen());
           setSimHandPresent(false);
           nextEngine = sim;
+        } else if (nextId === 'hybrid-neural') {
+          const hybrid = new HybridVisionEngine({
+            orientation: orientationRef.current,
+            corners: cornersRef.current,
+            onProgress: (p) => setNeuralProgress(p),
+          });
+          visionEngineRef.current = hybrid;
+          await hybrid.init();
+          nextEngine = hybrid;
         } else if (nextId === 'classical-diff') {
           const classical = new ClassicalDiffEngine({
             corners: cornersRef.current,
@@ -1357,6 +1448,26 @@ export function useOtbGameController(): OtbGameController {
       ...DEFAULT_NEURAL_PROGRESS,
       message: 'Cached model cleared',
     });
+  }, []);
+
+  const retryNeuralDownload = useCallback(async () => {
+    setEngineError(null);
+    const eng = visionEngineRef.current;
+    if (eng instanceof HybridVisionEngine) {
+      await eng.retryNeuralInit();
+      return;
+    }
+    if (eng instanceof NeuralWasmEngine) {
+      setEngineLoading(true);
+      try {
+        await eng.init();
+        setEngineReady(true);
+      } catch (err) {
+        setEngineError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setEngineLoading(false);
+      }
+    }
   }, []);
 
   const updateRemoteSettings = useCallback((patch: Partial<RemoteServerUiSettings>) => {
@@ -1430,8 +1541,12 @@ export function useOtbGameController(): OtbGameController {
           setIsBoardCalibrated(true);
           return;
         }
-      } else if (eng instanceof NeuralWasmEngine && eng.isReady()) {
-        const obs = await eng.processFrame(img, {
+      } else if (
+        (eng instanceof NeuralWasmEngine && eng.isReady()) ||
+        (eng instanceof HybridVisionEngine && eng.isNeuralReady())
+      ) {
+        const neuralTarget = eng instanceof HybridVisionEngine ? eng.getNeuralEngine() : eng;
+        const obs = await neuralTarget.processFrame(img, {
           timestamp: Date.now(),
           fen: stateMachineRef.current!.getSnapshot().currentFen,
           playerColor: orientationRef.current === 'black' ? 'b' : 'w',
@@ -1458,7 +1573,7 @@ export function useOtbGameController(): OtbGameController {
     } finally {
       setAutoDetectingCorners(false);
     }
-  }, [captureCurrentFrameImageData, setCorners]);
+  }, [captureCurrentFrameImageData, setCorners, setIsBoardCalibrated]);
 
   const captureReferenceFrameNow = useCallback(() => {
     const sm = stateMachineRef.current!;
@@ -1472,8 +1587,8 @@ export function useOtbGameController(): OtbGameController {
     }
 
     const img = captureCurrentFrameImageData();
-    if (img && eng?.setReferenceFrame) {
-      eng.setReferenceFrame(img, fen);
+    if (img) {
+      eng?.setReferenceFrame?.(img, fen);
       referenceFrameImageDataRef.current = img;
       sm.acknowledgeReferenceFrame();
       captureRefNextFrameRef.current = false;
@@ -1634,12 +1749,10 @@ export function useOtbGameController(): OtbGameController {
               // wait until Step 2 verifies whether the physical board actually matches currentFen.
               if (mode === 'calibrate') {
                 const eng = visionEngineRef.current;
-                if (eng?.setReferenceFrame) {
-                  eng.setReferenceFrame(img, snap.currentFen);
-                  referenceFrameImageDataRef.current = img;
-                  sm.acknowledgeReferenceFrame();
-                  captureRefNextFrameRef.current = false;
-                }
+                eng?.setReferenceFrame?.(img, snap.currentFen);
+                referenceFrameImageDataRef.current = img;
+                sm.acknowledgeReferenceFrame();
+                captureRefNextFrameRef.current = false;
               }
             }
           }
@@ -1756,12 +1869,10 @@ export function useOtbGameController(): OtbGameController {
               }
             } else if (cmp.kind === 'matched_current' && !latestSnap.pendingOpponent) {
               const eng = visionEngineRef.current;
-              if (eng?.setReferenceFrame) {
-                eng.setReferenceFrame(img, latestSnap.currentFen);
-                referenceFrameImageDataRef.current = img;
-                sm.acknowledgeReferenceFrame();
-                captureRefNextFrameRef.current = false;
-              }
+              eng?.setReferenceFrame?.(img, latestSnap.currentFen);
+              referenceFrameImageDataRef.current = img;
+              sm.acknowledgeReferenceFrame();
+              captureRefNextFrameRef.current = false;
             }
           }
         }
@@ -1871,7 +1982,8 @@ export function useOtbGameController(): OtbGameController {
         const legalMovesList = pendingMove
           ? enumerateLegalMoves(pendingMove.fenAfter).map((m) => `${m.uci} (${m.san})`)
           : enumerateLegalMoves(snap.currentFen).map((m) => `${m.uci} (${m.san})`);
-        const changedSquaresHint = extractDisambiguationChangedSquares(obs.diffScores);
+        const effectiveSquareScores = computeObservationSquareChangeScores(obs, snap.currentFen);
+        const changedSquaresHint = extractDisambiguationChangedSquares(effectiveSquareScores);
         const activeShadowModel =
           settings.shadowCompareEnabled && settings.shadowModel !== settings.model
             ? settings.shadowModel
@@ -1956,7 +2068,7 @@ export function useOtbGameController(): OtbGameController {
           const replyCheck = resolvedReply
             ? verifyVlmMoveAgainstLocalDiff(
                 resolvedReply,
-                obs.diffScores,
+                effectiveSquareScores,
                 obs.perspectiveBleedDir,
                 { allowRecaptureOnSquare: oppMove.to }
               )
@@ -2004,7 +2116,7 @@ export function useOtbGameController(): OtbGameController {
           if (resolved) {
             const diffCheck = verifyVlmMoveAgainstLocalDiff(
               resolved,
-              obs.diffScores,
+              effectiveSquareScores,
               obs.perspectiveBleedDir
             );
             if (resp.confidence >= 0.78 && diffCheck.supported) {
@@ -2053,7 +2165,7 @@ export function useOtbGameController(): OtbGameController {
               if (v >= 0.25) mildChanged++;
             }
           }
-          const isGlobalLightingDrift = mildChanged >= 12 && peakDiff < 0.55;
+          const isGlobalLightingDrift = Boolean(obs.diffScores) && mildChanged >= 12 && peakDiff < 0.55;
           const isHandClearedFromBefore =
             resp.confidence >= 0.9 &&
             !resp.handPresent &&
@@ -2061,12 +2173,10 @@ export function useOtbGameController(): OtbGameController {
               consecutiveUnchangedRef.current >= 2);
           if (isGlobalLightingDrift || isHandClearedFromBefore) {
             const eng = visionEngineRef.current;
-            if (eng?.setReferenceFrame) {
-              eng.setReferenceFrame(frameImg, latestSnap.currentFen);
-              referenceFrameImageDataRef.current = frameImg;
-              sm.acknowledgeReferenceFrame();
-              captureRefNextFrameRef.current = false;
-            }
+            eng?.setReferenceFrame?.(frameImg, latestSnap.currentFen);
+            referenceFrameImageDataRef.current = frameImg;
+            sm.acknowledgeReferenceFrame();
+            captureRefNextFrameRef.current = false;
             consecutiveUnchangedRef.current = 0;
             hint =
               hint ||
@@ -2104,12 +2214,10 @@ export function useOtbGameController(): OtbGameController {
             /\b(hand|arm|finger|before)\b/i.test(hint || '')
           ) {
             const eng = visionEngineRef.current;
-            if (eng?.setReferenceFrame) {
-              eng.setReferenceFrame(frameImg, latestSnap.currentFen);
-              referenceFrameImageDataRef.current = frameImg;
-              sm.acknowledgeReferenceFrame();
-              captureRefNextFrameRef.current = false;
-            }
+            eng?.setReferenceFrame?.(frameImg, latestSnap.currentFen);
+            referenceFrameImageDataRef.current = frameImg;
+            sm.acknowledgeReferenceFrame();
+            captureRefNextFrameRef.current = false;
           }
         }
 
@@ -2220,19 +2328,19 @@ export function useOtbGameController(): OtbGameController {
       maiaAdapterRef.current!.configure({
         maiaElo: next.maiaElo,
         playerElo: next.playerElo,
-        modelTier: next.modelTier,
-        allowHeuristicFallback: next.allowHeuristicFallback,
+        modelTier: '23m',
+        allowHeuristicFallback: false,
         temperature: next.temperature,
       });
       return next;
     });
   }, []);
 
-  const preloadMaiaModel = useCallback(async (tier?: Maia3ModelTier) => {
+  const preloadMaiaModel = useCallback(async () => {
     setPlatformError(null);
     try {
-      await maiaAdapterRef.current!.preloadModel(tier);
-      setMaiaUsingFallback(maiaAdapterRef.current!.isUsingFallback());
+      await maiaAdapterRef.current!.preloadModel('23m');
+      setMaiaUsingFallback(false);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setPlatformError(msg);
@@ -2361,8 +2469,8 @@ export function useOtbGameController(): OtbGameController {
           maia.configure({
             maiaElo: maiaSettings.maiaElo,
             playerElo: maiaSettings.playerElo,
-            modelTier: maiaSettings.modelTier,
-            allowHeuristicFallback: maiaSettings.allowHeuristicFallback,
+            modelTier: '23m',
+            allowHeuristicFallback: false,
             temperature: maiaSettings.temperature,
           });
         }
@@ -2800,6 +2908,7 @@ export function useOtbGameController(): OtbGameController {
     engineError,
     neuralProgress,
     clearNeuralCache,
+    retryNeuralDownload,
     remoteSettings,
     updateRemoteSettings,
     remoteHealth,
