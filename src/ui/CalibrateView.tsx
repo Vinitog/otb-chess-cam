@@ -8,10 +8,13 @@ import {
   RefreshCw,
   RotateCw,
   Scan,
+  Sparkles,
   Sun,
   SwitchCamera,
+  X,
 } from 'lucide-react';
 import type { BoardCorners, NormalizedPoint } from '../types/index.ts';
+import type { PeriodicSyncIntervalSec } from '../cv/index.ts';
 import { indexToSquare } from '../core/legalMoveTracker.ts';
 import {
   CORNER_LABELS,
@@ -160,6 +163,19 @@ export function CalibrateView({ controller, onDoneCalibrating }: CalibrateViewPr
           {controller.engineError && (
             <div className="inline-alert alert-amber">{controller.engineError}</div>
           )}
+          {controller.aiVisionError && (
+            <div className="inline-alert alert-rose">
+              <span>{controller.aiVisionError}</span>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={controller.clearAiVisionError}
+                aria-label="Dismiss AI vision error"
+              >
+                <X size={14} />
+              </button>
+            </div>
+          )}
 
           {/* Video + Perspective Grid Canvas + 4 Touch-Draggable Corner Handles */}
           <div
@@ -250,12 +266,24 @@ export function CalibrateView({ controller, onDoneCalibrating }: CalibrateViewPr
 
             <button
               type="button"
+              className="btn btn-primary"
+              disabled={controller.aiVisionBusy !== null || !controller.cameraActive}
+              onClick={() => void controller.aiCalibrateBoard()}
+            >
+              <Sparkles size={15} />{' '}
+              {controller.aiVisionBusy === 'calibrate'
+                ? 'AI Calibrating...'
+                : 'AI Auto-Calibrate'}
+            </button>
+
+            <button
+              type="button"
               className="btn btn-secondary"
               disabled={controller.autoDetectingCorners || !controller.cameraActive}
               onClick={() => void controller.autoDetectCorners()}
             >
               <Scan size={15} />{' '}
-              {controller.autoDetectingCorners ? 'Detecting...' : 'Auto-Detect Corners'}
+              {controller.autoDetectingCorners ? 'Detecting...' : 'Local Auto-Detect'}
             </button>
 
             <button
@@ -320,6 +348,102 @@ export function CalibrateView({ controller, onDoneCalibrating }: CalibrateViewPr
 
       {/* ==================== PRE-GAME DIAGNOSTICS & HEATMAP ==================== */}
       <div className="calibrate-diag-col">
+        {/* AI Auto-Calibrate & Periodic Sync */}
+        <section className="panel stack-sm">
+          <div className="panel-header">
+            <div className="panel-title-row">
+              <Sparkles size={16} className="text-cyan" />
+              <h3>AI Auto-Calibrate &amp; Periodic Sync</h3>
+            </div>
+            <span className="pill-sm">{controller.aiVisionCallCount} calls</span>
+          </div>
+
+          <p className="muted-sm">
+            Uses the Firebase OpenRouter VLM proxy to locate the exact 8×8 playing grid, detect
+            White/Black orientation automatically, and refine corners locally onto checkerboard
+            seams.
+          </p>
+
+          <div className="field-group">
+            <span className="field-label">Periodic Auto-Calibrate &amp; Sync</span>
+            <div className="chip-row">
+              {([0, 30, 60, 120] as PeriodicSyncIntervalSec[]).map((sec) => (
+                <button
+                  key={sec}
+                  type="button"
+                  className={`chip-btn ${
+                    controller.aiVisionSettings.periodicIntervalSec === sec ? 'active' : ''
+                  }`}
+                  onClick={() =>
+                    controller.updateAiVisionSettings({ periodicIntervalSec: sec })
+                  }
+                >
+                  {sec === 0 ? 'Off' : `Every ${sec}s`}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <label className="toggle-row">
+            <span>
+              <strong>Smart Change Gate</strong>
+              <small>Skip periodic cloud calls when the board is static &amp; synced</small>
+            </span>
+            <input
+              type="checkbox"
+              checked={controller.aiVisionSettings.onlyWhenChangedOrUncertain}
+              onChange={(e) =>
+                controller.updateAiVisionSettings({
+                  onlyWhenChangedOrUncertain: e.target.checked,
+                })
+              }
+            />
+          </label>
+
+          {controller.aiVisionLastResult && (
+            <div
+              className={`inline-alert ${
+                controller.aiVisionLastResult.issues.length > 0 ||
+                !controller.aiVisionLastResult.boardVisible
+                  ? 'alert-amber'
+                  : 'alert-emerald'
+              }`}
+            >
+              <div>
+                <strong>
+                  {controller.aiVisionLastResult.boardVisible
+                    ? `AI Locked (${Math.round(controller.aiVisionLastResult.confidence * 100)}% conf · ${controller.aiVisionLastResult.latencyMs}ms)`
+                    : 'Board Not Fully Visible'}
+                </strong>
+                <div className="muted-sm">
+                  {controller.aiVisionLastResult.orientation === 'white'
+                    ? 'White Bottom'
+                    : 'Black Bottom'}
+                  {controller.aiVisionLastResult.refinedLocally
+                    ? ` · Snapped locally (${(controller.aiVisionLastResult.meanRefinementShift * 100).toFixed(1)}%)`
+                    : ''}
+                  {controller.aiVisionLastResult.issues.length > 0
+                    ? ` · ${controller.aiVisionLastResult.issues.join('; ')}`
+                    : ''}
+                </div>
+                {controller.aiVisionLastResult.shadowComparison && (
+                  <div className="muted-sm">
+                    Shadow ({controller.aiVisionLastResult.shadowComparison.shadowModel.split('/')[1]}):{' '}
+                    {controller.aiVisionLastResult.shadowComparison.latencyDeltaMs >= 0 ? '+' : ''}
+                    {controller.aiVisionLastResult.shadowComparison.latencyDeltaMs}ms
+                    {controller.aiVisionLastResult.shadowComparison.meanCornerDelta !== null
+                      ? ` · corner Δ ${(controller.aiVisionLastResult.shadowComparison.meanCornerDelta * 100).toFixed(2)}%`
+                      : ''}
+                    {controller.aiVisionLastResult.shadowComparison.orientationMatch !== null
+                      ? ` · orient ${controller.aiVisionLastResult.shadowComparison.orientationMatch ? 'match' : 'DIFF'}`
+                      : ''}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </section>
+
         {/* Lighting & Glare Diagnostics */}
         <section className="panel stack-sm">
           <div className="panel-header">

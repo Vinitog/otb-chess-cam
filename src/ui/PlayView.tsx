@@ -14,6 +14,7 @@ import {
   Sparkles,
   Undo2,
   Volume2,
+  X,
   Zap,
 } from 'lucide-react';
 import { Chess } from 'chess.js';
@@ -352,6 +353,17 @@ export function PlayView({ controller, onGoToCalibrate }: PlayViewProps) {
               </div>
             )}
             <div className="banner-actions">
+              {controller.cameraActive && !isSimulated && (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={controller.aiVisionBusy !== null}
+                  onClick={() => void controller.aiResyncBoard({ alsoRecalibrate: true })}
+                >
+                  <Sparkles size={16} />{' '}
+                  {controller.aiVisionBusy ? 'AI Checking...' : 'AI Re-sync Board'}
+                </button>
+              )}
               <button
                 type="button"
                 className="btn btn-outline-light"
@@ -565,6 +577,25 @@ export function PlayView({ controller, onGoToCalibrate }: PlayViewProps) {
           {/* Active Game Quick Actions */}
           {isGameActive && (
             <div className="game-action-bar">
+              {controller.cameraActive && !isSimulated && (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  disabled={controller.aiVisionBusy !== null}
+                  onClick={() => void controller.aiResyncBoard({ alsoRecalibrate: true })}
+                >
+                  <Sparkles size={14} />{' '}
+                  {controller.aiVisionBusy ? 'AI Syncing...' : 'AI Re-sync'}
+                </button>
+              )}
+              {controller.aiVisionSettings.periodicIntervalSec > 0 &&
+                controller.cameraActive &&
+                !isSimulated && (
+                  <span className="pill-sm">
+                    Auto-Sync {controller.aiVisionSettings.periodicIntervalSec}s ·{' '}
+                    {controller.aiVisionCallCount}
+                  </span>
+                )}
               {snapshot.phase !== 'TIME_SCRAMBLE' ? (
                 <button
                   type="button"
@@ -608,6 +639,56 @@ export function PlayView({ controller, onGoToCalibrate }: PlayViewProps) {
               )}
             </div>
           )}
+
+          {/* AI Vision Sync Feedback Strip */}
+          {controller.aiVisionError && (
+            <div className="inline-alert alert-rose">
+              <span>{controller.aiVisionError}</span>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={controller.clearAiVisionError}
+                aria-label="Dismiss AI vision error"
+              >
+                <X size={14} />
+              </button>
+            </div>
+          )}
+
+          {controller.aiVisionLastResult &&
+            controller.aiVisionLastResult.mode !== 'calibrate' &&
+            controller.aiVisionLastResult.hint && (
+              <div
+                className={`inline-alert ${
+                  controller.aiVisionLastResult.syncKind === 'mismatch'
+                    ? 'alert-amber'
+                    : 'alert-emerald'
+                }`}
+              >
+                <div>
+                  <strong>
+                    AI Sync ({Math.round(controller.aiVisionLastResult.confidence * 100)}% ·{' '}
+                    {controller.aiVisionLastResult.latencyMs}ms):
+                  </strong>{' '}
+                  {controller.aiVisionLastResult.hint}
+                </div>
+                {controller.aiVisionLastResult.syncKind === 'matched_legal_move' &&
+                  controller.aiVisionLastResult.matchedLegalMove &&
+                  snapshot.phase === 'YOUR_TURN' && (
+                    <button
+                      type="button"
+                      className="btn btn-emerald btn-sm"
+                      onClick={() =>
+                        controller.submitManualBoardMove(
+                          controller.aiVisionLastResult!.matchedLegalMove!.uci
+                        )
+                      }
+                    >
+                      Apply {controller.aiVisionLastResult.matchedLegalMove.san}
+                    </button>
+                  )}
+              </div>
+            )}
         </div>
 
         {/* ==================== SIMULATED CAMERA DRY-RUN DOCK ==================== */}

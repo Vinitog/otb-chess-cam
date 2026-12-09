@@ -85,6 +85,47 @@ export {
   type SimulatedMoveResult,
 } from './simulatedEngine.ts';
 
+export {
+  ALLOWED_VLM_MODEL_IDS,
+  DEFAULT_VLM_MODEL,
+  DEFAULT_SHADOW_VLM_MODEL,
+  DEFAULT_AI_VISION_SETTINGS,
+  DEFAULT_VISION_PROXY_URL,
+  VLM_MODEL_OPTIONS,
+  isValidFenPlacement,
+  encodeFrameForVlm,
+  computeFrameFingerprint,
+  computeFingerprintDiff,
+  computeMeanCornerShift,
+  refineBoardCornersLocally,
+  compareVlmPlacementWithGame,
+  shouldTriggerPeriodicVlmSync,
+  estimateUsageCostUsd,
+  buildShadowLogEntry,
+  summarizeShadowComparisons,
+  checkVisionProxyHealth,
+  requestVisionProxy,
+  type VlmMode,
+  type VlmModelId,
+  type VlmModelOption,
+  type PeriodicSyncIntervalSec,
+  type AiVisionSettings,
+  type VlmProxyHealth,
+  type VlmUsageMetrics,
+  type VlmShadowResult,
+  type VlmShadowComparison,
+  type ShadowComparisonLogEntry,
+  type ShadowComparisonSummary,
+  type VlmDiscrepancy,
+  type VlmVisionResponse,
+  type VlmVisionRequestPayload,
+  type CornerRefinementOptions,
+  type CornerRefinementResult,
+  type VlmSyncMatchKind,
+  type VlmSyncComparison,
+  type PeriodicVlmGateInput,
+} from './vlmCalibration.ts';
+
 import type { BoardVisionEngine, VisionEngineMode } from '../types/index.ts';
 import { ClassicalDiffEngine, type ClassicalDiffEngineOptions } from './classicalDiffEngine.ts';
 import { NeuralWasmEngine, type NeuralWasmEngineOptions } from './neuralWasmEngine.ts';

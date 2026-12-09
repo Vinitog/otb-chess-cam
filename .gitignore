@@ -18,8 +18,9 @@ server/models/*.onnx
 server/models/*.tflite
 server/models/*.pt
 
-# Firebase Hosting CLI
+# Firebase Hosting & Functions CLI
 .firebase/
+functions/lib/
 firebase-debug.log*
 ui-debug.log*
 

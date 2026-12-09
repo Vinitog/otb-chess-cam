@@ -35,20 +35,42 @@ import {
   type LichessOngoingGame,
 } from '../platform/lichess.ts';
 import {
+  ALLOWED_VLM_MODEL_IDS,
   ClassicalDiffEngine,
+  DEFAULT_AI_VISION_SETTINGS,
   DEFAULT_REMOTE_WS_URL,
   NeuralWasmEngine,
   RemotePythonEngine,
   SimulatedCameraEngine,
   analyzeBoardLighting,
+  buildShadowLogEntry,
+  checkVisionProxyHealth,
   clearNeuralModelCache,
+  compareVlmPlacementWithGame,
+  computeFingerprintDiff,
+  computeFrameFingerprint,
+  computeMeanCornerShift,
+  encodeFrameForVlm,
   estimateBoardCorners,
+  refineBoardCornersLocally,
+  requestVisionProxy,
   rotateCorners180,
+  shouldTriggerPeriodicVlmSync,
+  summarizeShadowComparisons,
+  type AiVisionSettings,
   type LightingDiagnostics,
   type NeuralDownloadProgress,
   type RemoteHealthResponse,
   type RemoteServerEngineId,
+  type ShadowComparisonLogEntry,
+  type ShadowComparisonSummary,
   type VisionEngineId,
+  type VlmDiscrepancy,
+  type VlmMode,
+  type VlmModelId,
+  type VlmProxyHealth,
+  type VlmShadowComparison,
+  type VlmSyncMatchKind,
 } from '../cv/index.ts';
 import {
   DEFAULT_BOARD_CORNERS,
@@ -76,6 +98,88 @@ export interface RemoteServerUiSettings {
   wsUrl: string;
   serverEngine: RemoteServerEngineId;
   includeDebugOverlay: boolean;
+}
+
+export interface AiVisionLastResult {
+  mode: VlmMode;
+  trigger: 'manual' | 'periodic';
+  timestamp: number;
+  latencyMs: number;
+  model: string;
+  boardVisible: boolean;
+  handPresent: boolean;
+  orientation: BoardOrientation;
+  confidence: number;
+  cornersUpdated: boolean;
+  refinedLocally: boolean;
+  meanRefinementShift: number;
+  issues: string[];
+  fenPlacement: string | null;
+  syncKind: VlmSyncMatchKind | null;
+  discrepancies: VlmDiscrepancy[];
+  matchedLegalMove: MoveDetail | null;
+  hint: string | null;
+  shadowComparison: VlmShadowComparison | null;
+}
+
+const AI_VISION_SETTINGS_STORAGE_KEY = 'otb_ai_vision_settings_v1';
+const AI_SHADOW_LOG_STORAGE_KEY = 'otb_ai_shadow_log_v1';
+const MAX_SHADOW_LOG_ENTRIES = 50;
+
+function loadSavedAiVisionSettings(): AiVisionSettings {
+  if (typeof window === 'undefined' || !window.localStorage) {
+    return { ...DEFAULT_AI_VISION_SETTINGS };
+  }
+  try {
+    const raw = window.localStorage.getItem(AI_VISION_SETTINGS_STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_AI_VISION_SETTINGS };
+    const parsed = JSON.parse(raw) as Partial<AiVisionSettings>;
+    const model: VlmModelId =
+      typeof parsed.model === 'string' && ALLOWED_VLM_MODEL_IDS.has(parsed.model)
+        ? (parsed.model as VlmModelId)
+        : DEFAULT_AI_VISION_SETTINGS.model;
+    const shadowModel: VlmModelId =
+      typeof parsed.shadowModel === 'string' && ALLOWED_VLM_MODEL_IDS.has(parsed.shadowModel)
+        ? (parsed.shadowModel as VlmModelId)
+        : DEFAULT_AI_VISION_SETTINGS.shadowModel;
+    return {
+      model,
+      shadowCompareEnabled:
+        typeof parsed.shadowCompareEnabled === 'boolean'
+          ? parsed.shadowCompareEnabled
+          : DEFAULT_AI_VISION_SETTINGS.shadowCompareEnabled,
+      shadowModel,
+      periodicIntervalSec:
+        parsed.periodicIntervalSec === 0 ||
+        parsed.periodicIntervalSec === 30 ||
+        parsed.periodicIntervalSec === 60 ||
+        parsed.periodicIntervalSec === 120
+          ? parsed.periodicIntervalSec
+          : DEFAULT_AI_VISION_SETTINGS.periodicIntervalSec,
+      onlyWhenChangedOrUncertain:
+        typeof parsed.onlyWhenChangedOrUncertain === 'boolean'
+          ? parsed.onlyWhenChangedOrUncertain
+          : DEFAULT_AI_VISION_SETTINGS.onlyWhenChangedOrUncertain,
+      autoRefineCorners:
+        typeof parsed.autoRefineCorners === 'boolean'
+          ? parsed.autoRefineCorners
+          : DEFAULT_AI_VISION_SETTINGS.autoRefineCorners,
+    };
+  } catch {
+    return { ...DEFAULT_AI_VISION_SETTINGS };
+  }
+}
+
+function loadSavedShadowLog(): ShadowComparisonLogEntry[] {
+  if (typeof window === 'undefined' || !window.localStorage) return [];
+  try {
+    const raw = window.localStorage.getItem(AI_SHADOW_LOG_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as ShadowComparisonLogEntry[]).slice(-MAX_SHADOW_LOG_ENTRIES) : [];
+  } catch {
+    return [];
+  }
 }
 
 interface WakeLockSentinelLike {
@@ -205,6 +309,23 @@ export interface OtbGameController {
   lastObservation: BoardObservation | null;
   lastHeatmap: ExtractedHeatmap | null;
   captureCurrentFrameImageData: () => ImageData | null;
+
+  // AI Vision Proxy (Firebase Cloud Function -> OpenRouter VLM)
+  aiVisionSettings: AiVisionSettings;
+  updateAiVisionSettings: (patch: Partial<AiVisionSettings>) => void;
+  aiVisionHealth: VlmProxyHealth;
+  aiVisionHealthLoading: boolean;
+  checkAiVisionHealth: () => Promise<void>;
+  aiVisionBusy: null | 'calibrate' | 'resync' | 'periodic';
+  aiVisionError: string | null;
+  clearAiVisionError: () => void;
+  aiVisionLastResult: AiVisionLastResult | null;
+  aiVisionCallCount: number;
+  shadowComparisonLog: ShadowComparisonLogEntry[];
+  shadowComparisonSummary: ShadowComparisonSummary;
+  clearShadowComparisonLog: () => void;
+  aiCalibrateBoard: () => Promise<void>;
+  aiResyncBoard: (opts?: { alsoRecalibrate?: boolean }) => Promise<void>;
 
   // Simulated Camera Dry-Run Dock controls
   simPhysicalFen: string;
@@ -352,6 +473,32 @@ export function useOtbGameController(): OtbGameController {
   const [lightingDiagnostics, setLightingDiagnostics] = useState<LightingDiagnostics | null>(null);
   const [lastObservation, setLastObservation] = useState<BoardObservation | null>(null);
   const [lastHeatmap, setLastHeatmap] = useState<ExtractedHeatmap | null>(null);
+
+  // AI Vision Proxy state
+  const [aiVisionSettings, setAiVisionSettings] = useState<AiVisionSettings>(() =>
+    loadSavedAiVisionSettings()
+  );
+  const aiVisionSettingsRef = useRef<AiVisionSettings>(aiVisionSettings);
+  const [aiVisionHealth, setAiVisionHealth] = useState<VlmProxyHealth>({
+    checked: false,
+    available: false,
+    configured: false,
+  });
+  const [aiVisionHealthLoading, setAiVisionHealthLoading] = useState<boolean>(false);
+  const [aiVisionBusy, setAiVisionBusy] = useState<null | 'calibrate' | 'resync' | 'periodic'>(
+    null
+  );
+  const aiVisionBusyRef = useRef<boolean>(false);
+  const [aiVisionError, setAiVisionError] = useState<string | null>(null);
+  const [aiVisionLastResult, setAiVisionLastResult] = useState<AiVisionLastResult | null>(null);
+  const [aiVisionCallCount, setAiVisionCallCount] = useState<number>(0);
+  const [shadowComparisonLog, setShadowComparisonLog] = useState<ShadowComparisonLogEntry[]>(() =>
+    loadSavedShadowLog()
+  );
+  const lastAiRunAtRef = useRef<number>(0);
+  const lastAiFingerprintRef = useRef<Float32Array | null>(null);
+  const hasCalibratedWithAiRef = useRef<boolean>(false);
+  const lastObservationRef = useRef<BoardObservation | null>(null);
 
   // Simulator state
   const [simPhysicalFen, setSimPhysicalFen] = useState<string>(STARTING_FEN);
@@ -824,6 +971,7 @@ export function useOtbGameController(): OtbGameController {
             sm.acknowledgeReferenceFrame();
           }
           setLastObservation(obs);
+          lastObservationRef.current = obs;
           setLastHeatmap(extractSquareHeatmap(obs));
           if (obs.detectedCorners && engineIdRef.current === 'neural-wasm') {
             cornersRef.current = obs.detectedCorners;
@@ -1158,6 +1306,288 @@ export function useOtbGameController(): OtbGameController {
     const diag = analyzeBoardLighting(img, cornersRef.current);
     setLightingDiagnostics(diag);
   }, [captureCurrentFrameImageData]);
+
+  // AI Vision Proxy (Firebase Cloud Function -> OpenRouter VLM)
+  const updateAiVisionSettings = useCallback((patch: Partial<AiVisionSettings>) => {
+    setAiVisionSettings((prev) => {
+      const next: AiVisionSettings = { ...prev, ...patch };
+      aiVisionSettingsRef.current = next;
+      try {
+        window.localStorage?.setItem(AI_VISION_SETTINGS_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // Ignore storage quota or private-mode errors
+      }
+      return next;
+    });
+  }, []);
+
+  const checkAiVisionHealth = useCallback(async () => {
+    setAiVisionHealthLoading(true);
+    try {
+      const health = await checkVisionProxyHealth();
+      setAiVisionHealth(health);
+    } finally {
+      setAiVisionHealthLoading(false);
+    }
+  }, []);
+
+  const runAiVisionTask = useCallback(
+    async (mode: VlmMode, trigger: 'manual' | 'periodic') => {
+      if (aiVisionBusyRef.current) return;
+
+      const img = captureCurrentFrameImageData();
+      if (!img) {
+        if (trigger === 'manual') {
+          setAiVisionError('Start the camera first to run AI Vision calibration or sync.');
+        }
+        return;
+      }
+
+      aiVisionBusyRef.current = true;
+      setAiVisionBusy(
+        trigger === 'periodic' ? 'periodic' : mode === 'resync' ? 'resync' : 'calibrate'
+      );
+      if (trigger === 'manual') {
+        setAiVisionError(null);
+      }
+
+      const settings = aiVisionSettingsRef.current;
+      const sm = stateMachineRef.current!;
+      const snap = sm.getSnapshot();
+      const fingerprint = computeFrameFingerprint(img);
+
+      try {
+        const imageBase64 = encodeFrameForVlm(img, 768, 0.82);
+        const activeShadowModel =
+          settings.shadowCompareEnabled && settings.shadowModel !== settings.model
+            ? settings.shadowModel
+            : undefined;
+        const resp = await requestVisionProxy({
+          mode,
+          imageBase64,
+          model: settings.model,
+          shadowModel: activeShadowModel,
+          expectedFen: snap.pendingOpponent?.move.fenAfter ?? snap.currentFen,
+          expectedOrientation: orientationRef.current,
+          hintCorners: hasCalibratedWithAiRef.current ? cornersRef.current : undefined,
+        });
+
+        setAiVisionCallCount((c) => c + 1);
+        lastAiFingerprintRef.current = fingerprint;
+
+        const shadowEntry = buildShadowLogEntry(resp);
+        if (shadowEntry) {
+          setShadowComparisonLog((prev) => {
+            const next = [...prev, shadowEntry].slice(-MAX_SHADOW_LOG_ENTRIES);
+            try {
+              window.localStorage?.setItem(AI_SHADOW_LOG_STORAGE_KEY, JSON.stringify(next));
+            } catch {
+              // Ignore storage quota errors
+            }
+            return next;
+          });
+        }
+        setAiVisionHealth((prev) => ({
+          ...prev,
+          checked: true,
+          available: true,
+          configured: true,
+          error: undefined,
+        }));
+
+        let cornersUpdated = false;
+        let refinedLocally = false;
+        let meanRefinementShift = 0;
+
+        if (resp.boardVisible && !resp.handPresent && resp.corners) {
+          let finalCorners = resp.corners;
+          if (settings.autoRefineCorners) {
+            const refined = refineBoardCornersLocally(img, resp.corners);
+            finalCorners = refined.corners;
+            refinedLocally = refined.improved;
+            meanRefinementShift = refined.meanShift;
+          }
+
+          const shiftFromCurrent = computeMeanCornerShift(cornersRef.current, finalCorners);
+          const orientationChanged = resp.orientation !== orientationRef.current;
+          const shouldApplyCorners =
+            trigger === 'manual' ||
+            !hasCalibratedWithAiRef.current ||
+            shiftFromCurrent >= 0.012 ||
+            orientationChanged;
+
+          if (shouldApplyCorners) {
+            orientationRef.current = resp.orientation;
+            setBoardOrientation(resp.orientation);
+            cornersRef.current = finalCorners;
+            setCornersState(finalCorners);
+            syncEngineOrientationAndCorners(
+              visionEngineRef.current,
+              finalCorners,
+              resp.orientation
+            );
+            cornersUpdated = true;
+            hasCalibratedWithAiRef.current = true;
+
+            // Refresh diff baseline immediately on fresh calibration or camera bump
+            const eng = visionEngineRef.current;
+            if (eng?.setReferenceFrame) {
+              eng.setReferenceFrame(img, snap.currentFen);
+              sm.acknowledgeReferenceFrame();
+              captureRefNextFrameRef.current = false;
+            }
+          }
+        }
+
+        // Compare VLM-read board placement against logical game state
+        let syncKind: VlmSyncMatchKind | null = null;
+        let discrepancies: VlmDiscrepancy[] = resp.discrepancies;
+        let matchedLegalMove: MoveDetail | null = null;
+        let hint: string | null = resp.suggestedHint;
+
+        if (mode !== 'calibrate' && resp.boardVisible && !resp.handPresent && resp.fenPlacement) {
+          const cmp = compareVlmPlacementWithGame(
+            resp.fenPlacement,
+            snap.currentFen,
+            snap.pendingOpponent?.move ?? null
+          );
+          syncKind = cmp.kind;
+          discrepancies = cmp.discrepancies.length > 0 ? cmp.discrepancies : resp.discrepancies;
+          matchedLegalMove = cmp.matchedLegalMove;
+          hint = resp.suggestedHint || cmp.hint;
+
+          if (cmp.kind === 'matched_opponent_move' && resp.confidence >= 0.75 && snap.pendingOpponent) {
+            const actions = sm.confirmOpponentMoveManually(Date.now());
+            executeSyncActions(actions);
+            syncSnapshot();
+            const eng = visionEngineRef.current;
+            if (eng?.setReferenceFrame) {
+              eng.setReferenceFrame(img, snap.pendingOpponent.move.fenAfter);
+              sm.acknowledgeReferenceFrame();
+              captureRefNextFrameRef.current = false;
+            }
+          } else if (cmp.kind === 'matched_current' && !snap.pendingOpponent) {
+            const eng = visionEngineRef.current;
+            if (eng?.setReferenceFrame) {
+              eng.setReferenceFrame(img, snap.currentFen);
+              sm.acknowledgeReferenceFrame();
+              captureRefNextFrameRef.current = false;
+            }
+          }
+        }
+
+        if (trigger === 'manual') {
+          if (!resp.boardVisible) {
+            const issueMsg = resp.issues[0] ?? 'Chessboard not clearly visible in camera frame.';
+            setAiVisionError(issueMsg);
+          } else if (resp.handPresent) {
+            setAiVisionError('Hand detected over the board — remove hand and try again.');
+          } else if (mode === 'calibrate' && cornersUpdated) {
+            audioManagerRef.current?.playCue({
+              type: 'GAME_EVENT',
+              text: `Board calibrated. ${resp.orientation === 'white' ? 'White' : 'Black'} at bottom.`,
+              priority: 'normal',
+              timestamp: Date.now(),
+            });
+          } else if (mode !== 'calibrate' && hint) {
+            audioManagerRef.current?.playCue({
+              type: syncKind === 'mismatch' ? 'MISMATCH_WARNING' : 'GAME_EVENT',
+              text: hint,
+              priority: syncKind === 'mismatch' ? 'high' : 'normal',
+              timestamp: Date.now(),
+            });
+          }
+        }
+
+        setAiVisionLastResult({
+          mode,
+          trigger,
+          timestamp: Date.now(),
+          latencyMs: resp.latencyMs,
+          model: resp.model,
+          boardVisible: resp.boardVisible,
+          handPresent: resp.handPresent,
+          orientation: resp.orientation,
+          confidence: resp.confidence,
+          cornersUpdated,
+          refinedLocally,
+          meanRefinementShift,
+          issues: resp.issues,
+          fenPlacement: resp.fenPlacement,
+          syncKind,
+          discrepancies,
+          matchedLegalMove,
+          hint,
+          shadowComparison: resp.shadowComparison ?? null,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setAiVisionError(msg);
+      } finally {
+        lastAiRunAtRef.current = Date.now();
+        aiVisionBusyRef.current = false;
+        setAiVisionBusy(null);
+      }
+    },
+    [captureCurrentFrameImageData, executeSyncActions, syncSnapshot]
+  );
+
+  const aiCalibrateBoard = useCallback(async () => {
+    await runAiVisionTask('calibrate', 'manual');
+  }, [runAiVisionTask]);
+
+  const aiResyncBoard = useCallback(
+    async (opts?: { alsoRecalibrate?: boolean }) => {
+      await runAiVisionTask(opts?.alsoRecalibrate ? 'calibrate_and_sync' : 'resync', 'manual');
+    },
+    [runAiVisionTask]
+  );
+
+  // Gated Periodic Auto-Calibrate & Sync Scheduler (checks every 5s; skips static/hidden/hand frames)
+  useEffect(() => {
+    if (aiVisionSettings.periodicIntervalSec <= 0 || !cameraActive) return;
+
+    const timer = window.setInterval(() => {
+      const img = captureCurrentFrameImageData();
+      if (!img) return;
+
+      const sm = stateMachineRef.current!;
+      const snap = sm.getSnapshot();
+      const obs = lastObservationRef.current;
+      const fp = computeFrameFingerprint(img);
+      const frameDiff = computeFingerprintDiff(lastAiFingerprintRef.current, fp);
+
+      const gate = shouldTriggerPeriodicVlmSync({
+        intervalSec: aiVisionSettingsRef.current.periodicIntervalSec,
+        onlyWhenChangedOrUncertain: aiVisionSettingsRef.current.onlyWhenChangedOrUncertain,
+        cameraActive,
+        tabVisible: typeof document === 'undefined' ? true : document.visibilityState === 'visible',
+        isBusy: aiVisionBusyRef.current,
+        isHandPresent: Boolean(obs?.isHandPresent),
+        phase: snap.phase,
+        lastConfidence: obs?.confidence ?? 0,
+        hasCalibratedWithAi: hasCalibratedWithAiRef.current,
+        nowMs: Date.now(),
+        lastRunAtMs: lastAiRunAtRef.current,
+        frameDiffSinceLastRun: frameDiff,
+      });
+
+      if (gate.shouldRun) {
+        const mode: VlmMode =
+          snap.phase === 'IDLE' || snap.phase === 'CALIBRATING'
+            ? 'calibrate'
+            : 'calibrate_and_sync';
+        void runAiVisionTask(mode, 'periodic');
+      }
+    }, 5000);
+
+    return () => window.clearInterval(timer);
+  }, [
+    aiVisionSettings.periodicIntervalSec,
+    cameraActive,
+    captureCurrentFrameImageData,
+    runAiVisionTask,
+  ]);
 
   // Platform controls
   const setPlatformId = useCallback((id: PlatformId) => {
@@ -1617,6 +2047,20 @@ export function useOtbGameController(): OtbGameController {
     setSimHandPresent(false);
   }, []);
 
+  const clearShadowComparisonLog = useCallback(() => {
+    setShadowComparisonLog([]);
+    try {
+      window.localStorage?.removeItem(AI_SHADOW_LOG_STORAGE_KEY);
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
+
+  const shadowComparisonSummary = useMemo(
+    () => summarizeShadowComparisons(shadowComparisonLog),
+    [shadowComparisonLog]
+  );
+
   // Derived legal moves for current position
   const legalMoves = useMemo(() => {
     try {
@@ -1749,6 +2193,22 @@ export function useOtbGameController(): OtbGameController {
     lastObservation,
     lastHeatmap,
     captureCurrentFrameImageData,
+
+    aiVisionSettings,
+    updateAiVisionSettings,
+    aiVisionHealth,
+    aiVisionHealthLoading,
+    checkAiVisionHealth,
+    aiVisionBusy,
+    aiVisionError,
+    clearAiVisionError: () => setAiVisionError(null),
+    aiVisionLastResult,
+    aiVisionCallCount,
+    shadowComparisonLog,
+    shadowComparisonSummary,
+    clearShadowComparisonLog,
+    aiCalibrateBoard,
+    aiResyncBoard,
 
     simPhysicalFen,
     simHandPresent,

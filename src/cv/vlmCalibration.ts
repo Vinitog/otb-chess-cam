@@ -1,0 +1,1082 @@
+import {
+  PIECE_CLASSES,
+  type BoardCorners,
+  type BoardOrientation,
+  type MoveDetail,
+  type NormalizedPoint,
+} from '../types/index.ts';
+import {
+  fenToBoardClasses,
+  indexToSquare,
+  enumerateLegalMoves,
+} from '../core/legalMoveTracker.ts';
+import {
+  applyHomography,
+  computeHomography,
+  isConvexQuad,
+  type Point2D,
+} from './homography.ts';
+import type { ImageDataLike } from './wakeOnMotion.ts';
+
+export type VlmMode = 'calibrate' | 'resync' | 'calibrate_and_sync';
+
+export type VlmModelId =
+  | 'google/gemini-4-neon'
+  | 'google/gemini-4-hydrogen'
+  | 'google/gemini-3.8-flash'
+  | 'qwen/qwen4-35b-a3b'
+  | 'qwen/qwen4-max'
+  | 'openai/gpt-6-luna'
+  | 'openai/gpt-6.2-sol';
+
+export interface VlmModelOption {
+  id: VlmModelId;
+  label: string;
+  note: string;
+  inputPerMillionUsd: number;
+  outputPerMillionUsd: number;
+}
+
+export const DEFAULT_VLM_MODEL: VlmModelId = 'google/gemini-4-neon';
+export const DEFAULT_SHADOW_VLM_MODEL: VlmModelId = 'google/gemini-4-hydrogen';
+
+export const VLM_MODEL_OPTIONS: readonly VlmModelOption[] = [
+  {
+    id: 'google/gemini-4-neon',
+    label: 'Gemini 4 Neon (Default — Max Precision)',
+    note: '#1 Gemini 4 vision perception · $3.00/$15.00 per 1M',
+    inputPerMillionUsd: 3.0,
+    outputPerMillionUsd: 15.0,
+  },
+  {
+    id: 'google/gemini-4-hydrogen',
+    label: 'Gemini 4 Hydrogen (Fast / Shadow)',
+    note: 'Fast Gemini 4 spatial pointing · $1.50/$7.50 per 1M',
+    inputPerMillionUsd: 1.5,
+    outputPerMillionUsd: 7.5,
+  },
+  {
+    id: 'google/gemini-3.8-flash',
+    label: 'Gemini 3.8 Flash',
+    note: 'Lower-cost Google Flash vision · $0.83/$4.13 per 1M',
+    inputPerMillionUsd: 0.825,
+    outputPerMillionUsd: 4.125,
+  },
+  {
+    id: 'qwen/qwen4-35b-a3b',
+    label: 'Qwen4 35B A3B (Ultra-Cheap)',
+    note: 'Open-weight multimodal · $0.02/$0.14 per 1M',
+    inputPerMillionUsd: 0.024,
+    outputPerMillionUsd: 0.144,
+  },
+  {
+    id: 'qwen/qwen4-max',
+    label: 'Qwen4 Max',
+    note: 'Flagship open-weight vision · $1.42/$4.27 per 1M',
+    inputPerMillionUsd: 1.425,
+    outputPerMillionUsd: 4.275,
+  },
+  {
+    id: 'openai/gpt-6-luna',
+    label: 'GPT-6 Luna (Fast Low-Cost)',
+    note: 'Low-cost OpenAI vision · $0.10/$0.50 per 1M',
+    inputPerMillionUsd: 0.1,
+    outputPerMillionUsd: 0.5,
+  },
+  {
+    id: 'openai/gpt-6.2-sol',
+    label: 'GPT-6.2 Sol',
+    note: 'High-accuracy OpenAI vision · $2.00/$10.00 per 1M',
+    inputPerMillionUsd: 2.0,
+    outputPerMillionUsd: 10.0,
+  },
+] as const;
+
+export const ALLOWED_VLM_MODEL_IDS = new Set<string>(VLM_MODEL_OPTIONS.map((o) => o.id));
+
+export type PeriodicSyncIntervalSec = 0 | 30 | 60 | 120;
+
+export interface AiVisionSettings {
+  model: VlmModelId;
+  /** Run a second model in parallel (shadow mode) to collect accuracy/latency/cost data. */
+  shadowCompareEnabled: boolean;
+  shadowModel: VlmModelId;
+  periodicIntervalSec: PeriodicSyncIntervalSec;
+  /** Skip periodic cloud calls when the board frame is static and already synced. */
+  onlyWhenChangedOrUncertain: boolean;
+  /** Run local checkerboard-seam corner refinement after VLM corner detection. */
+  autoRefineCorners: boolean;
+}
+
+export const DEFAULT_AI_VISION_SETTINGS: AiVisionSettings = {
+  model: DEFAULT_VLM_MODEL,
+  shadowCompareEnabled: true,
+  shadowModel: DEFAULT_SHADOW_VLM_MODEL,
+  periodicIntervalSec: 0,
+  onlyWhenChangedOrUncertain: true,
+  autoRefineCorners: true,
+};
+
+export interface VlmUsageMetrics {
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  costUsd: number | null;
+}
+
+export interface VlmShadowResult {
+  ok: boolean;
+  model: string;
+  latencyMs: number;
+  boardVisible: boolean;
+  handPresent: boolean;
+  orientation: BoardOrientation | null;
+  corners: BoardCorners | null;
+  fenPlacement: string | null;
+  confidence: number;
+  usage: VlmUsageMetrics | null;
+  error?: string;
+}
+
+export interface VlmShadowComparison {
+  shadowModel: string;
+  latencyDeltaMs: number;
+  orientationMatch: boolean | null;
+  meanCornerDelta: number | null;
+  fenExactMatch: boolean | null;
+  fenDiffSquares: number | null;
+  primaryCostUsd: number | null;
+  shadowCostUsd: number | null;
+}
+
+export interface ShadowComparisonLogEntry {
+  timestamp: number;
+  mode: VlmMode;
+  primaryModel: string;
+  shadowModel: string;
+  primaryLatencyMs: number;
+  shadowLatencyMs: number;
+  latencyDeltaMs: number;
+  primaryConfidence: number;
+  shadowConfidence: number;
+  shadowOk: boolean;
+  orientationMatch: boolean | null;
+  meanCornerDelta: number | null;
+  fenExactMatch: boolean | null;
+  fenDiffSquares: number | null;
+  primaryCostUsd: number | null;
+  shadowCostUsd: number | null;
+  primaryTokens: number | null;
+  shadowTokens: number | null;
+  shadowError?: string;
+}
+
+export interface ShadowComparisonSummary {
+  totalRuns: number;
+  shadowSuccessCount: number;
+  avgPrimaryLatencyMs: number;
+  avgShadowLatencyMs: number;
+  orientationComparisons: number;
+  orientationAgreementRate: number | null;
+  cornerComparisons: number;
+  avgMeanCornerDelta: number | null;
+  fenComparisons: number;
+  fenExactMatchRate: number | null;
+  avgFenDiffSquares: number | null;
+  totalPrimaryCostUsd: number;
+  totalShadowCostUsd: number;
+}
+
+export interface VlmProxyHealth {
+  checked: boolean;
+  available: boolean;
+  configured: boolean;
+  defaultModel?: string;
+  allowedModels?: string[];
+  error?: string;
+}
+
+export interface VlmDiscrepancy {
+  square: string;
+  expected: string;
+  observed: string;
+}
+
+export interface VlmVisionResponse {
+  ok: true;
+  mode: VlmMode;
+  model: string;
+  boardVisible: boolean;
+  handPresent: boolean;
+  orientation: BoardOrientation;
+  corners: BoardCorners | null;
+  fenPlacement: string | null;
+  matchesExpected: boolean | null;
+  discrepancies: VlmDiscrepancy[];
+  suggestedHint: string | null;
+  confidence: number;
+  issues: string[];
+  latencyMs: number;
+  usage?: VlmUsageMetrics | null;
+  shadow?: VlmShadowResult | null;
+  shadowComparison?: VlmShadowComparison | null;
+}
+
+export interface VlmVisionRequestPayload {
+  mode: VlmMode;
+  imageBase64: string;
+  model?: VlmModelId;
+  shadowModel?: VlmModelId;
+  expectedFen?: string;
+  expectedOrientation?: BoardOrientation;
+  hintCorners?: BoardCorners | null;
+}
+
+export interface CornerRefinementOptions {
+  /** Max normalized coordinate shift per corner from VLM initial guess. Default: 0.035. */
+  maxShift?: number;
+  /** Regularization weight gently pulling toward VLM guess. Default: 0.08. */
+  priorWeight?: number;
+}
+
+export interface CornerRefinementResult {
+  corners: BoardCorners;
+  improved: boolean;
+  initialScore: number;
+  finalScore: number;
+  meanShift: number;
+}
+
+export type VlmSyncMatchKind =
+  | 'no_fen'
+  | 'matched_current'
+  | 'matched_opponent_move'
+  | 'matched_legal_move'
+  | 'mismatch';
+
+export interface VlmSyncComparison {
+  kind: VlmSyncMatchKind;
+  discrepancies: VlmDiscrepancy[];
+  matchedLegalMove: MoveDetail | null;
+  hint: string;
+}
+
+export const DEFAULT_VISION_PROXY_URL = '/api/vision';
+
+const VALID_PIECE_CHARS = new Set(['p', 'n', 'b', 'r', 'q', 'k', 'P', 'N', 'B', 'R', 'Q', 'K']);
+
+function clamp01(v: number): number {
+  return v < 0 ? 0 : v > 1 ? 1 : v;
+}
+
+export function isValidFenPlacement(placement: string): boolean {
+  const ranks = placement.trim().split('/');
+  if (ranks.length !== 8) return false;
+  for (const rank of ranks) {
+    let count = 0;
+    for (const ch of rank) {
+      if (ch >= '1' && ch <= '8') count += Number(ch);
+      else if (VALID_PIECE_CHARS.has(ch)) count += 1;
+      else return false;
+    }
+    if (count !== 8) return false;
+  }
+  return true;
+}
+
+/**
+ * Resize an ImageData frame to at most `maxDim` pixels on its longest side
+ * and encode as a compact JPEG data URL for fast, low-token VLM transmission.
+ */
+export function encodeFrameForVlm(
+  imageData: ImageData,
+  maxDim = 768,
+  quality = 0.82
+): string {
+  if (typeof document === 'undefined') {
+    throw new Error('Canvas encoding requires a browser environment.');
+  }
+
+  const srcCanvas = document.createElement('canvas');
+  srcCanvas.width = imageData.width;
+  srcCanvas.height = imageData.height;
+  const srcCtx = srcCanvas.getContext('2d');
+  if (!srcCtx) {
+    throw new Error('Could not obtain 2D canvas context for VLM image encoding.');
+  }
+  srcCtx.putImageData(imageData, 0, 0);
+
+  const longest = Math.max(imageData.width, imageData.height);
+  const scale = longest > maxDim ? maxDim / longest : 1;
+  const dstW = Math.max(1, Math.round(imageData.width * scale));
+  const dstH = Math.max(1, Math.round(imageData.height * scale));
+
+  if (scale >= 0.999) {
+    return srcCanvas.toDataURL('image/jpeg', quality);
+  }
+
+  const dstCanvas = document.createElement('canvas');
+  dstCanvas.width = dstW;
+  dstCanvas.height = dstH;
+  const dstCtx = dstCanvas.getContext('2d');
+  if (!dstCtx) {
+    return srcCanvas.toDataURL('image/jpeg', quality);
+  }
+  dstCtx.imageSmoothingEnabled = true;
+  dstCtx.imageSmoothingQuality = 'high';
+  dstCtx.drawImage(srcCanvas, 0, 0, dstW, dstH);
+  return dstCanvas.toDataURL('image/jpeg', quality);
+}
+
+/* ============================================================================
+ * Cheap 16x16 Frame Fingerprint for Periodic Auto-Sync Change Gating
+ * ========================================================================== */
+
+export function computeFrameFingerprint(imageData: ImageDataLike, gridSize = 16): Float32Array {
+  const out = new Float32Array(gridSize * gridSize);
+  const { data, width, height } = imageData;
+  if (width <= 0 || height <= 0 || data.length < width * height * 4) {
+    return out;
+  }
+
+  for (let gy = 0; gy < gridSize; gy++) {
+    const py = Math.min(height - 1, Math.floor(((gy + 0.5) / gridSize) * height));
+    for (let gx = 0; gx < gridSize; gx++) {
+      const px = Math.min(width - 1, Math.floor(((gx + 0.5) / gridSize) * width));
+      const idx = (py * width + px) * 4;
+      const luma = (77 * data[idx] + 150 * data[idx + 1] + 29 * data[idx + 2]) >> 8;
+      out[gy * gridSize + gx] = luma / 255;
+    }
+  }
+  return out;
+}
+
+export function computeFingerprintDiff(a: Float32Array | null, b: Float32Array | null): number {
+  if (!a || !b || a.length === 0 || a.length !== b.length) return 1;
+  let sum = 0;
+  for (let i = 0; i < a.length; i++) {
+    sum += Math.abs(a[i] - b[i]);
+  }
+  return sum / a.length;
+}
+
+export function computeMeanCornerShift(a: BoardCorners | null, b: BoardCorners | null): number {
+  if (!a || !b) return 1;
+  let sum = 0;
+  for (let i = 0; i < 4; i++) {
+    sum += Math.hypot(a[i][0] - b[i][0], a[i][1] - b[i][1]);
+  }
+  return sum / 4;
+}
+
+/* ============================================================================
+ * Local Checkerboard-Seam Corner Snap Refinement (Eliminates 1-3% VLM Jitter)
+ * ========================================================================== */
+
+function buildGrayscaleBuffer(imageData: ImageDataLike): Float32Array {
+  const { data, width, height } = imageData;
+  const gray = new Float32Array(width * height);
+  for (let i = 0; i < width * height; i++) {
+    const p = i * 4;
+    gray[i] = (0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2]) / 255;
+  }
+  return gray;
+}
+
+function sampleGrayBilinear(
+  gray: Float32Array,
+  width: number,
+  height: number,
+  x: number,
+  y: number
+): number {
+  const cx = x < 0 ? 0 : x > width - 1 ? width - 1 : x;
+  const cy = y < 0 ? 0 : y > height - 1 ? height - 1 : y;
+  const x0 = Math.floor(cx);
+  const y0 = Math.floor(cy);
+  const x1 = x0 < width - 1 ? x0 + 1 : x0;
+  const y1 = y0 < height - 1 ? y0 + 1 : y0;
+  const fx = cx - x0;
+  const fy = cy - y0;
+
+  const v00 = gray[y0 * width + x0];
+  const v10 = gray[y0 * width + x1];
+  const v01 = gray[y1 * width + x0];
+  const v11 = gray[y1 * width + x1];
+
+  return (
+    (1 - fx) * (1 - fy) * v00 +
+    fx * (1 - fy) * v10 +
+    (1 - fx) * fy * v01 +
+    fx * fy * v11
+  );
+}
+
+/**
+ * Score how well candidate corners [a8, h8, h1, a1] align with the alternating
+ * light/dark checkerboard seams of the 8x8 grid.
+ *
+ * Samples near square corners (offsets 0.17 and 0.83 along each square edge) so
+ * chess pieces sitting in the center of squares barely affect seam polarity.
+ */
+function scoreCheckerboardAlignment(
+  gray: Float32Array,
+  width: number,
+  height: number,
+  corners: BoardCorners,
+  priorCorners: BoardCorners,
+  priorWeight: number
+): number {
+  if (!isConvexQuad(corners, 0.015)) return -Infinity;
+
+  const srcBoard: [Point2D, Point2D, Point2D, Point2D] = [
+    [0, 0],
+    [8, 0],
+    [8, 8],
+    [0, 8],
+  ];
+  const dstImg: [Point2D, Point2D, Point2D, Point2D] = [
+    [corners[0][0] * width, corners[0][1] * height],
+    [corners[1][0] * width, corners[1][1] * height],
+    [corners[2][0] * width, corners[2][1] * height],
+    [corners[3][0] * width, corners[3][1] * height],
+  ];
+
+  let H;
+  try {
+    H = computeHomography(srcBoard, dstImg);
+  } catch {
+    return -Infinity;
+  }
+
+  const delta = 0.14;
+  const offsets = [0.18, 0.82];
+  let signedPolaritySum = 0;
+  let totalSamples = 0;
+
+  // 7 internal vertical grid lines (u = 1..7)
+  for (let u = 1; u <= 7; u++) {
+    for (let row = 0; row < 8; row++) {
+      // Expected sign of (leftSquare - rightSquare): (row + (u-1)) even => left is light (+1)
+      const expectedSign = (row + u - 1) % 2 === 0 ? 1 : -1;
+      for (const off of offsets) {
+        const v = row + off;
+        const pLeft = applyHomography(H, [u - delta, v]);
+        const pRight = applyHomography(H, [u + delta, v]);
+        const diff =
+          sampleGrayBilinear(gray, width, height, pLeft[0], pLeft[1]) -
+          sampleGrayBilinear(gray, width, height, pRight[0], pRight[1]);
+        // Soft-saturate each edge sample so a single high-contrast piece doesn't dominate
+        signedPolaritySum += expectedSign * Math.tanh(diff * 6.5);
+        totalSamples++;
+      }
+    }
+  }
+
+  // 7 internal horizontal grid lines (v = 1..7)
+  for (let v = 1; v <= 7; v++) {
+    for (let col = 0; col < 8; col++) {
+      // Expected sign of (topSquare - bottomSquare): ((v-1) + col) even => top is light (+1)
+      const expectedSign = (v - 1 + col) % 2 === 0 ? 1 : -1;
+      for (const off of offsets) {
+        const u = col + off;
+        const pTop = applyHomography(H, [u, v - delta]);
+        const pBot = applyHomography(H, [u, v + delta]);
+        const diff =
+          sampleGrayBilinear(gray, width, height, pTop[0], pTop[1]) -
+          sampleGrayBilinear(gray, width, height, pBot[0], pBot[1]);
+        signedPolaritySum += expectedSign * Math.tanh(diff * 6.5);
+        totalSamples++;
+      }
+    }
+  }
+
+  // Absolute polarity alignment handles both standard (a8 light) and inverted contrast boards
+  const checkerboardScore = Math.abs(signedPolaritySum) / Math.max(1, totalSamples);
+
+  // Outer border edge bonus (playing squares meet rim at u = 0, 8 and v = 0, 8)
+  let borderEdgeSum = 0;
+  let borderCount = 0;
+  const borderDelta = 0.16;
+  for (let i = 0; i < 8; i++) {
+    const mid = i + 0.5;
+    const pairs: [Point2D, Point2D][] = [
+      [
+        [borderDelta, mid],
+        [-borderDelta, mid],
+      ],
+      [
+        [8 - borderDelta, mid],
+        [8 + borderDelta, mid],
+      ],
+      [
+        [mid, borderDelta],
+        [mid, -borderDelta],
+      ],
+      [
+        [mid, 8 - borderDelta],
+        [mid, 8 + borderDelta],
+      ],
+    ];
+    for (const [inside, outside] of pairs) {
+      const pi = applyHomography(H, inside);
+      const po = applyHomography(H, outside);
+      const d = Math.abs(
+        sampleGrayBilinear(gray, width, height, pi[0], pi[1]) -
+          sampleGrayBilinear(gray, width, height, po[0], po[1])
+      );
+      borderEdgeSum += Math.tanh(d * 4.5);
+      borderCount++;
+    }
+  }
+  const borderScore = borderEdgeSum / Math.max(1, borderCount);
+
+  // Gentle quadratic penalty keeping refined corners close to the semantic VLM prediction
+  let shiftSqSum = 0;
+  for (let i = 0; i < 4; i++) {
+    const dx = corners[i][0] - priorCorners[i][0];
+    const dy = corners[i][1] - priorCorners[i][1];
+    shiftSqSum += dx * dx + dy * dy;
+  }
+  const priorPenalty = priorWeight * Math.sqrt(shiftSqSum / 4) * 10;
+
+  return checkerboardScore + 0.18 * borderScore - priorPenalty;
+}
+
+/**
+ * Coarse-to-fine projective corner refinement that snaps slightly noisy VLM corners
+ * (~1-3% jitter) cleanly onto the exact 8x8 checkerboard playing-grid seams.
+ */
+export function refineBoardCornersLocally(
+  imageData: ImageDataLike,
+  rawCorners: BoardCorners,
+  options?: CornerRefinementOptions
+): CornerRefinementResult {
+  const maxShift = options?.maxShift ?? 0.035;
+  const priorWeight = options?.priorWeight ?? 0.08;
+
+  if (
+    imageData.width < 32 ||
+    imageData.height < 32 ||
+    !isConvexQuad(rawCorners, 0.015)
+  ) {
+    return {
+      corners: rawCorners,
+      improved: false,
+      initialScore: 0,
+      finalScore: 0,
+      meanShift: 0,
+    };
+  }
+
+  const gray = buildGrayscaleBuffer(imageData);
+  const { width, height } = imageData;
+
+  let best: BoardCorners = [
+    [rawCorners[0][0], rawCorners[0][1]],
+    [rawCorners[1][0], rawCorners[1][1]],
+    [rawCorners[2][0], rawCorners[2][1]],
+    [rawCorners[3][0], rawCorners[3][1]],
+  ];
+
+  const initialScore = scoreCheckerboardAlignment(
+    gray,
+    width,
+    height,
+    best,
+    rawCorners,
+    priorWeight
+  );
+  let bestScore = initialScore;
+
+  // Coarse-to-fine coordinate descent across 3 decreasing step sizes
+  const stepSizes = [0.014, 0.006, 0.0025];
+  const dirs: ReadonlyArray<[number, number]> = [
+    [1, 0],
+    [-1, 0],
+    [0, 1],
+    [0, -1],
+    [0.707, 0.707],
+    [-0.707, 0.707],
+    [0.707, -0.707],
+    [-0.707, -0.707],
+  ];
+
+  for (const step of stepSizes) {
+    // 2 sweeps per scale so coupled corner adjustments settle cleanly
+    for (let sweep = 0; sweep < 2; sweep++) {
+      let sweepImproved = false;
+
+      // Global translation sweep first (handles uniform VLM offset)
+      for (const [dx, dy] of dirs.slice(0, 4)) {
+        const candidate: BoardCorners = best.map(([x, y], i) => {
+          const nx = clamp01(x + dx * step);
+          const ny = clamp01(y + dy * step);
+          const distFromRaw = Math.hypot(nx - rawCorners[i][0], ny - rawCorners[i][1]);
+          if (distFromRaw > maxShift) return [x, y] as NormalizedPoint;
+          return [nx, ny] as NormalizedPoint;
+        }) as BoardCorners;
+        const sc = scoreCheckerboardAlignment(
+          gray,
+          width,
+          height,
+          candidate,
+          rawCorners,
+          priorWeight
+        );
+        if (sc > bestScore + 1e-4) {
+          bestScore = sc;
+          best = candidate;
+          sweepImproved = true;
+        }
+      }
+
+      // Per-corner refinement
+      for (let cornerIdx = 0; cornerIdx < 4; cornerIdx++) {
+        let localBestPt = best[cornerIdx];
+        for (const [dx, dy] of dirs) {
+          const nx = clamp01(best[cornerIdx][0] + dx * step);
+          const ny = clamp01(best[cornerIdx][1] + dy * step);
+          if (
+            Math.hypot(nx - rawCorners[cornerIdx][0], ny - rawCorners[cornerIdx][1]) > maxShift
+          ) {
+            continue;
+          }
+          const candidate: BoardCorners = [
+            best[0],
+            best[1],
+            best[2],
+            best[3],
+          ];
+          candidate[cornerIdx] = [nx, ny];
+          const sc = scoreCheckerboardAlignment(
+            gray,
+            width,
+            height,
+            candidate,
+            rawCorners,
+            priorWeight
+          );
+          if (sc > bestScore + 1e-4) {
+            bestScore = sc;
+            localBestPt = [nx, ny];
+            sweepImproved = true;
+          }
+        }
+        best[cornerIdx] = localBestPt;
+      }
+
+      if (!sweepImproved) break;
+    }
+  }
+
+  const meanShift = computeMeanCornerShift(rawCorners, best);
+  const improved = bestScore > initialScore + 0.004 && meanShift > 1e-4;
+
+  return {
+    corners: improved ? best : rawCorners,
+    improved,
+    initialScore,
+    finalScore: improved ? bestScore : initialScore,
+    meanShift: improved ? meanShift : 0,
+  };
+}
+
+/* ============================================================================
+ * Deterministic FEN Placement Comparison (Physical vs Authoritative Game State)
+ * ========================================================================== */
+
+function diffPlacementClasses(expectedFen: string, observedPlacement: string): VlmDiscrepancy[] {
+  const expectedClasses = fenToBoardClasses(expectedFen);
+  const observedClasses = fenToBoardClasses(`${observedPlacement} w - - 0 1`);
+  const diffs: VlmDiscrepancy[] = [];
+  for (let sq = 0; sq < 64; sq++) {
+    if (expectedClasses[sq] !== observedClasses[sq]) {
+      diffs.push({
+        square: indexToSquare(sq),
+        expected: PIECE_CLASSES[expectedClasses[sq]],
+        observed: PIECE_CLASSES[observedClasses[sq]],
+      });
+    }
+  }
+  return diffs;
+}
+
+/**
+ * Compare a VLM-read physical board placement against the authoritative game FEN,
+ * any pending opponent move awaiting physical placement, and current legal moves.
+ */
+export function compareVlmPlacementWithGame(
+  observedPlacement: string | null | undefined,
+  currentFen: string,
+  pendingOpponentMove?: MoveDetail | null
+): VlmSyncComparison {
+  if (!observedPlacement || !isValidFenPlacement(observedPlacement)) {
+    return {
+      kind: 'no_fen',
+      discrepancies: [],
+      matchedLegalMove: null,
+      hint: 'Could not read a valid 8×8 board position from the camera frame.',
+    };
+  }
+
+  // 1. Check if physical board matches the expected post-opponent-move position!
+  if (pendingOpponentMove) {
+    const oppDiffs = diffPlacementClasses(pendingOpponentMove.fenAfter, observedPlacement);
+    if (oppDiffs.length === 0) {
+      return {
+        kind: 'matched_opponent_move',
+        discrepancies: [],
+        matchedLegalMove: pendingOpponentMove,
+        hint: `Verified opponent move ${pendingOpponentMove.san} (${pendingOpponentMove.from} → ${pendingOpponentMove.to}) on the board.`,
+      };
+    }
+  }
+
+  // 2. Check if physical board matches current authoritative FEN
+  const currDiffs = diffPlacementClasses(currentFen, observedPlacement);
+  if (currDiffs.length === 0) {
+    return {
+      kind: 'matched_current',
+      discrepancies: [],
+      matchedLegalMove: null,
+      hint: pendingOpponentMove
+        ? `Board still shows position before opponent's ${pendingOpponentMove.san} (${pendingOpponentMove.from} → ${pendingOpponentMove.to}).`
+        : 'Physical board matches the current game position.',
+    };
+  }
+
+  // 3. If no opponent placement is pending, check if physical board matches a legal move from currentFen
+  if (!pendingOpponentMove) {
+    const legal = enumerateLegalMoves(currentFen);
+    for (const move of legal) {
+      const moveDiffs = diffPlacementClasses(move.fenAfter, observedPlacement);
+      if (moveDiffs.length === 0) {
+        return {
+          kind: 'matched_legal_move',
+          discrepancies: currDiffs,
+          matchedLegalMove: move,
+          hint: `Detected unsubmitted legal move ${move.san} (${move.from} → ${move.to}) on the board.`,
+        };
+      }
+    }
+  }
+
+  // 4. Genuine mismatch
+  const targetDiffs = pendingOpponentMove
+    ? diffPlacementClasses(pendingOpponentMove.fenAfter, observedPlacement)
+    : currDiffs;
+  const sqList = targetDiffs
+    .slice(0, 4)
+    .map((d) => `${d.square} (expected ${d.expected}, saw ${d.observed})`)
+    .join(', ');
+
+  return {
+    kind: 'mismatch',
+    discrepancies: targetDiffs,
+    matchedLegalMove: null,
+    hint:
+      targetDiffs.length > 0
+        ? `Board differs on ${targetDiffs.length} square${targetDiffs.length === 1 ? '' : 's'}: ${sqList}.`
+        : 'Physical board does not match expected position.',
+  };
+}
+
+/* ============================================================================
+ * Smart Periodic Auto-Calibrate & Sync Gating
+ * ========================================================================== */
+
+export interface PeriodicVlmGateInput {
+  intervalSec: PeriodicSyncIntervalSec;
+  onlyWhenChangedOrUncertain: boolean;
+  cameraActive: boolean;
+  tabVisible: boolean;
+  isBusy: boolean;
+  isHandPresent: boolean;
+  phase: string;
+  lastConfidence: number;
+  hasCalibratedWithAi: boolean;
+  nowMs: number;
+  lastRunAtMs: number;
+  frameDiffSinceLastRun: number;
+}
+
+export function shouldTriggerPeriodicVlmSync(input: PeriodicVlmGateInput): {
+  shouldRun: boolean;
+  reason: string;
+} {
+  if (input.intervalSec <= 0) {
+    return { shouldRun: false, reason: 'disabled' };
+  }
+  if (!input.cameraActive) {
+    return { shouldRun: false, reason: 'camera_off' };
+  }
+  if (!input.tabVisible) {
+    return { shouldRun: false, reason: 'tab_hidden' };
+  }
+  if (input.isBusy) {
+    return { shouldRun: false, reason: 'busy' };
+  }
+  if (input.isHandPresent) {
+    return { shouldRun: false, reason: 'hand_present' };
+  }
+  if (input.phase === 'PENDING_SEND' || input.phase === 'TIME_SCRAMBLE' || input.phase === 'GAME_OVER') {
+    return { shouldRun: false, reason: 'phase_skipped' };
+  }
+
+  const minCooldownMs = Math.max(15_000, input.intervalSec * 1000);
+  const elapsedMs = input.nowMs - input.lastRunAtMs;
+  if (input.lastRunAtMs > 0 && elapsedMs < minCooldownMs) {
+    return { shouldRun: false, reason: 'cooldown' };
+  }
+
+  if (!input.onlyWhenChangedOrUncertain) {
+    return { shouldRun: true, reason: 'interval_elapsed' };
+  }
+
+  // Always run once if we haven't calibrated with AI yet
+  if (!input.hasCalibratedWithAi) {
+    return { shouldRun: true, reason: 'initial_calibration' };
+  }
+  // Run if we're in mismatch recovery or awaiting opponent placement
+  if (input.phase === 'MISMATCH_RECOVERY' || input.phase === 'AWAITING_OPPONENT_EXECUTION') {
+    return { shouldRun: true, reason: 'needs_verification' };
+  }
+  // Run if local CV confidence dropped
+  if (input.lastConfidence > 0 && input.lastConfidence < 0.65) {
+    return { shouldRun: true, reason: 'low_confidence' };
+  }
+  // Run if the camera view visually changed meaningfully since the last VLM call
+  if (input.frameDiffSinceLastRun >= 0.025) {
+    return { shouldRun: true, reason: 'frame_changed' };
+  }
+
+  return { shouldRun: false, reason: 'static_and_synced' };
+}
+
+/* ============================================================================
+ * Shadow Mode Cost Estimation & Rolling Comparison Summary
+ * ========================================================================== */
+
+export function estimateUsageCostUsd(
+  modelId: string,
+  usage: VlmUsageMetrics | null | undefined
+): number | null {
+  if (!usage) return null;
+  if (usage.costUsd !== null && Number.isFinite(usage.costUsd)) {
+    return usage.costUsd;
+  }
+  const spec = VLM_MODEL_OPTIONS.find((m) => m.id === modelId);
+  if (!spec) return null;
+  return (
+    (usage.promptTokens * spec.inputPerMillionUsd +
+      usage.completionTokens * spec.outputPerMillionUsd) /
+    1_000_000
+  );
+}
+
+export function buildShadowLogEntry(
+  resp: VlmVisionResponse,
+  timestamp = Date.now()
+): ShadowComparisonLogEntry | null {
+  if (!resp.shadow || !resp.shadowComparison) return null;
+  const s = resp.shadow;
+  const c = resp.shadowComparison;
+  return {
+    timestamp,
+    mode: resp.mode,
+    primaryModel: resp.model,
+    shadowModel: s.model,
+    primaryLatencyMs: resp.latencyMs,
+    shadowLatencyMs: s.latencyMs,
+    latencyDeltaMs: c.latencyDeltaMs,
+    primaryConfidence: resp.confidence,
+    shadowConfidence: s.confidence,
+    shadowOk: s.ok,
+    orientationMatch: c.orientationMatch,
+    meanCornerDelta: c.meanCornerDelta,
+    fenExactMatch: c.fenExactMatch,
+    fenDiffSquares: c.fenDiffSquares,
+    primaryCostUsd: estimateUsageCostUsd(resp.model, resp.usage) ?? c.primaryCostUsd,
+    shadowCostUsd: estimateUsageCostUsd(s.model, s.usage) ?? c.shadowCostUsd,
+    primaryTokens: resp.usage?.totalTokens ?? null,
+    shadowTokens: s.usage?.totalTokens ?? null,
+    shadowError: s.error,
+  };
+}
+
+export function summarizeShadowComparisons(
+  entries: readonly ShadowComparisonLogEntry[]
+): ShadowComparisonSummary {
+  if (entries.length === 0) {
+    return {
+      totalRuns: 0,
+      shadowSuccessCount: 0,
+      avgPrimaryLatencyMs: 0,
+      avgShadowLatencyMs: 0,
+      orientationComparisons: 0,
+      orientationAgreementRate: null,
+      cornerComparisons: 0,
+      avgMeanCornerDelta: null,
+      fenComparisons: 0,
+      fenExactMatchRate: null,
+      avgFenDiffSquares: null,
+      totalPrimaryCostUsd: 0,
+      totalShadowCostUsd: 0,
+    };
+  }
+
+  let shadowSuccessCount = 0;
+  let primaryLatSum = 0;
+  let shadowLatSum = 0;
+  let orientTotal = 0;
+  let orientMatches = 0;
+  let cornerTotal = 0;
+  let cornerDeltaSum = 0;
+  let fenTotal = 0;
+  let fenExact = 0;
+  let fenDiffSum = 0;
+  let totalPrimaryCostUsd = 0;
+  let totalShadowCostUsd = 0;
+
+  for (const e of entries) {
+    if (e.shadowOk) shadowSuccessCount++;
+    primaryLatSum += e.primaryLatencyMs;
+    shadowLatSum += e.shadowLatencyMs;
+    if (e.orientationMatch !== null) {
+      orientTotal++;
+      if (e.orientationMatch) orientMatches++;
+    }
+    if (e.meanCornerDelta !== null && Number.isFinite(e.meanCornerDelta)) {
+      cornerTotal++;
+      cornerDeltaSum += e.meanCornerDelta;
+    }
+    if (e.fenExactMatch !== null) {
+      fenTotal++;
+      if (e.fenExactMatch) fenExact++;
+      if (e.fenDiffSquares !== null && Number.isFinite(e.fenDiffSquares)) {
+        fenDiffSum += e.fenDiffSquares;
+      }
+    }
+    if (e.primaryCostUsd !== null && Number.isFinite(e.primaryCostUsd)) {
+      totalPrimaryCostUsd += e.primaryCostUsd;
+    }
+    if (e.shadowCostUsd !== null && Number.isFinite(e.shadowCostUsd)) {
+      totalShadowCostUsd += e.shadowCostUsd;
+    }
+  }
+
+  return {
+    totalRuns: entries.length,
+    shadowSuccessCount,
+    avgPrimaryLatencyMs: Math.round(primaryLatSum / entries.length),
+    avgShadowLatencyMs: Math.round(shadowLatSum / entries.length),
+    orientationComparisons: orientTotal,
+    orientationAgreementRate: orientTotal > 0 ? orientMatches / orientTotal : null,
+    cornerComparisons: cornerTotal,
+    avgMeanCornerDelta: cornerTotal > 0 ? cornerDeltaSum / cornerTotal : null,
+    fenComparisons: fenTotal,
+    fenExactMatchRate: fenTotal > 0 ? fenExact / fenTotal : null,
+    avgFenDiffSquares: fenTotal > 0 ? fenDiffSum / fenTotal : null,
+    totalPrimaryCostUsd,
+    totalShadowCostUsd,
+  };
+}
+
+/* ============================================================================
+ * Firebase Hosting -> Cloud Function Proxy Client (/api/vision)
+ * ========================================================================== */
+
+export async function checkVisionProxyHealth(
+  baseUrl = DEFAULT_VISION_PROXY_URL,
+  fetchFn: typeof fetch = fetch
+): Promise<VlmProxyHealth> {
+  const cleanBase = baseUrl.replace(/\/+$/, '');
+  try {
+    const resp = await fetchFn(`${cleanBase}/health`, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+    });
+    const contentType = resp.headers.get('content-type') ?? '';
+    if (!contentType.includes('application/json')) {
+      return {
+        checked: true,
+        available: false,
+        configured: false,
+        error: 'Vision proxy not deployed yet (received non-JSON response).',
+      };
+    }
+    const data = (await resp.json()) as {
+      ok?: boolean;
+      configured?: boolean;
+      defaultModel?: string;
+      allowedModels?: string[];
+      error?: string;
+    };
+    if (!resp.ok || !data.ok) {
+      return {
+        checked: true,
+        available: false,
+        configured: false,
+        error: data.error ?? `Proxy health check failed (${resp.status})`,
+      };
+    }
+    return {
+      checked: true,
+      available: true,
+      configured: Boolean(data.configured),
+      defaultModel: data.defaultModel,
+      allowedModels: data.allowedModels,
+      error: data.configured
+        ? undefined
+        : 'Proxy is reachable, but OPENROUTER_API_KEY secret is not configured yet.',
+    };
+  } catch (err) {
+    return {
+      checked: true,
+      available: false,
+      configured: false,
+      error: err instanceof Error ? err.message : 'Unable to reach /api/vision proxy.',
+    };
+  }
+}
+
+export async function requestVisionProxy(
+  payload: VlmVisionRequestPayload,
+  options?: { baseUrl?: string; fetchFn?: typeof fetch; signal?: AbortSignal }
+): Promise<VlmVisionResponse> {
+  const baseUrl = (options?.baseUrl ?? DEFAULT_VISION_PROXY_URL).replace(/\/+$/, '');
+  const fetchFn = options?.fetchFn ?? fetch;
+
+  const resp = await fetchFn(baseUrl, {
+    method: 'POST',
+    signal: options?.signal,
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    body: JSON.stringify({
+      mode: payload.mode,
+      imageBase64: payload.imageBase64,
+      model: payload.model,
+      shadowModel: payload.shadowModel,
+      expectedFen: payload.expectedFen,
+      expectedOrientation: payload.expectedOrientation,
+      hintCorners: payload.hintCorners ?? undefined,
+    }),
+  });
+
+  const contentType = resp.headers.get('content-type') ?? '';
+  if (!contentType.includes('application/json')) {
+    throw new Error(
+      'AI Vision proxy (/api/vision) is not deployed yet. Deploy the Firebase Cloud Function with OPENROUTER_API_KEY.'
+    );
+  }
+
+  const data = (await resp.json()) as Partial<VlmVisionResponse> & { error?: string };
+  if (!resp.ok || !data.ok) {
+    throw new Error(data.error ?? `AI Vision proxy failed (${resp.status})`);
+  }
+
+  return data as VlmVisionResponse;
+}

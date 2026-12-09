@@ -1,0 +1,367 @@
+import { onRequest } from 'firebase-functions/v2/https';
+import { defineSecret } from 'firebase-functions/params';
+import * as logger from 'firebase-functions/logger';
+import { buildUserPrompt, SYSTEM_PROMPT, type VisionProxyMode } from './prompts';
+import {
+  ALLOWED_OPENROUTER_MODELS,
+  computeShadowComparison,
+  DEFAULT_OPENROUTER_MODEL,
+  DEFAULT_SHADOW_MODEL,
+  normalizeModelResponse,
+  SlidingWindowRateLimiter,
+  validateVisionRequest,
+  type NormalizedVisionResult,
+  type VisionShadowResult,
+  type VisionUsageMetrics,
+} from './validation';
+
+const openRouterApiKey = defineSecret('OPENROUTER_API_KEY');
+
+const OPENROUTER_CHAT_URL = 'https://openrouter.ai/api/v1/chat/completions';
+const UPSTREAM_TIMEOUT_MS = 28_000;
+
+const rateLimiter = new SlidingWindowRateLimiter(20, 120);
+
+function isAllowedOrigin(origin: string | undefined): boolean {
+  if (!origin) return true;
+  try {
+    const url = new URL(origin);
+    const host = url.hostname.toLowerCase();
+    if (host === 'localhost' || host === '127.0.0.1') return true;
+    if (host === 'otb-chess-cam.web.app' || host === 'otb-chess-cam.firebaseapp.com') return true;
+    if (/^otb-chess-cam--[a-z0-9-]+\.web\.app$/.test(host)) return true;
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function extractClientIp(
+  headers: Record<string, string | string[] | undefined>,
+  fallbackIp?: string
+): string {
+  const xff = headers['x-forwarded-for'];
+  if (typeof xff === 'string' && xff.trim()) {
+    return xff.split(',')[0].trim();
+  }
+  if (Array.isArray(xff) && xff[0]) {
+    return xff[0].split(',')[0].trim();
+  }
+  return fallbackIp || 'unknown';
+}
+
+function inferModeFromPath(path: string, bodyMode?: unknown): unknown {
+  if (typeof bodyMode === 'string' && bodyMode.trim()) return bodyMode;
+  if (path.endsWith('/resync')) return 'resync';
+  if (path.endsWith('/sync')) return 'calibrate_and_sync';
+  if (path.endsWith('/calibrate')) return 'calibrate';
+  return 'calibrate';
+}
+
+interface OpenRouterCallParams {
+  apiKey: string;
+  model: string;
+  mode: VisionProxyMode;
+  userPrompt: string;
+  imageDataUrl: string;
+  fallbackOrientation: 'white' | 'black';
+  timeoutMs?: number;
+}
+
+class UpstreamHttpError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+function parseUsage(rawUsage: unknown): VisionUsageMetrics | null {
+  if (!rawUsage || typeof rawUsage !== 'object') return null;
+  const u = rawUsage as Record<string, unknown>;
+  const promptTokens = Number(u.prompt_tokens) || 0;
+  const completionTokens = Number(u.completion_tokens) || 0;
+  const totalTokens = Number(u.total_tokens) || promptTokens + completionTokens;
+  const rawCost = Number(u.cost);
+  return {
+    promptTokens,
+    completionTokens,
+    totalTokens,
+    costUsd: Number.isFinite(rawCost) && rawCost >= 0 ? rawCost : null,
+  };
+}
+
+async function callOpenRouterVision(params: OpenRouterCallParams): Promise<NormalizedVisionResult> {
+  const startMs = Date.now();
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), params.timeoutMs ?? UPSTREAM_TIMEOUT_MS);
+
+  try {
+    const upstreamResp = await fetch(OPENROUTER_CHAT_URL, {
+      method: 'POST',
+      signal: controller.signal,
+      headers: {
+        Authorization: `Bearer ${params.apiKey}`,
+        'Content-Type': 'application/json',
+        'HTTP-Referer': 'https://otb-chess-cam.web.app',
+        'X-Title': 'OTB Chess Cam',
+      },
+      body: JSON.stringify({
+        model: params.model,
+        temperature: 0.1,
+        max_tokens: 1500,
+        // Cap internal reasoning tokens so Gemini 4 / Qwen4 / GPT-6 stay fast and cost-effective
+        reasoning: { effort: 'low' },
+        response_format: { type: 'json_object' },
+        messages: [
+          { role: 'system', content: SYSTEM_PROMPT },
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: params.userPrompt },
+              {
+                type: 'image_url',
+                image_url: { url: params.imageDataUrl },
+              },
+            ],
+          },
+        ],
+      }),
+    });
+
+    if (!upstreamResp.ok) {
+      const errText = await upstreamResp.text().catch(() => '');
+      const status = upstreamResp.status === 429 ? 429 : 502;
+      throw new UpstreamHttpError(
+        status,
+        `OpenRouter upstream error (${upstreamResp.status}): ${errText.slice(0, 220) || upstreamResp.statusText}`
+      );
+    }
+
+    const data = (await upstreamResp.json()) as {
+      choices?: Array<{ message?: { content?: string | Array<{ type?: string; text?: string }> } }>;
+      usage?: unknown;
+    };
+    const content = data.choices?.[0]?.message?.content;
+    const textContent =
+      typeof content === 'string'
+        ? content
+        : Array.isArray(content)
+          ? content.map((part) => (typeof part?.text === 'string' ? part.text : '')).join('\n')
+          : '';
+
+    if (!textContent.trim()) {
+      throw new UpstreamHttpError(502, `OpenRouter (${params.model}) returned an empty response.`);
+    }
+
+    return normalizeModelResponse(textContent, {
+      mode: params.mode,
+      model: params.model,
+      latencyMs: Date.now() - startMs,
+      fallbackOrientation: params.fallbackOrientation,
+      usage: parseUsage(data.usage),
+    });
+  } catch (err) {
+    if (err instanceof UpstreamHttpError) throw err;
+    const isAbort = err instanceof Error && err.name === 'AbortError';
+    if (isAbort) {
+      throw new UpstreamHttpError(504, `Vision request (${params.model}) timed out.`);
+    }
+    throw new UpstreamHttpError(
+      502,
+      err instanceof Error ? err.message : 'Unexpected vision proxy error.'
+    );
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+export const visionProxy = onRequest(
+  {
+    region: 'us-central1',
+    memory: '256MiB',
+    timeoutSeconds: 40,
+    maxInstances: 5,
+    secrets: [openRouterApiKey],
+  },
+  async (req, res) => {
+    const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+
+    if (!isAllowedOrigin(origin)) {
+      res.status(403).json({ ok: false, error: 'Origin not allowed.' });
+      return;
+    }
+
+    if (origin) {
+      res.set('Access-Control-Allow-Origin', origin);
+      res.set('Vary', 'Origin');
+    }
+    res.set('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.set('Access-Control-Allow-Headers', 'Content-Type');
+    res.set('Cache-Control', 'no-store');
+
+    if (req.method === 'OPTIONS') {
+      res.status(204).send('');
+      return;
+    }
+
+    const reqPath = (req.path || '/').replace(/\/+$/, '');
+    const apiKey = (openRouterApiKey.value() || process.env.OPENROUTER_API_KEY || '').trim();
+    const defaultModel = (process.env.OPENROUTER_MODEL || DEFAULT_OPENROUTER_MODEL).trim();
+
+    if (
+      req.method === 'GET' &&
+      (reqPath === '' || reqPath === '/api/vision' || reqPath.endsWith('/health'))
+    ) {
+      res.status(200).json({
+        ok: true,
+        configured: Boolean(apiKey),
+        defaultModel: ALLOWED_OPENROUTER_MODELS.has(defaultModel)
+          ? defaultModel
+          : DEFAULT_OPENROUTER_MODEL,
+        defaultShadowModel: DEFAULT_SHADOW_MODEL,
+        allowedModels: Array.from(ALLOWED_OPENROUTER_MODELS),
+        modes: ['calibrate', 'resync', 'calibrate_and_sync'],
+      });
+      return;
+    }
+
+    if (req.method !== 'POST') {
+      res.status(405).json({ ok: false, error: 'Method not allowed. Use GET /health or POST.' });
+      return;
+    }
+
+    if (!apiKey) {
+      res.status(503).json({
+        ok: false,
+        error:
+          'OpenRouter API key is not configured on the server (set OPENROUTER_API_KEY secret).',
+      });
+      return;
+    }
+
+    const clientIp = extractClientIp(req.headers, req.ip);
+    const rate = rateLimiter.checkAndConsume(clientIp);
+    if (!rate.allowed) {
+      if (rate.retryAfterSec) {
+        res.set('Retry-After', String(rate.retryAfterSec));
+      }
+      res.status(429).json({
+        ok: false,
+        error: `Rate limit exceeded. Try again in ${rate.retryAfterSec ?? 10}s.`,
+      });
+      return;
+    }
+
+    const rawBody =
+      req.body && typeof req.body === 'object'
+        ? {
+            ...(req.body as Record<string, unknown>),
+            mode: inferModeFromPath(reqPath, (req.body as Record<string, unknown>).mode),
+          }
+        : req.body;
+
+    const validated = validateVisionRequest(rawBody, defaultModel);
+    if (!validated.ok) {
+      res.status(validated.status).json({ ok: false, error: validated.error });
+      return;
+    }
+
+    const payload = validated.value;
+    const userPrompt = buildUserPrompt({
+      mode: payload.mode,
+      expectedFen: payload.expectedFen,
+      expectedOrientation: payload.expectedOrientation,
+      hintCorners: payload.hintCorners,
+    });
+    const fallbackOrientation = payload.expectedOrientation ?? 'white';
+
+    try {
+      const primaryPromise = callOpenRouterVision({
+        apiKey,
+        model: payload.model,
+        mode: payload.mode,
+        userPrompt,
+        imageDataUrl: payload.imageDataUrl,
+        fallbackOrientation,
+      });
+
+      let shadowPromise: Promise<VisionShadowResult> | null = null;
+      if (payload.shadowModel) {
+        const shadowModel = payload.shadowModel;
+        const shadowStart = Date.now();
+        shadowPromise = callOpenRouterVision({
+          apiKey,
+          model: shadowModel,
+          mode: payload.mode,
+          userPrompt,
+          imageDataUrl: payload.imageDataUrl,
+          fallbackOrientation,
+          timeoutMs: 22_000,
+        })
+          .then((r): VisionShadowResult => ({
+            ok: true,
+            model: shadowModel,
+            latencyMs: r.latencyMs,
+            boardVisible: r.boardVisible,
+            handPresent: r.handPresent,
+            orientation: r.orientation,
+            corners: r.corners,
+            fenPlacement: r.fenPlacement,
+            confidence: r.confidence,
+            usage: r.usage ?? null,
+          }))
+          .catch((err): VisionShadowResult => ({
+            ok: false,
+            model: shadowModel,
+            latencyMs: Date.now() - shadowStart,
+            boardVisible: false,
+            handPresent: false,
+            orientation: null,
+            corners: null,
+            fenPlacement: null,
+            confidence: 0,
+            usage: null,
+            error: err instanceof Error ? err.message : 'Shadow model failed.',
+          }));
+      }
+
+      const [primary, shadow] = await Promise.all([
+        primaryPromise,
+        shadowPromise ?? Promise.resolve(null),
+      ]);
+
+      if (shadow) {
+        const comparison = computeShadowComparison(primary, shadow);
+        primary.shadow = shadow;
+        primary.shadowComparison = comparison;
+
+        // Structured Cloud Logging entry for offline analysis in GCP Logs Explorer
+        logger.info('vision_shadow_compare', {
+          mode: payload.mode,
+          primaryModel: primary.model,
+          shadowModel: shadow.model,
+          primaryLatencyMs: primary.latencyMs,
+          shadowLatencyMs: shadow.latencyMs,
+          latencyDeltaMs: comparison.latencyDeltaMs,
+          primaryConfidence: primary.confidence,
+          shadowConfidence: shadow.confidence,
+          orientationMatch: comparison.orientationMatch,
+          meanCornerDelta: comparison.meanCornerDelta,
+          fenExactMatch: comparison.fenExactMatch,
+          fenDiffSquares: comparison.fenDiffSquares,
+          primaryUsage: primary.usage ?? null,
+          shadowUsage: shadow.usage ?? null,
+          shadowOk: shadow.ok,
+          shadowError: shadow.error ?? null,
+        });
+      }
+
+      res.status(200).json(primary);
+    } catch (err) {
+      const status = err instanceof UpstreamHttpError ? err.status : 502;
+      const msg = err instanceof Error ? err.message : 'Unexpected vision proxy error.';
+      res.status(status).json({ ok: false, error: msg });
+    }
+  }
+);

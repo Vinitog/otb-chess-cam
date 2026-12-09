@@ -39,6 +39,9 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
+      - name: Build Firebase Functions proxy
+        run: npm --prefix functions ci && npm --prefix functions run build
+
       - name: Run unit & integration tests
         run: npm test
 

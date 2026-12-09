@@ -1,0 +1,297 @@
+import { describe, expect, it } from 'vitest';
+import {
+  buildShadowLogEntry,
+  checkVisionProxyHealth,
+  compareVlmPlacementWithGame,
+  computeFingerprintDiff,
+  computeFrameFingerprint,
+  computeMeanCornerShift,
+  estimateUsageCostUsd,
+  isValidFenPlacement,
+  refineBoardCornersLocally,
+  requestVisionProxy,
+  shouldTriggerPeriodicVlmSync,
+  summarizeShadowComparisons,
+} from '../vlmCalibration.ts';
+import { renderSyntheticChessboardFrame } from '../../ui/cameraUtils.ts';
+import { resolveUciMove, STARTING_FEN } from '../../core/legalMoveTracker.ts';
+import type { BoardCorners } from '../../types/index.ts';
+
+describe('VLM Calibration & Sync Client', () => {
+  it('validates FEN placement strings strictly', () => {
+    expect(isValidFenPlacement('rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR')).toBe(true);
+    expect(isValidFenPlacement('rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR')).toBe(true);
+    expect(isValidFenPlacement('rnbqkbnr/pppppppp/8/8/4P4/8/PPPP1PPP/RNBQKBNR')).toBe(false); // rank sums to 9
+    expect(isValidFenPlacement('rnbqkbnr/pppppppp/8/8/8/PPPPPPPP/RNBQKBNR')).toBe(false); // only 7 ranks
+    expect(isValidFenPlacement('invalid')).toBe(false);
+  });
+
+  it('refines jittered VLM corners locally toward true checkerboard seams', () => {
+    const { imageData, corners: trueCorners } = renderSyntheticChessboardFrame(STARTING_FEN, {
+      width: 320,
+      height: 320,
+      tilt: 0.06,
+    });
+
+    // Simulate ~1.8% VLM pointing jitter on all 4 corners
+    const jittered: BoardCorners = [
+      [trueCorners[0][0] + 0.018, trueCorners[0][1] - 0.015],
+      [trueCorners[1][0] - 0.014, trueCorners[1][1] + 0.016],
+      [trueCorners[2][0] + 0.015, trueCorners[2][1] + 0.014],
+      [trueCorners[3][0] - 0.016, trueCorners[3][1] - 0.015],
+    ];
+
+    const initialErr = computeMeanCornerShift(jittered, trueCorners);
+    const result = refineBoardCornersLocally(imageData, jittered);
+    const refinedErr = computeMeanCornerShift(result.corners, trueCorners);
+
+    expect(result.improved).toBe(true);
+    expect(result.finalScore).toBeGreaterThan(result.initialScore);
+    expect(refinedErr).toBeLessThan(initialErr);
+  });
+
+  it('compares VLM placement against current position, pending opponent move, and legal moves', () => {
+    const startPlacement = STARTING_FEN.split(' ')[0];
+
+    // 1. Matches current position
+    const matchCurr = compareVlmPlacementWithGame(startPlacement, STARTING_FEN);
+    expect(matchCurr.kind).toBe('matched_current');
+    expect(matchCurr.discrepancies).toHaveLength(0);
+
+    // 2. Matches an unsubmitted legal move (1. e4)
+    const e4 = resolveUciMove(STARTING_FEN, 'e2e4')!;
+    const matchLegal = compareVlmPlacementWithGame(e4.fenAfter.split(' ')[0], STARTING_FEN);
+    expect(matchLegal.kind).toBe('matched_legal_move');
+    expect(matchLegal.matchedLegalMove?.uci).toBe('e2e4');
+
+    // 3. Matches pending opponent move placement (1... e5 after 1. e4)
+    const e5 = resolveUciMove(e4.fenAfter, 'e7e5')!;
+    const matchOpp = compareVlmPlacementWithGame(e5.fenAfter.split(' ')[0], e4.fenAfter, e5);
+    expect(matchOpp.kind).toBe('matched_opponent_move');
+    expect(matchOpp.matchedLegalMove?.uci).toBe('e7e5');
+
+    // 4. Detects genuine mismatch with exact squares
+    const badPlacement = 'rnbqkbnr/pppppppp/8/8/3P4/8/PPPPPPPP/RNBQKBNR'; // extra white pawn on d4
+    const mismatch = compareVlmPlacementWithGame(badPlacement, STARTING_FEN);
+    expect(mismatch.kind).toBe('mismatch');
+    expect(mismatch.discrepancies.some((d) => d.square === 'd4')).toBe(true);
+
+    // 5. Rejects invalid placement cleanly
+    const noFen = compareVlmPlacementWithGame('not-a-fen', STARTING_FEN);
+    expect(noFen.kind).toBe('no_fen');
+  });
+
+  it('computes frame fingerprints that detect real board changes vs identical frames', () => {
+    const f1 = renderSyntheticChessboardFrame(STARTING_FEN, { width: 160, height: 160 });
+    const e4 = resolveUciMove(STARTING_FEN, 'e2e4')!;
+    const f2 = renderSyntheticChessboardFrame(e4.fenAfter, { width: 160, height: 160 });
+
+    const fp1 = computeFrameFingerprint(f1.imageData);
+    const fp1Copy = computeFrameFingerprint(f1.imageData);
+    const fp2 = computeFrameFingerprint(f2.imageData);
+
+    expect(computeFingerprintDiff(fp1, fp1Copy)).toBe(0);
+    expect(computeFingerprintDiff(fp1, fp2)).toBeGreaterThan(0);
+  });
+
+  it('gates periodic auto-calibrate & sync intelligently to avoid wasting calls', () => {
+    const base = {
+      intervalSec: 60 as const,
+      onlyWhenChangedOrUncertain: true,
+      cameraActive: true,
+      tabVisible: true,
+      isBusy: false,
+      isHandPresent: false,
+      phase: 'YOUR_TURN',
+      lastConfidence: 0.92,
+      hasCalibratedWithAi: true,
+      nowMs: 120_000,
+      lastRunAtMs: 50_000,
+      frameDiffSinceLastRun: 0.004,
+    };
+
+    // Static, synced, high confidence -> skip!
+    expect(shouldTriggerPeriodicVlmSync(base)).toEqual({
+      shouldRun: false,
+      reason: 'static_and_synced',
+    });
+
+    // Disabled -> skip
+    expect(shouldTriggerPeriodicVlmSync({ ...base, intervalSec: 0 }).shouldRun).toBe(false);
+
+    // Hand in frame -> skip
+    expect(shouldTriggerPeriodicVlmSync({ ...base, isHandPresent: true }).shouldRun).toBe(false);
+
+    // Tab hidden -> skip
+    expect(shouldTriggerPeriodicVlmSync({ ...base, tabVisible: false }).shouldRun).toBe(false);
+
+    // Within cooldown -> skip
+    expect(shouldTriggerPeriodicVlmSync({ ...base, lastRunAtMs: 100_000 }).shouldRun).toBe(false);
+
+    // Not yet AI-calibrated -> run!
+    expect(
+      shouldTriggerPeriodicVlmSync({ ...base, hasCalibratedWithAi: false })
+    ).toEqual({ shouldRun: true, reason: 'initial_calibration' });
+
+    // Mismatch recovery -> run!
+    expect(
+      shouldTriggerPeriodicVlmSync({ ...base, phase: 'MISMATCH_RECOVERY' })
+    ).toEqual({ shouldRun: true, reason: 'needs_verification' });
+
+    // Frame changed significantly (board bumped / move made) -> run!
+    expect(
+      shouldTriggerPeriodicVlmSync({ ...base, frameDiffSinceLastRun: 0.06 })
+    ).toEqual({ shouldRun: true, reason: 'frame_changed' });
+
+    // Low CV confidence -> run!
+    expect(
+      shouldTriggerPeriodicVlmSync({ ...base, lastConfidence: 0.45 })
+    ).toEqual({ shouldRun: true, reason: 'low_confidence' });
+  });
+
+  it('handles vision proxy health and request responses cleanly', async () => {
+    const okHealthFetch = (async () =>
+      new Response(
+        JSON.stringify({
+          ok: true,
+          configured: true,
+          defaultModel: 'google/gemini-4-neon',
+          defaultShadowModel: 'google/gemini-4-hydrogen',
+          allowedModels: ['google/gemini-4-neon', 'google/gemini-4-hydrogen'],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )) as unknown as typeof fetch;
+
+    const health = await checkVisionProxyHealth('/api/vision', okHealthFetch);
+    expect(health.available).toBe(true);
+    expect(health.configured).toBe(true);
+
+    // Non-JSON HTML fallback (e.g. proxy not deployed yet)
+    const htmlFetch = (async () =>
+      new Response('<!doctype html><html></html>', {
+        status: 200,
+        headers: { 'Content-Type': 'text/html' },
+      })) as unknown as typeof fetch;
+    const unconfiguredHealth = await checkVisionProxyHealth('/api/vision', htmlFetch);
+    expect(unconfiguredHealth.available).toBe(false);
+
+    await expect(
+      requestVisionProxy(
+        { mode: 'calibrate', imageBase64: 'data:image/jpeg;base64,AAAA' },
+        { fetchFn: htmlFetch }
+      )
+    ).rejects.toThrow(/not deployed/i);
+
+    // Valid calibration response
+    const calibrateFetch = (async () =>
+      new Response(
+        JSON.stringify({
+          ok: true,
+          mode: 'calibrate',
+          model: 'google/gemini-4-neon',
+          boardVisible: true,
+          handPresent: false,
+          orientation: 'white',
+          corners: [
+            [0.15, 0.15],
+            [0.85, 0.15],
+            [0.85, 0.85],
+            [0.15, 0.85],
+          ],
+          fenPlacement: null,
+          matchesExpected: null,
+          discrepancies: [],
+          suggestedHint: null,
+          confidence: 0.94,
+          issues: [],
+          latencyMs: 850,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )) as unknown as typeof fetch;
+
+    const res = await requestVisionProxy(
+      { mode: 'calibrate', imageBase64: 'data:image/jpeg;base64,AAAA' },
+      { fetchFn: calibrateFetch }
+    );
+    expect(res.ok).toBe(true);
+    expect(res.orientation).toBe('white');
+    expect(res.corners).toHaveLength(4);
+  });
+
+  it('aggregates Neon vs Hydrogen shadow comparison metrics and costs', () => {
+    const costNeon = estimateUsageCostUsd('google/gemini-4-neon', {
+      promptTokens: 1000,
+      completionTokens: 400,
+      totalTokens: 1400,
+      costUsd: null,
+    });
+    const costHydrogen = estimateUsageCostUsd('google/gemini-4-hydrogen', {
+      promptTokens: 1000,
+      completionTokens: 400,
+      totalTokens: 1400,
+      costUsd: null,
+    });
+    expect(costNeon).toBeCloseTo(0.009, 6);
+    expect(costHydrogen).toBeCloseTo(0.0045, 6);
+
+    const entry1 = buildShadowLogEntry({
+      ok: true,
+      mode: 'calibrate_and_sync',
+      model: 'google/gemini-4-neon',
+      boardVisible: true,
+      handPresent: false,
+      orientation: 'white',
+      corners: [
+        [0.14, 0.15],
+        [0.86, 0.15],
+        [0.88, 0.86],
+        [0.12, 0.86],
+      ],
+      fenPlacement: STARTING_FEN.split(' ')[0],
+      matchesExpected: true,
+      discrepancies: [],
+      suggestedHint: 'Matches',
+      confidence: 0.95,
+      issues: [],
+      latencyMs: 1400,
+      usage: { promptTokens: 1000, completionTokens: 300, totalTokens: 1300, costUsd: 0.0075 },
+      shadow: {
+        ok: true,
+        model: 'google/gemini-4-hydrogen',
+        latencyMs: 900,
+        boardVisible: true,
+        handPresent: false,
+        orientation: 'white',
+        corners: [
+          [0.145, 0.15],
+          [0.855, 0.15],
+          [0.88, 0.86],
+          [0.12, 0.86],
+        ],
+        fenPlacement: STARTING_FEN.split(' ')[0],
+        confidence: 0.91,
+        usage: { promptTokens: 1000, completionTokens: 300, totalTokens: 1300, costUsd: 0.0038 },
+      },
+      shadowComparison: {
+        shadowModel: 'google/gemini-4-hydrogen',
+        latencyDeltaMs: -500,
+        orientationMatch: true,
+        meanCornerDelta: 0.0025,
+        fenExactMatch: true,
+        fenDiffSquares: 0,
+        primaryCostUsd: 0.0075,
+        shadowCostUsd: 0.0038,
+      },
+    });
+
+    expect(entry1).not.toBeNull();
+    const summary = summarizeShadowComparisons([entry1!]);
+    expect(summary.totalRuns).toBe(1);
+    expect(summary.avgPrimaryLatencyMs).toBe(1400);
+    expect(summary.avgShadowLatencyMs).toBe(900);
+    expect(summary.orientationAgreementRate).toBe(1);
+    expect(summary.fenExactMatchRate).toBe(1);
+    expect(summary.totalPrimaryCostUsd).toBeCloseTo(0.0075, 6);
+    expect(summary.totalShadowCostUsd).toBeCloseTo(0.0038, 6);
+  });
+});

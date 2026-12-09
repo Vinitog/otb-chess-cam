@@ -3,6 +3,7 @@ import {
   Activity,
   Bot,
   CheckCircle2,
+  Copy,
   Cpu,
   Download,
   Globe,
@@ -12,6 +13,7 @@ import {
   RefreshCw,
   Server,
   Sliders,
+  Sparkles,
   Trash2,
   UserPlus,
   Volume2,
@@ -28,8 +30,11 @@ import {
 } from '../platform/maia3.ts';
 import {
   VISION_ENGINE_CATALOG,
+  VLM_MODEL_OPTIONS,
+  type PeriodicSyncIntervalSec,
   type RemoteServerEngineId,
   type VisionEngineId,
+  type VlmModelId,
 } from '../cv/index.ts';
 import type { OtbGameController } from './useOtbGameController.ts';
 
@@ -70,6 +75,26 @@ export function SetupPanel({ controller, defaultOpen = true }: SetupPanelProps) 
   const [lichessAiTcIdx, setLichessAiTcIdx] = useState<number>(2); // 15+10
   const [lichessFriendName, setLichessFriendName] = useState<string>('');
   const [oauthClientId, setOauthClientId] = useState<string>('otb-chess-cam');
+  const [copiedShadowLog, setCopiedShadowLog] = useState<boolean>(false);
+
+  const handleCopyShadowLog = async () => {
+    try {
+      await navigator.clipboard.writeText(
+        JSON.stringify(
+          {
+            summary: controller.shadowComparisonSummary,
+            runs: controller.shadowComparisonLog,
+          },
+          null,
+          2
+        )
+      );
+      setCopiedShadowLog(true);
+      setTimeout(() => setCopiedShadowLog(false), 1800);
+    } catch {
+      // Clipboard may be unavailable in restricted contexts
+    }
+  };
 
   const isGameActive =
     controller.snapshot.phase !== 'IDLE' && controller.snapshot.phase !== 'GAME_OVER';
@@ -774,6 +799,240 @@ export function SetupPanel({ controller, defaultOpen = true }: SetupPanelProps) 
                   )}
                 </div>
               )}
+
+              {/* AI Vision Calibration & Sync Proxy Settings (Firebase Cloud Function) */}
+              <div className="subcard stack-sm">
+                <div className="row-between">
+                  <div className="subcard-title">
+                    <Sparkles size={15} className="text-cyan" /> AI Calibration &amp; Sync Proxy
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    disabled={controller.aiVisionHealthLoading}
+                    onClick={() => void controller.checkAiVisionHealth()}
+                  >
+                    <Activity size={13} />{' '}
+                    {controller.aiVisionHealthLoading ? 'Checking...' : 'Check Proxy'}
+                  </button>
+                </div>
+
+                <p className="muted-sm">
+                  Server-hosted OpenRouter VLM proxy at <code>/api/vision</code> for one-tap corner
+                  calibration, orientation detection, and mid-game position re-sync.
+                </p>
+
+                {controller.aiVisionHealth.checked && (
+                  <div className="health-summary">
+                    <span
+                      className={`pill ${
+                        controller.aiVisionHealth.available && controller.aiVisionHealth.configured
+                          ? 'pill-emerald'
+                          : 'pill-amber'
+                      }`}
+                    >
+                      {controller.aiVisionHealth.available && controller.aiVisionHealth.configured
+                        ? 'Proxy Ready'
+                        : controller.aiVisionHealth.available
+                          ? 'Key Not Set'
+                          : 'Proxy Offline'}
+                    </span>
+                    <span className="pill-sm">{controller.aiVisionCallCount} calls this session</span>
+                  </div>
+                )}
+
+                {controller.aiVisionHealth.error && (
+                  <div className="inline-alert alert-amber">{controller.aiVisionHealth.error}</div>
+                )}
+
+                <div className="field-group">
+                  <label htmlFor="ai-vision-model" className="field-label">
+                    Primary Vision Model
+                  </label>
+                  <select
+                    id="ai-vision-model"
+                    className="select-input"
+                    value={controller.aiVisionSettings.model}
+                    onChange={(e) =>
+                      controller.updateAiVisionSettings({ model: e.target.value as VlmModelId })
+                    }
+                  >
+                    {VLM_MODEL_OPTIONS.map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <label className="toggle-row">
+                  <span>
+                    <strong>Shadow Mode Comparison</strong>
+                    <small>Run a second model in parallel to collect latency, corner &amp; FEN diffs</small>
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={controller.aiVisionSettings.shadowCompareEnabled}
+                    onChange={(e) =>
+                      controller.updateAiVisionSettings({
+                        shadowCompareEnabled: e.target.checked,
+                      })
+                    }
+                  />
+                </label>
+
+                {controller.aiVisionSettings.shadowCompareEnabled && (
+                  <div className="field-group">
+                    <label htmlFor="ai-shadow-model" className="field-label">
+                      Shadow Comparison Model
+                    </label>
+                    <select
+                      id="ai-shadow-model"
+                      className="select-input"
+                      value={controller.aiVisionSettings.shadowModel}
+                      onChange={(e) =>
+                        controller.updateAiVisionSettings({
+                          shadowModel: e.target.value as VlmModelId,
+                        })
+                      }
+                    >
+                      {VLM_MODEL_OPTIONS.map((opt) => (
+                        <option key={opt.id} value={opt.id}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
+                {controller.shadowComparisonSummary.totalRuns > 0 && (
+                  <div className="subcard stack-xs">
+                    <div className="row-between">
+                      <strong>
+                        Shadow Benchmark ({controller.shadowComparisonSummary.totalRuns} runs)
+                      </strong>
+                      <div className="btn-row">
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          onClick={() => void handleCopyShadowLog()}
+                        >
+                          <Copy size={12} /> {copiedShadowLog ? 'Copied!' : 'Copy JSON'}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          onClick={controller.clearShadowComparisonLog}
+                        >
+                          <Trash2 size={12} /> Clear
+                        </button>
+                      </div>
+                    </div>
+                    <div className="muted-sm">
+                      Avg latency: Primary{' '}
+                      <strong>{controller.shadowComparisonSummary.avgPrimaryLatencyMs}ms</strong> vs
+                      Shadow{' '}
+                      <strong>{controller.shadowComparisonSummary.avgShadowLatencyMs}ms</strong>
+                    </div>
+                    <div className="muted-sm">
+                      {controller.shadowComparisonSummary.orientationAgreementRate !== null && (
+                        <>
+                          Orientation match:{' '}
+                          <strong>
+                            {Math.round(
+                              controller.shadowComparisonSummary.orientationAgreementRate * 100
+                            )}
+                            %
+                          </strong>
+                        </>
+                      )}
+                      {controller.shadowComparisonSummary.avgMeanCornerDelta !== null && (
+                        <>
+                          {' '}
+                          · Avg corner Δ:{' '}
+                          <strong>
+                            {(controller.shadowComparisonSummary.avgMeanCornerDelta * 100).toFixed(
+                              2
+                            )}
+                            %
+                          </strong>
+                        </>
+                      )}
+                      {controller.shadowComparisonSummary.fenExactMatchRate !== null && (
+                        <>
+                          {' '}
+                          · FEN match:{' '}
+                          <strong>
+                            {Math.round(controller.shadowComparisonSummary.fenExactMatchRate * 100)}%
+                          </strong>
+                        </>
+                      )}
+                    </div>
+                    <div className="muted-sm">
+                      Logged cost: Primary{' '}
+                      <strong>
+                        ${controller.shadowComparisonSummary.totalPrimaryCostUsd.toFixed(4)}
+                      </strong>{' '}
+                      vs Shadow{' '}
+                      <strong>
+                        ${controller.shadowComparisonSummary.totalShadowCostUsd.toFixed(4)}
+                      </strong>
+                    </div>
+                  </div>
+                )}
+
+                <div className="field-group">
+                  <span className="field-label">Periodic Auto-Calibrate &amp; Sync</span>
+                  <div className="chip-row">
+                    {([0, 30, 60, 120] as PeriodicSyncIntervalSec[]).map((sec) => (
+                      <button
+                        key={sec}
+                        type="button"
+                        className={`chip-btn ${
+                          controller.aiVisionSettings.periodicIntervalSec === sec ? 'active' : ''
+                        }`}
+                        onClick={() =>
+                          controller.updateAiVisionSettings({ periodicIntervalSec: sec })
+                        }
+                      >
+                        {sec === 0 ? 'Off' : `Every ${sec}s`}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <label className="toggle-row">
+                  <span>
+                    <strong>Smart Change Gate</strong>
+                    <small>Skip periodic calls when board is static &amp; synced</small>
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={controller.aiVisionSettings.onlyWhenChangedOrUncertain}
+                    onChange={(e) =>
+                      controller.updateAiVisionSettings({
+                        onlyWhenChangedOrUncertain: e.target.checked,
+                      })
+                    }
+                  />
+                </label>
+
+                <label className="toggle-row">
+                  <span>
+                    <strong>Local Checkerboard Corner Snap</strong>
+                    <small>Refine AI corners locally onto exact 8×8 seams</small>
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={controller.aiVisionSettings.autoRefineCorners}
+                    onChange={(e) =>
+                      controller.updateAiVisionSettings({
+                        autoRefineCorners: e.target.checked,
+                      })
+                    }
+                  />
+                </label>
+              </div>
             </div>
           )}
 

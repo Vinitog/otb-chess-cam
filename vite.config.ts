@@ -14,6 +14,13 @@ export default defineConfig({
       'Cross-Origin-Opener-Policy': 'same-origin',
       'Cross-Origin-Embedder-Policy': 'credentialless',
     },
+    proxy: {
+      '/api/vision': {
+        target: 'http://127.0.0.1:5001/otb-chess-cam/us-central1/visionProxy',
+        changeOrigin: true,
+        rewrite: (path) => path.replace(/^\/api\/vision/, ''),
+      },
+    },
   },
   preview: {
     host: true,
