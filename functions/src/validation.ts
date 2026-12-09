@@ -82,6 +82,8 @@ export interface NormalizedVisionResult {
   issues: string[];
   latencyMs: number;
   usage?: VisionUsageMetrics | null;
+  fallbackUsed?: boolean;
+  fallbackFromModel?: string | null;
   shadow?: VisionShadowResult | null;
   shadowComparison?: VisionShadowComparison | null;
 }

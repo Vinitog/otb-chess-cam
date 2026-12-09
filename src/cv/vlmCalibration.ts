@@ -218,6 +218,8 @@ export interface VlmVisionResponse {
   issues: string[];
   latencyMs: number;
   usage?: VlmUsageMetrics | null;
+  fallbackUsed?: boolean;
+  fallbackFromModel?: string | null;
   shadow?: VlmShadowResult | null;
   shadowComparison?: VlmShadowComparison | null;
 }

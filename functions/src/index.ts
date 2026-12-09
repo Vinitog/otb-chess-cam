@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { onRequest } from 'firebase-functions/v2/https';
 import { defineSecret } from 'firebase-functions/params';
 import * as logger from 'firebase-functions/logger';
@@ -59,20 +60,50 @@ function inferModeFromPath(path: string, bodyMode?: unknown): unknown {
 }
 
 interface OpenRouterCallParams {
+  requestId: string;
   apiKey: string;
   model: string;
   mode: VisionProxyMode;
   userPrompt: string;
   imageDataUrl: string;
   fallbackOrientation: 'white' | 'black';
+  reasoningEffort: 'minimal' | 'low';
   timeoutMs?: number;
+}
+
+interface OpenRouterCallOutput {
+  result: NormalizedVisionResult;
+  finishReason: string | null;
+  nativeFinishReason: string | null;
+  rawContent: string;
 }
 
 class UpstreamHttpError extends Error {
   readonly status: number;
-  constructor(status: number, message: string) {
+  readonly finishReason: string | null;
+  readonly nativeFinishReason: string | null;
+  readonly usage: VisionUsageMetrics | null;
+  readonly rawContentPreview: string | null;
+  readonly hasReasoning: boolean;
+
+  constructor(
+    status: number,
+    message: string,
+    meta?: {
+      finishReason?: string | null;
+      nativeFinishReason?: string | null;
+      usage?: VisionUsageMetrics | null;
+      rawContentPreview?: string | null;
+      hasReasoning?: boolean;
+    }
+  ) {
     super(message);
     this.status = status;
+    this.finishReason = meta?.finishReason ?? null;
+    this.nativeFinishReason = meta?.nativeFinishReason ?? null;
+    this.usage = meta?.usage ?? null;
+    this.rawContentPreview = meta?.rawContentPreview ?? null;
+    this.hasReasoning = Boolean(meta?.hasReasoning);
   }
 }
 
@@ -91,7 +122,7 @@ function parseUsage(rawUsage: unknown): VisionUsageMetrics | null {
   };
 }
 
-async function callOpenRouterVision(params: OpenRouterCallParams): Promise<NormalizedVisionResult> {
+async function callOpenRouterOnce(params: OpenRouterCallParams): Promise<OpenRouterCallOutput> {
   const startMs = Date.now();
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), params.timeoutMs ?? UPSTREAM_TIMEOUT_MS);
@@ -109,9 +140,9 @@ async function callOpenRouterVision(params: OpenRouterCallParams): Promise<Norma
       body: JSON.stringify({
         model: params.model,
         temperature: 0.1,
-        max_tokens: 1500,
-        // Cap internal reasoning tokens so Gemini 4 / Qwen4 / GPT-6 stay fast and cost-effective
-        reasoning: { effort: 'low' },
+        // Generous ceiling so internal reasoning tokens never starve message.content
+        max_tokens: 4096,
+        reasoning: { effort: params.reasoningEffort },
         response_format: { type: 'json_object' },
         messages: [
           { role: 'system', content: SYSTEM_PROMPT },
@@ -134,15 +165,39 @@ async function callOpenRouterVision(params: OpenRouterCallParams): Promise<Norma
       const status = upstreamResp.status === 429 ? 429 : 502;
       throw new UpstreamHttpError(
         status,
-        `OpenRouter upstream error (${upstreamResp.status}): ${errText.slice(0, 220) || upstreamResp.statusText}`
+        `OpenRouter upstream error (${upstreamResp.status}): ${errText.slice(0, 260) || upstreamResp.statusText}`
       );
     }
 
     const data = (await upstreamResp.json()) as {
-      choices?: Array<{ message?: { content?: string | Array<{ type?: string; text?: string }> } }>;
+      choices?: Array<{
+        finish_reason?: string;
+        native_finish_reason?: string;
+        message?: {
+          content?: string | Array<{ type?: string; text?: string }> | null;
+          reasoning?: string | null;
+          reasoning_details?: unknown;
+        };
+      }>;
       usage?: unknown;
+      error?: { message?: string; code?: number };
     };
-    const content = data.choices?.[0]?.message?.content;
+
+    const usage = parseUsage(data.usage);
+
+    if (data.error?.message) {
+      throw new UpstreamHttpError(502, `OpenRouter (${params.model}): ${data.error.message}`, {
+        usage,
+      });
+    }
+
+    const choice = data.choices?.[0];
+    const finishReason = choice?.finish_reason ?? null;
+    const nativeFinishReason = choice?.native_finish_reason ?? null;
+    const msg = choice?.message;
+    const hasReasoning = Boolean(msg?.reasoning || msg?.reasoning_details);
+    const content = msg?.content;
+
     const textContent =
       typeof content === 'string'
         ? content
@@ -151,16 +206,48 @@ async function callOpenRouterVision(params: OpenRouterCallParams): Promise<Norma
           : '';
 
     if (!textContent.trim()) {
-      throw new UpstreamHttpError(502, `OpenRouter (${params.model}) returned an empty response.`);
+      throw new UpstreamHttpError(
+        502,
+        `OpenRouter (${params.model}) returned an empty response (finish_reason=${finishReason ?? 'unknown'}).`,
+        {
+          finishReason,
+          nativeFinishReason,
+          usage,
+          rawContentPreview: null,
+          hasReasoning,
+        }
+      );
     }
 
-    return normalizeModelResponse(textContent, {
-      mode: params.mode,
-      model: params.model,
-      latencyMs: Date.now() - startMs,
-      fallbackOrientation: params.fallbackOrientation,
-      usage: parseUsage(data.usage),
-    });
+    try {
+      const result = normalizeModelResponse(textContent, {
+        mode: params.mode,
+        model: params.model,
+        latencyMs: Date.now() - startMs,
+        fallbackOrientation: params.fallbackOrientation,
+        usage,
+      });
+      return {
+        result,
+        finishReason,
+        nativeFinishReason,
+        rawContent: textContent,
+      };
+    } catch (parseErr) {
+      throw new UpstreamHttpError(
+        502,
+        `Model (${params.model}) returned unparseable JSON: ${
+          parseErr instanceof Error ? parseErr.message : 'parse error'
+        }`,
+        {
+          finishReason,
+          nativeFinishReason,
+          usage,
+          rawContentPreview: textContent.slice(0, 500),
+          hasReasoning,
+        }
+      );
+    }
   } catch (err) {
     if (err instanceof UpstreamHttpError) throw err;
     const isAbort = err instanceof Error && err.name === 'AbortError';
@@ -176,11 +263,43 @@ async function callOpenRouterVision(params: OpenRouterCallParams): Promise<Norma
   }
 }
 
+async function callOpenRouterWithRetry(params: OpenRouterCallParams): Promise<OpenRouterCallOutput> {
+  try {
+    return await callOpenRouterOnce(params);
+  } catch (err) {
+    // Retry once with minimal reasoning if the first attempt returned empty / truncated output
+    const shouldRetry =
+      err instanceof UpstreamHttpError &&
+      err.status === 502 &&
+      (err.finishReason === 'length' || err.message.includes('empty response'));
+
+    if (!shouldRetry) {
+      throw err;
+    }
+
+    logger.warn('vision_proxy_retry', {
+      requestId: params.requestId,
+      mode: params.mode,
+      model: params.model,
+      reason: err.message,
+      finishReason: err.finishReason,
+      usage: err.usage,
+      hasReasoning: err.hasReasoning,
+    });
+
+    return callOpenRouterOnce({
+      ...params,
+      reasoningEffort: 'minimal',
+      timeoutMs: Math.min(20_000, params.timeoutMs ?? UPSTREAM_TIMEOUT_MS),
+    });
+  }
+}
+
 export const visionProxy = onRequest(
   {
     region: 'us-central1',
     memory: '256MiB',
-    timeoutSeconds: 40,
+    timeoutSeconds: 45,
     maxInstances: 5,
     secrets: [openRouterApiKey],
   },
@@ -267,6 +386,7 @@ export const visionProxy = onRequest(
       return;
     }
 
+    const requestId = randomUUID().slice(0, 12);
     const payload = validated.value;
     const userPrompt = buildUserPrompt({
       mode: payload.mode,
@@ -275,43 +395,65 @@ export const visionProxy = onRequest(
       hintCorners: payload.hintCorners,
     });
     const fallbackOrientation = payload.expectedOrientation ?? 'white';
+    // Calibration only needs minimal thinking (fast & avoids reasoning token exhaustion); resync uses low.
+    const reasoningEffort: 'minimal' | 'low' =
+      payload.mode === 'calibrate' ? 'minimal' : 'low';
 
-    try {
-      const primaryPromise = callOpenRouterVision({
+    const primaryPromise = callOpenRouterWithRetry({
+      requestId,
+      apiKey,
+      model: payload.model,
+      mode: payload.mode,
+      userPrompt,
+      imageDataUrl: payload.imageDataUrl,
+      fallbackOrientation,
+      reasoningEffort,
+    });
+
+    interface ShadowRunOutcome {
+      shadow: VisionShadowResult;
+      fullResult: NormalizedVisionResult | null;
+      finishReason: string | null;
+      rawContent: string | null;
+    }
+
+    let shadowPromise: Promise<ShadowRunOutcome> | null = null;
+    if (payload.shadowModel) {
+      const shadowModel = payload.shadowModel;
+      const shadowStart = Date.now();
+      shadowPromise = callOpenRouterOnce({
+        requestId,
         apiKey,
-        model: payload.model,
+        model: shadowModel,
         mode: payload.mode,
         userPrompt,
         imageDataUrl: payload.imageDataUrl,
         fallbackOrientation,
-      });
-
-      let shadowPromise: Promise<VisionShadowResult> | null = null;
-      if (payload.shadowModel) {
-        const shadowModel = payload.shadowModel;
-        const shadowStart = Date.now();
-        shadowPromise = callOpenRouterVision({
-          apiKey,
-          model: shadowModel,
-          mode: payload.mode,
-          userPrompt,
-          imageDataUrl: payload.imageDataUrl,
-          fallbackOrientation,
-          timeoutMs: 22_000,
-        })
-          .then((r): VisionShadowResult => ({
+        reasoningEffort,
+        timeoutMs: 24_000,
+      })
+        .then((out): ShadowRunOutcome => ({
+          fullResult: out.result,
+          finishReason: out.finishReason,
+          rawContent: out.rawContent,
+          shadow: {
             ok: true,
             model: shadowModel,
-            latencyMs: r.latencyMs,
-            boardVisible: r.boardVisible,
-            handPresent: r.handPresent,
-            orientation: r.orientation,
-            corners: r.corners,
-            fenPlacement: r.fenPlacement,
-            confidence: r.confidence,
-            usage: r.usage ?? null,
-          }))
-          .catch((err): VisionShadowResult => ({
+            latencyMs: out.result.latencyMs,
+            boardVisible: out.result.boardVisible,
+            handPresent: out.result.handPresent,
+            orientation: out.result.orientation,
+            corners: out.result.corners,
+            fenPlacement: out.result.fenPlacement,
+            confidence: out.result.confidence,
+            usage: out.result.usage ?? null,
+          },
+        }))
+        .catch((err): ShadowRunOutcome => ({
+          fullResult: null,
+          finishReason: err instanceof UpstreamHttpError ? err.finishReason : null,
+          rawContent: err instanceof UpstreamHttpError ? err.rawContentPreview : null,
+          shadow: {
             ok: false,
             model: shadowModel,
             latencyMs: Date.now() - shadowStart,
@@ -321,47 +463,110 @@ export const visionProxy = onRequest(
             corners: null,
             fenPlacement: null,
             confidence: 0,
-            usage: null,
+            usage: err instanceof UpstreamHttpError ? err.usage : null,
             error: err instanceof Error ? err.message : 'Shadow model failed.',
-          }));
-      }
+          },
+        }));
+    }
 
-      const [primary, shadow] = await Promise.all([
-        primaryPromise,
-        shadowPromise ?? Promise.resolve(null),
-      ]);
+    const [primarySettled, shadowOutcome] = await Promise.all([
+      primaryPromise.then(
+        (value) => ({ ok: true as const, value }),
+        (error) => ({ ok: false as const, error })
+      ),
+      shadowPromise ?? Promise.resolve(null),
+    ]);
 
-      if (shadow) {
-        const comparison = computeShadowComparison(primary, shadow);
-        primary.shadow = shadow;
+    if (primarySettled.ok) {
+      const { result: primary, finishReason, nativeFinishReason, rawContent } = primarySettled.value;
+
+      if (shadowOutcome) {
+        const comparison = computeShadowComparison(primary, shadowOutcome.shadow);
+        primary.shadow = shadowOutcome.shadow;
         primary.shadowComparison = comparison;
-
-        // Structured Cloud Logging entry for offline analysis in GCP Logs Explorer
-        logger.info('vision_shadow_compare', {
-          mode: payload.mode,
-          primaryModel: primary.model,
-          shadowModel: shadow.model,
-          primaryLatencyMs: primary.latencyMs,
-          shadowLatencyMs: shadow.latencyMs,
-          latencyDeltaMs: comparison.latencyDeltaMs,
-          primaryConfidence: primary.confidence,
-          shadowConfidence: shadow.confidence,
-          orientationMatch: comparison.orientationMatch,
-          meanCornerDelta: comparison.meanCornerDelta,
-          fenExactMatch: comparison.fenExactMatch,
-          fenDiffSquares: comparison.fenDiffSquares,
-          primaryUsage: primary.usage ?? null,
-          shadowUsage: shadow.usage ?? null,
-          shadowOk: shadow.ok,
-          shadowError: shadow.error ?? null,
-        });
       }
+
+      logger.info('vision_proxy_response', {
+        requestId,
+        mode: payload.mode,
+        model: primary.model,
+        latencyMs: primary.latencyMs,
+        finishReason,
+        nativeFinishReason,
+        fallbackUsed: false,
+        boardVisible: primary.boardVisible,
+        handPresent: primary.handPresent,
+        orientation: primary.orientation,
+        corners: primary.corners,
+        fenPlacement: primary.fenPlacement,
+        matchesExpected: primary.matchesExpected,
+        discrepancies: primary.discrepancies,
+        suggestedHint: primary.suggestedHint,
+        confidence: primary.confidence,
+        issues: primary.issues,
+        usage: primary.usage ?? null,
+        rawContent: rawContent.slice(0, 1200),
+        shadow: shadowOutcome
+          ? {
+              ...shadowOutcome.shadow,
+              finishReason: shadowOutcome.finishReason,
+              rawContent: shadowOutcome.rawContent?.slice(0, 800) ?? null,
+            }
+          : null,
+        shadowComparison: primary.shadowComparison ?? null,
+      });
 
       res.status(200).json(primary);
-    } catch (err) {
-      const status = err instanceof UpstreamHttpError ? err.status : 502;
-      const msg = err instanceof Error ? err.message : 'Unexpected vision proxy error.';
-      res.status(status).json({ ok: false, error: msg });
+      return;
     }
+
+    // Primary failed — log full diagnostic details
+    const err = primarySettled.error;
+    const status = err instanceof UpstreamHttpError ? err.status : 502;
+    const msg = err instanceof Error ? err.message : 'Unexpected vision proxy error.';
+
+    logger.error('vision_proxy_error', {
+      requestId,
+      mode: payload.mode,
+      model: payload.model,
+      status,
+      error: msg,
+      finishReason: err instanceof UpstreamHttpError ? err.finishReason : null,
+      nativeFinishReason: err instanceof UpstreamHttpError ? err.nativeFinishReason : null,
+      usage: err instanceof UpstreamHttpError ? err.usage : null,
+      rawContentPreview: err instanceof UpstreamHttpError ? err.rawContentPreview : null,
+      hasReasoning: err instanceof UpstreamHttpError ? err.hasReasoning : false,
+      shadowFallbackAvailable: Boolean(shadowOutcome?.fullResult),
+    });
+
+    // If parallel shadow model succeeded, gracefully promote it instead of failing the user!
+    if (shadowOutcome?.fullResult) {
+      const promoted: NormalizedVisionResult = {
+        ...shadowOutcome.fullResult,
+        fallbackUsed: true,
+        fallbackFromModel: payload.model,
+      };
+      logger.info('vision_proxy_response', {
+        requestId,
+        mode: payload.mode,
+        model: promoted.model,
+        latencyMs: promoted.latencyMs,
+        finishReason: shadowOutcome.finishReason,
+        fallbackUsed: true,
+        fallbackFromModel: payload.model,
+        boardVisible: promoted.boardVisible,
+        handPresent: promoted.handPresent,
+        orientation: promoted.orientation,
+        corners: promoted.corners,
+        fenPlacement: promoted.fenPlacement,
+        confidence: promoted.confidence,
+        usage: promoted.usage ?? null,
+        rawContent: shadowOutcome.rawContent?.slice(0, 1200) ?? null,
+      });
+      res.status(200).json(promoted);
+      return;
+    }
+
+    res.status(status).json({ ok: false, error: msg });
   }
 );

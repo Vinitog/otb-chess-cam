@@ -1,0 +1,409 @@
+import { useEffect, useRef, useState } from 'react';
+import {
+  Camera,
+  CameraOff,
+  CheckCircle2,
+  Move,
+  RefreshCw,
+  RotateCw,
+  Sparkles,
+  SwitchCamera,
+  X,
+} from 'lucide-react';
+import type { BoardCorners, NormalizedPoint } from '../types/index.ts';
+import {
+  CORNER_LABELS,
+  DEFAULT_BOARD_CORNERS,
+  clampNormalized,
+  drawPerspectiveGridOverlay,
+} from './cameraUtils.ts';
+import type { OtbGameController } from './useOtbGameController.ts';
+
+interface CameraAlignCardProps {
+  controller: OtbGameController;
+  /** When true, always render the full camera view (e.g. inside the mid-game Camera modal). */
+  alwaysExpanded?: boolean;
+  /** Optional callback when the user finishes aligning in a modal. */
+  onDone?: () => void;
+}
+
+const CORNER_COLORS = ['#38bdf8', '#a78bfa', '#34d399', '#fbbf24'] as const;
+
+export function CameraAlignCard({
+  controller,
+  alwaysExpanded = false,
+  onDone,
+}: CameraAlignCardProps) {
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const stageRef = useRef<HTMLDivElement | null>(null);
+
+  const [manualAdjust, setManualAdjust] = useState<boolean>(false);
+  const [draggingIdx, setDraggingIdx] = useState<number | null>(null);
+  const [forceExpanded, setForceExpanded] = useState<boolean>(false);
+
+  const isSimulated = controller.engineId === 'simulated';
+  const showCollapsedReadyBar =
+    !alwaysExpanded &&
+    !forceExpanded &&
+    !manualAdjust &&
+    controller.cameraActive &&
+    controller.isBoardCalibrated &&
+    !controller.aiVisionError;
+
+  // Attach controller's live MediaStream to the visible <video> element
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video || showCollapsedReadyBar) return;
+    if (controller.cameraStream) {
+      video.srcObject = controller.cameraStream;
+      void video.play().catch(() => {
+        // Ignore muted autoplay promise rejection
+      });
+    } else {
+      video.srcObject = null;
+    }
+  }, [controller.cameraStream, showCollapsedReadyBar]);
+
+  // Draw 8x8 perspective grid overlay only once aligned or when manually adjusting
+  useEffect(() => {
+    if (showCollapsedReadyBar) return;
+    const canvas = overlayCanvasRef.current;
+    const stage = stageRef.current;
+    if (!canvas || !stage) return;
+
+    const shouldDrawGrid = controller.isBoardCalibrated || manualAdjust;
+
+    const renderOverlay = () => {
+      const rect = stage.getBoundingClientRect();
+      const w = Math.max(200, Math.round(rect.width));
+      const h = Math.max(150, Math.round(rect.height));
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w;
+        canvas.height = h;
+      }
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      if (!shouldDrawGrid) {
+        ctx.clearRect(0, 0, w, h);
+        return;
+      }
+      drawPerspectiveGridOverlay(ctx, w, h, controller.corners, { showHeatmap: false });
+    };
+
+    renderOverlay();
+    const observer =
+      typeof ResizeObserver !== 'undefined' ? new ResizeObserver(renderOverlay) : null;
+    observer?.observe(stage);
+    return () => observer?.disconnect();
+  }, [controller.corners, controller.isBoardCalibrated, manualAdjust, showCollapsedReadyBar]);
+
+  const updateCornerFromPointer = (idx: number, clientX: number, clientY: number) => {
+    const stage = stageRef.current;
+    if (!stage) return;
+    const rect = stage.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+
+    const nx = clampNormalized((clientX - rect.left) / rect.width);
+    const ny = clampNormalized((clientY - rect.top) / rect.height);
+    const next: BoardCorners = [
+      controller.corners[0],
+      controller.corners[1],
+      controller.corners[2],
+      controller.corners[3],
+    ];
+    next[idx] = [nx, ny] as NormalizedPoint;
+    controller.setCorners(next);
+  };
+
+  // Simulator mode slim bar
+  if (isSimulated && !alwaysExpanded) {
+    return (
+      <div className="flow-ready-bar is-sim">
+        <div className="flow-ready-left">
+          <Sparkles size={16} className="text-cyan" />
+          <div>
+            <strong>Simulator Mode</strong>
+            <span className="muted-sm">Testing without a physical camera</span>
+          </div>
+        </div>
+        <button
+          type="button"
+          className="btn btn-secondary btn-sm"
+          onClick={() => void controller.selectVisionEngine('classical-diff')}
+        >
+          Use Camera
+        </button>
+      </div>
+    );
+  }
+
+  // Collapsed green "Board Aligned" bar once Step 1 is done
+  if (showCollapsedReadyBar) {
+    return (
+      <div className="flow-ready-bar is-ready">
+        <div className="flow-ready-left">
+          <CheckCircle2 size={18} className="text-emerald" />
+          <div>
+            <strong>Board Aligned</strong>
+            <span className="muted-sm">
+              {controller.boardOrientation === 'white' ? 'White' : 'Black'} at bottom
+              {controller.aiVisionLastResult?.boardVisible
+                ? ` · ${Math.round(controller.aiVisionLastResult.confidence * 100)}%`
+                : ''}
+            </span>
+          </div>
+        </div>
+        <div className="btn-row">
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            onClick={() => setForceExpanded(true)}
+          >
+            Preview / Adjust
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  const handleAutoAlign = async () => {
+    setManualAdjust(false);
+    await controller.aiCalibrateBoard();
+  };
+
+  return (
+    <section className="panel flow-card stack-sm">
+      <div className="panel-header">
+        <div className="panel-title-row">
+          <span className="step-num">1</span>
+          <h3>Point Camera at Board</h3>
+        </div>
+        <div className="btn-row">
+          {controller.cameraActive && (
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={controller.stopCamera}
+              title="Turn off camera"
+            >
+              <CameraOff size={14} /> Stop
+            </button>
+          )}
+          {!alwaysExpanded && controller.isBoardCalibrated && (
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => {
+                setManualAdjust(false);
+                setForceExpanded(false);
+              }}
+            >
+              Done
+            </button>
+          )}
+        </div>
+      </div>
+
+      {controller.cameraError && (
+        <div className="inline-alert alert-rose">{controller.cameraError}</div>
+      )}
+
+      {controller.aiVisionError && (
+        <div className="inline-alert alert-rose">
+          <span>{controller.aiVisionError}</span>
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={controller.clearAiVisionError}
+            aria-label="Dismiss error"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
+
+      {/* Camera Viewport */}
+      <div
+        ref={stageRef}
+        className="camera-stage camera-stage-compact"
+        onPointerMove={(e) => {
+          if (draggingIdx === null) return;
+          e.preventDefault();
+          updateCornerFromPointer(draggingIdx, e.clientX, e.clientY);
+        }}
+        onPointerUp={() => setDraggingIdx(null)}
+        onPointerCancel={() => setDraggingIdx(null)}
+      >
+        <video ref={videoRef} className="camera-video" autoPlay playsInline muted />
+
+        {!controller.cameraActive && (
+          <div className="camera-placeholder">
+            <Camera size={34} className="text-cyan" />
+            <strong>Position your phone facing the chessboard</strong>
+            <span>Keep all 4 board corners visible in frame.</span>
+            <button
+              type="button"
+              className="btn btn-primary btn-lg"
+              onClick={() => void controller.startCamera()}
+            >
+              <Camera size={17} /> Turn On Camera
+            </button>
+            {!alwaysExpanded && (
+              <button
+                type="button"
+                className="text-link-btn"
+                onClick={() => void controller.selectVisionEngine('simulated')}
+              >
+                No board handy? Try Simulator instead
+              </button>
+            )}
+          </div>
+        )}
+
+        <canvas ref={overlayCanvasRef} className="camera-overlay-canvas" />
+
+        {/* Draggable corner handles ONLY shown when user taps "Adjust" */}
+        {controller.cameraActive &&
+          manualAdjust &&
+          controller.corners.map(([nx, ny], idx) => (
+            <button
+              key={CORNER_LABELS[idx]}
+              type="button"
+              className={`corner-handle ${draggingIdx === idx ? 'is-dragging' : ''}`}
+              style={{
+                left: `${nx * 100}%`,
+                top: `${ny * 100}%`,
+                borderColor: CORNER_COLORS[idx],
+              }}
+              aria-label={`Drag corner ${CORNER_LABELS[idx]}`}
+              onPointerDown={(e) => {
+                e.preventDefault();
+                e.currentTarget.setPointerCapture(e.pointerId);
+                setDraggingIdx(idx);
+              }}
+            >
+              <span className="corner-tag" style={{ backgroundColor: CORNER_COLORS[idx] }}>
+                {CORNER_LABELS[idx]}
+              </span>
+            </button>
+          ))}
+      </div>
+
+      {/* Primary Action Row when camera is active */}
+      {controller.cameraActive && (
+        <div className="stack-xs">
+          {!manualAdjust ? (
+            <>
+              <button
+                type="button"
+                className="btn btn-primary btn-lg full-width"
+                disabled={controller.aiVisionBusy !== null}
+                onClick={() => void handleAutoAlign()}
+              >
+                <Sparkles size={17} />
+                {controller.aiVisionBusy === 'calibrate'
+                  ? 'Aligning Board with AI...'
+                  : controller.isBoardCalibrated
+                    ? 'Re-Align Board with AI'
+                    : 'Auto-Align Board'}
+              </button>
+
+              <div className="flow-secondary-row">
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => void controller.switchCameraFacing()}
+                >
+                  <SwitchCamera size={14} />{' '}
+                  {controller.cameraFacingMode === 'environment' ? 'Rear Lens' : 'Front Lens'}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => setManualAdjust(true)}
+                >
+                  <Move size={14} /> Adjust Corners
+                </button>
+                {controller.isBoardCalibrated && (
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={controller.flipBoardOrientation}
+                  >
+                    <RotateCw size={14} />{' '}
+                    {controller.boardOrientation === 'white' ? 'White Bottom' : 'Black Bottom'}
+                  </button>
+                )}
+              </div>
+            </>
+          ) : (
+            <div className="stack-xs">
+              <div className="muted-sm">
+                Drag <strong>a8, h8, h1, a1</strong> onto the 4 outer corners of the 8×8 squares.
+              </div>
+              <div className="btn-row">
+                <button
+                  type="button"
+                  className="btn btn-emerald btn-sm"
+                  onClick={() => {
+                    controller.confirmManualCalibration();
+                    setManualAdjust(false);
+                    setForceExpanded(false);
+                    onDone?.();
+                  }}
+                >
+                  <CheckCircle2 size={14} /> Save Alignment
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={controller.flipBoardOrientation}
+                >
+                  <RotateCw size={14} /> Flip Side
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => controller.setCorners(DEFAULT_BOARD_CORNERS)}
+                >
+                  <RefreshCw size={14} /> Reset
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => setManualAdjust(false)}
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Concise AI alignment confirmation */}
+          {controller.aiVisionLastResult && !manualAdjust && (
+            <div
+              className={`inline-alert ${
+                controller.aiVisionLastResult.issues.length > 0 ||
+                !controller.aiVisionLastResult.boardVisible
+                  ? 'alert-amber'
+                  : 'alert-emerald'
+              }`}
+            >
+              <div>
+                <strong>
+                  {controller.aiVisionLastResult.boardVisible
+                    ? `Board aligned (${controller.aiVisionLastResult.orientation === 'white' ? 'White' : 'Black'} at bottom)`
+                    : 'Board not clearly visible'}
+                </strong>
+                {controller.aiVisionLastResult.issues.length > 0 && (
+                  <div className="muted-sm">{controller.aiVisionLastResult.issues.join(' · ')}</div>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}

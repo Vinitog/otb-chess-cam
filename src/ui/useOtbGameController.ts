@@ -119,6 +119,8 @@ export interface AiVisionLastResult {
   discrepancies: VlmDiscrepancy[];
   matchedLegalMove: MoveDetail | null;
   hint: string | null;
+  fallbackUsed: boolean;
+  fallbackFromModel: string | null;
   shadowComparison: VlmShadowComparison | null;
 }
 
@@ -299,6 +301,8 @@ export interface OtbGameController {
 
   corners: BoardCorners;
   setCorners: (corners: BoardCorners) => void;
+  isBoardCalibrated: boolean;
+  confirmManualCalibration: () => void;
   boardOrientation: BoardOrientation;
   flipBoardOrientation: () => void;
   autoDetectingCorners: boolean;
@@ -368,12 +372,12 @@ export function useOtbGameController(): OtbGameController {
     lichessAdapterRef.current = new LichessPlatformAdapter();
   }
 
-  // Vision engine ref (defaults to 'simulated' so dry-run works instantly without webcam)
+  // Vision engine ref (defaults to 'classical-diff' so live camera tracking works immediately with 0 MB download)
   const visionEngineRef = useRef<BoardVisionEngine | null>(null);
   if (!visionEngineRef.current) {
-    const sim = new SimulatedCameraEngine({ initialFen: STARTING_FEN, outputMode: 'hybrid' });
-    void sim.init();
-    visionEngineRef.current = sim;
+    const classical = new ClassicalDiffEngine({ corners: DEFAULT_BOARD_CORNERS });
+    void classical.init();
+    visionEngineRef.current = classical;
   }
 
   // Hidden offscreen video + canvas elements for camera frame capture
@@ -441,8 +445,8 @@ export function useOtbGameController(): OtbGameController {
   const [wakeLockActive, setWakeLockActive] = useState<boolean>(false);
 
   // Vision engine state
-  const [engineId, setEngineId] = useState<VisionEngineId>('simulated');
-  const engineIdRef = useRef<VisionEngineId>('simulated');
+  const [engineId, setEngineId] = useState<VisionEngineId>('classical-diff');
+  const engineIdRef = useRef<VisionEngineId>('classical-diff');
   const [engineReady, setEngineReady] = useState<boolean>(true);
   const [engineLoading, setEngineLoading] = useState<boolean>(false);
   const [engineError, setEngineError] = useState<string | null>(null);
@@ -467,6 +471,7 @@ export function useOtbGameController(): OtbGameController {
 
   const [corners, setCornersState] = useState<BoardCorners>(DEFAULT_BOARD_CORNERS);
   const cornersRef = useRef<BoardCorners>(DEFAULT_BOARD_CORNERS);
+  const [isBoardCalibrated, setIsBoardCalibrated] = useState<boolean>(false);
   const [boardOrientation, setBoardOrientation] = useState<BoardOrientation>('white');
   const orientationRef = useRef<BoardOrientation>('white');
   const [autoDetectingCorners, setAutoDetectingCorners] = useState<boolean>(false);
@@ -1238,6 +1243,7 @@ export function useOtbGameController(): OtbGameController {
         const res = await eng.requestAutoCornersFromFrame(img, true);
         if (res.detectedCorners) {
           setCorners(res.detectedCorners);
+          setIsBoardCalibrated(true);
           return;
         }
       } else if (eng instanceof NeuralWasmEngine && eng.isReady()) {
@@ -1248,6 +1254,7 @@ export function useOtbGameController(): OtbGameController {
         });
         if (obs.detectedCorners) {
           setCorners(obs.detectedCorners);
+          setIsBoardCalibrated(true);
           return;
         }
       }
@@ -1257,6 +1264,7 @@ export function useOtbGameController(): OtbGameController {
         const nextCorners =
           orientationRef.current === 'black' ? rotateCorners180(est.corners) : est.corners;
         setCorners(nextCorners);
+        setIsBoardCalibrated(true);
       } else {
         throw new Error('Could not detect board edges automatically — drag the 4 corner handles.');
       }
@@ -1288,6 +1296,11 @@ export function useOtbGameController(): OtbGameController {
       captureRefNextFrameRef.current = true;
     }
   }, [captureCurrentFrameImageData]);
+
+  const confirmManualCalibration = useCallback(() => {
+    setIsBoardCalibrated(true);
+    captureReferenceFrameNow();
+  }, [captureReferenceFrameNow]);
 
   const runLightingDiagnostics = useCallback(() => {
     const img = captureCurrentFrameImageData();
@@ -1428,6 +1441,7 @@ export function useOtbGameController(): OtbGameController {
             );
             cornersUpdated = true;
             hasCalibratedWithAiRef.current = true;
+            setIsBoardCalibrated(true);
 
             // Refresh diff baseline immediately on fresh calibration or camera bump
             const eng = visionEngineRef.current;
@@ -1518,6 +1532,8 @@ export function useOtbGameController(): OtbGameController {
           discrepancies,
           matchedLegalMove,
           hint,
+          fallbackUsed: Boolean(resp.fallbackUsed),
+          fallbackFromModel: resp.fallbackFromModel ?? null,
           shadowComparison: resp.shadowComparison ?? null,
         });
       } catch (err) {
@@ -2183,6 +2199,8 @@ export function useOtbGameController(): OtbGameController {
 
     corners,
     setCorners,
+    isBoardCalibrated,
+    confirmManualCalibration,
     boardOrientation,
     flipBoardOrientation,
     autoDetectingCorners,
