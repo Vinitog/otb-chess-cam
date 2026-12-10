@@ -15,10 +15,13 @@ import {
 import {
   applyHomography,
   computeHomography,
+  computeUprightPanelRotationDeg,
   isConvexQuad,
   type Point2D,
 } from './homography.ts';
 import type { ImageDataLike } from './wakeOnMotion.ts';
+
+export { computeUprightPanelRotationDeg };
 
 export type VlmMode = 'calibrate' | 'resync' | 'calibrate_and_sync' | 'disambiguate';
 
@@ -386,67 +389,6 @@ export function computeBoardCropRect(
     x1: clamp01(maxX + padX),
     y1: clamp01(maxY + padY),
   };
-}
-
-/**
- * Determine the 90-degree clockwise rotation (0 | 90 | 180 | 270) needed to orient a cropped
- * chessboard image upright (nearest edge at bottom, farthest edge at top, pieces standing
- * vertically) by comparing perspective foreshortening of opposite board edges in pixel space.
- */
-export function computeUprightPanelRotationDeg(
-  corners: BoardCorners | null | undefined,
-  frameWidth: number,
-  frameHeight: number
-): 0 | 90 | 180 | 270 {
-  if (!corners || !isConvexQuad(corners, 0.01) || frameWidth <= 0 || frameHeight <= 0) {
-    return 0;
-  }
-
-  const pts: [Point2D, Point2D, Point2D, Point2D] = [
-    [corners[0][0] * frameWidth, corners[0][1] * frameHeight],
-    [corners[1][0] * frameWidth, corners[1][1] * frameHeight],
-    [corners[2][0] * frameWidth, corners[2][1] * frameHeight],
-    [corners[3][0] * frameWidth, corners[3][1] * frameHeight],
-  ];
-
-  const edgeStats = (a: Point2D, b: Point2D) => ({
-    len: Math.hypot(b[0] - a[0], b[1] - a[1]),
-    mid: [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2] as Point2D,
-  });
-
-  // Pair A: rank 8 (0->1) vs rank 1 (2->3)
-  const e0 = edgeStats(pts[0], pts[1]);
-  const e2 = edgeStats(pts[2], pts[3]);
-  // Pair B: h-file (1->2) vs a-file (3->0)
-  const e1 = edgeStats(pts[1], pts[2]);
-  const e3 = edgeStats(pts[3], pts[0]);
-
-  const ratioA = Math.max(e0.len, e2.len) / Math.max(1, Math.min(e0.len, e2.len));
-  const ratioB = Math.max(e1.len, e3.len) / Math.max(1, Math.min(e1.len, e3.len));
-  const bestRatio = Math.max(ratioA, ratioB);
-
-  // Overhead / nearly orthographic camera: no meaningful foreshortening axis
-  if (bestRatio < 1.12) return 0;
-
-  const [nearMid, farMid] =
-    ratioA >= ratioB
-      ? e0.len >= e2.len
-        ? [e0.mid, e2.mid]
-        : [e2.mid, e0.mid]
-      : e1.len >= e3.len
-        ? [e1.mid, e3.mid]
-        : [e3.mid, e1.mid];
-
-  // Near -> Far vector points in the direction pieces lean/stand (want it pointing UP = -Y)
-  const dx = farMid[0] - nearMid[0];
-  const dy = farMid[1] - nearMid[1];
-
-  if (Math.abs(dx) > Math.abs(dy)) {
-    // Near->Far points right (+X) -> rotate 90° CCW (270° CW); left (-X) -> rotate 90° CW
-    return dx > 0 ? 270 : 90;
-  }
-  // Near->Far points down (+Y) -> upside-down, rotate 180°; up (-Y) -> already upright
-  return dy > 0 ? 180 : 0;
 }
 
 /**

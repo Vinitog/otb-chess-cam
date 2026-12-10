@@ -60,6 +60,8 @@ import {
   estimateBoardCorners,
   extractDisambiguationChangedSquares,
   hasObservationBoardChange,
+  inferOrientationFromCorners,
+  inferUprightPanelOrientation,
   isConvexQuad,
   refineBoardCornersLocally,
   requestVisionProxy,
@@ -91,6 +93,7 @@ import {
   extractSquareHeatmap,
   readTrackZoomCapabilities,
   requestCameraStream,
+  resolveGameStartOrientationAndCorners,
   stopMediaStreamTracks,
   syncEngineOrientationAndCorners,
   transitionCanonicalCorners,
@@ -814,16 +817,18 @@ export function useOtbGameController(): OtbGameController {
         setIsSeeking(false);
         setPlatformError(null);
         setTimeScrambleDismissedGameId(null);
-        const prevOrientation = orientationRef.current;
-        const nextOrientation: BoardOrientation = event.playerColor === 'b' ? 'black' : 'white';
-        orientationRef.current = nextOrientation;
-        setBoardOrientation(nextOrientation);
 
-        const nextCorners = transitionCanonicalCorners(
-          cornersRef.current,
-          prevOrientation,
-          nextOrientation
-        );
+        const { corners: nextCorners, orientation: nextOrientation } =
+          resolveGameStartOrientationAndCorners({
+            currentCorners: cornersRef.current,
+            currentOrientation: orientationRef.current,
+            playerColor: event.playerColor,
+            isBoardCalibrated: isBoardCalibratedRef.current,
+          });
+        if (nextOrientation !== orientationRef.current) {
+          orientationRef.current = nextOrientation;
+          setBoardOrientation(nextOrientation);
+        }
         if (nextCorners !== cornersRef.current) {
           cornersRef.current = nextCorners;
           setCornersState(nextCorners);
@@ -1504,6 +1509,15 @@ export function useOtbGameController(): OtbGameController {
     cornersRef.current = next;
     setCornersState(next);
     const eng = visionEngineRef.current;
+    if (isConvexQuad(next, 0.01)) {
+      const inferredOrient = inferOrientationFromCorners(next, orientationRef.current);
+      if (inferredOrient !== orientationRef.current) {
+        orientationRef.current = inferredOrient;
+        setBoardOrientation(inferredOrient);
+      }
+      syncEngineOrientationAndCorners(eng, next, inferredOrient);
+      return;
+    }
     try {
       eng?.setCorners?.(next);
     } catch {
@@ -1722,8 +1736,12 @@ export function useOtbGameController(): OtbGameController {
               meanRefinementShift = refined.meanShift;
             }
 
+            const resolvedOrientation = inferOrientationFromCorners(
+              finalCorners,
+              calResp.orientation
+            );
             const shiftFromCurrent = computeMeanCornerShift(cornersRef.current, finalCorners);
-            const orientationChanged = calResp.orientation !== orientationRef.current;
+            const orientationChanged = resolvedOrientation !== orientationRef.current;
             const shouldApplyCorners =
               (mode === 'calibrate' && trigger === 'manual') ||
               !hasCalibratedWithAiRef.current ||
@@ -1731,14 +1749,14 @@ export function useOtbGameController(): OtbGameController {
               orientationChanged;
 
             if (shouldApplyCorners) {
-              orientationRef.current = calResp.orientation;
-              setBoardOrientation(calResp.orientation);
+              orientationRef.current = resolvedOrientation;
+              setBoardOrientation(resolvedOrientation);
               cornersRef.current = finalCorners;
               setCornersState(finalCorners);
               syncEngineOrientationAndCorners(
                 visionEngineRef.current,
                 finalCorners,
-                calResp.orientation
+                resolvedOrientation
               );
               cornersUpdated = true;
               hasCalibratedWithAiRef.current = true;
@@ -1766,6 +1784,14 @@ export function useOtbGameController(): OtbGameController {
                   quality: 0.87,
                 }).dataUrl
               : rawImageBase64;
+            const syncExpectedOrientation = hasValidCorners
+              ? inferUprightPanelOrientation(
+                  activeCorners,
+                  img.width,
+                  img.height,
+                  orientationRef.current
+                )
+              : orientationRef.current;
             const syncResp = await requestVisionProxy({
               mode: 'resync',
               imageBase64: syncImageBase64,
@@ -1773,7 +1799,7 @@ export function useOtbGameController(): OtbGameController {
               model: settings.model,
               shadowModel: activeShadowModel,
               expectedFen: expectedFenForLog,
-              expectedOrientation: orientationRef.current,
+              expectedOrientation: syncExpectedOrientation,
             });
             setAiVisionCallCount((c) => c + 1);
             totalLatencyMs += syncResp.latencyMs;
@@ -1789,6 +1815,14 @@ export function useOtbGameController(): OtbGameController {
                 quality: 0.87,
               }).dataUrl
             : encodeFrameForVlm(img, 768, 0.82);
+          const syncExpectedOrientation = hasValidCorners
+            ? inferUprightPanelOrientation(
+                activeCorners,
+                img.width,
+                img.height,
+                orientationRef.current
+              )
+            : orientationRef.current;
           resp = await requestVisionProxy({
             mode: 'resync',
             imageBase64: syncImageBase64,
@@ -1796,7 +1830,7 @@ export function useOtbGameController(): OtbGameController {
             model: settings.model,
             shadowModel: activeShadowModel,
             expectedFen: expectedFenForLog,
-            expectedOrientation: orientationRef.current,
+            expectedOrientation: syncExpectedOrientation,
           });
           setAiVisionCallCount((c) => c + 1);
           totalLatencyMs += resp.latencyMs;
@@ -1989,14 +2023,25 @@ export function useOtbGameController(): OtbGameController {
             ? settings.shadowModel
             : undefined;
 
+        const hasValidCorners = isConvexQuad(cornersRef.current, 0.01);
+        const panelExpectedOrientation = hasValidCorners
+          ? inferUprightPanelOrientation(
+              cornersRef.current,
+              frameImg.width,
+              frameImg.height,
+              orientationRef.current
+            )
+          : orientationRef.current;
+
         const resp = await requestVisionProxy({
           mode: 'disambiguate',
           imageBase64: dataUrl,
           hasBeforeAfterSplit,
+          hasGridOverlay: hasValidCorners,
           model: settings.model,
           shadowModel: activeShadowModel,
           expectedFen: snap.currentFen,
-          expectedOrientation: orientationRef.current,
+          expectedOrientation: panelExpectedOrientation,
           pendingOpponentMove: pendingMove
             ? `${pendingMove.uci} (${pendingMove.san})`
             : undefined,

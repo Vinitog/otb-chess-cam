@@ -8,11 +8,13 @@ import {
   type MoveDetail,
   type NormalizedPoint,
   type PieceClassId,
+  type PlayerColor,
   type SyncPhase,
 } from '../types/index.ts';
 import {
   applyHomography,
   computeHomography,
+  inferOrientationFromCorners,
   rotateCorners180,
   type Point2D,
 } from '../cv/homography.ts';
@@ -821,6 +823,42 @@ export function transitionCanonicalCorners(
     return currentCorners;
   }
   return rotateCorners180(currentCorners);
+}
+
+/**
+ * Resolve canonical camera corners [a8, h8, h1, a1] and camera-view orientation when a
+ * new game starts:
+ * - If the board is ALREADY calibrated (AI Calibrate, manual corner drag, or auto-corners),
+ *   preserve the physical [a8, h8, h1, a1] corners verbatim! Starting a game as White or Black
+ *   changes the player's color (and 2D UI board view), NOT the physical chessboard sitting
+ *   under a fixed/side-mounted camera.
+ * - If the board is NOT calibrated yet (still on default uncalibrated corners), orient the
+ *   default corners to match the player's color.
+ */
+export function resolveGameStartOrientationAndCorners(params: {
+  currentCorners: BoardCorners;
+  currentOrientation: BoardOrientation;
+  playerColor: PlayerColor;
+  isBoardCalibrated: boolean;
+}): { corners: BoardCorners; orientation: BoardOrientation } {
+  if (params.isBoardCalibrated) {
+    return {
+      corners: params.currentCorners,
+      orientation: inferOrientationFromCorners(
+        params.currentCorners,
+        params.currentOrientation
+      ),
+    };
+  }
+  const nextOrientation: BoardOrientation = params.playerColor === 'b' ? 'black' : 'white';
+  return {
+    corners: transitionCanonicalCorners(
+      params.currentCorners,
+      params.currentOrientation,
+      nextOrientation
+    ),
+    orientation: nextOrientation,
+  };
 }
 
 /**

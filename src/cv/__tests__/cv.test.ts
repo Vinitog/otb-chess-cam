@@ -25,12 +25,15 @@ import {
   estimateBoardCorners,
   fenToSyntheticProbs,
   fitBoardFromSquareCenters,
+  inferOrientationFromCorners,
+  inferUprightPanelOrientation,
   invertHomography,
   parseFenToClasses,
   parseModelOutputs,
   parseRemoteObservation,
   requestAutoCorners,
   resizeRgbaTo320,
+  rotateNormalizedPoint,
   warpBoardGrid,
   type ImageDataLike,
   type NeuralInferenceRunner,
@@ -654,6 +657,152 @@ describe('NeuralWasmEngine', () => {
     }
     expect(runSpy).toHaveBeenCalledTimes(1);
     expect(engine.getWakeOnMotionStats().skipPercent).toBeGreaterThan(75);
+  });
+
+  it('infers raw and upright-rotated orientation accurately for sideways portrait cameras', () => {
+    // Real portrait 432x768 calibration: Black at bottom (y~0.78), White at top (y~0.29), h-file near left
+    const portraitCorners: BoardCorners = [
+      [0.604, 0.706], // a8
+      [0.159, 0.847], // h8
+      [0.185, 0.232], // h1
+      [0.628, 0.355], // a1
+    ];
+    expect(inferOrientationFromCorners(portraitCorners)).toBe('black');
+    // After 270° CW (90° CCW) upright rotation, White sits on the left -> 'white'
+    expect(inferUprightPanelOrientation(portraitCorners, 432, 768)).toBe('white');
+  });
+
+  it('rotates sideways portrait crops upright for MobileNetV4 and enforces 2D orientation against calibrated corners', async () => {
+    // 4x4 synthetic image with distinct colors in each quadrant:
+    // top-left=red, top-right=green, bottom-left=blue, bottom-right=yellow
+    const quadImg: ImageDataLike = {
+      width: 4,
+      height: 4,
+      data: new Uint8ClampedArray(4 * 4 * 4),
+    };
+    for (let y = 0; y < 4; y++) {
+      for (let x = 0; x < 4; x++) {
+        const p = (y * 4 + x) * 4;
+        const top = y < 2;
+        const left = x < 2;
+        quadImg.data[p] = top && left ? 255 : !top && !left ? 255 : 0; // R
+        quadImg.data[p + 1] = top && !left ? 255 : !top && !left ? 255 : 0; // G
+        quadImg.data[p + 2] = !top && left ? 255 : 0; // B
+        quadImg.data[p + 3] = 255;
+      }
+    }
+    // Rotate 270° CW (90° CCW): left edge (red top-left, blue bottom-left) moves to bottom (red bottom-left, blue bottom-right)
+    const rot270 = resizeRgbaTo320(quadImg, null, 4, 270);
+    const blIdx = (3 * 4 + 0) * 4; // bottom-left should be red (old top-left)
+    const brIdx = (3 * 4 + 3) * 4; // bottom-right should be blue (old bottom-left)
+    expect(rot270[blIdx]).toBe(255);
+    expect(rot270[blIdx + 1]).toBe(0);
+    expect(rot270[blIdx + 2]).toBe(0);
+    expect(rot270[brIdx]).toBe(0);
+    expect(rot270[brIdx + 2]).toBe(255);
+
+    // 2D calibrated reference-corner alignment works even for horizontal side-on boards (dy === 0)
+    const sideOnCorners: BoardCorners = [
+      [0.85, 0.15], // a8 (top-right)
+      [0.85, 0.85], // h8 (bottom-right)
+      [0.15, 0.85], // h1 (bottom-left)
+      [0.15, 0.15], // a1 (top-left)
+    ];
+    const probs = fenToSyntheticProbs(STARTING_FEN, 0.02);
+    // Build inverted predictions (rank 8 on left, rank 1 on right -> opposite of sideOnCorners)
+    const invertedSidePos = new Float32Array(192);
+    for (let i = 0; i < 64; i++) {
+      const row = i >> 3;
+      const col = i & 7;
+      invertedSidePos[i * 3] = 0.15 + (row / 7) * 0.7;
+      invertedSidePos[i * 3 + 1] = 0.85 - (col / 7) * 0.7;
+      invertedSidePos[i * 3 + 2] = 0.1;
+    }
+    const fixedSide = enforceBoardOrientation(
+      probs,
+      invertedSidePos,
+      null,
+      null,
+      'white',
+      sideOnCorners
+    );
+    expect(fixedSide.flipped180).toBe(true);
+    expect(fixedSide.probs[0][PieceClassIndex.wR]).toBeGreaterThan(0.9);
+
+    // End-to-end NeuralWasmEngine with sideways portrait calibration (Black at bottom) while playing White:
+    // MUST NOT flip 180° when runner predicts upright square centers matching calibrated corners!
+    const portraitCorners: BoardCorners = [
+      [0.604, 0.706],
+      [0.159, 0.847],
+      [0.185, 0.232],
+      [0.628, 0.355],
+    ];
+    const d4Fen = 'rnbqkbnr/pppppppp/8/8/3P4/8/PPP1PPPP/RNBQKBNR b KQkq - 0 1';
+    const d4Probs = fenToSyntheticProbs(d4Fen, 0.02);
+    const probsFlat = new Float32Array(832);
+    for (let sq = 0; sq < 64; sq++) {
+      for (let c = 0; c < 13; c++) probsFlat[sq * 13 + c] = d4Probs[sq][c];
+    }
+
+    // Compute the exact loose crop and 270°-rotated positions matching portraitCorners
+    const minX = 0.159;
+    const maxX = 0.628;
+    const minY = 0.232;
+    const maxY = 0.847;
+    const padX = Math.max(0.14 * (maxX - minX), 0.04);
+    const padY = Math.max(0.14 * (maxY - minY), 0.04);
+    const crop = {
+      x0: Math.max(0, minX - padX),
+      y0: Math.max(0, minY - padY),
+      x1: Math.min(1, maxX + padX),
+      y1: Math.min(1, maxY + padY),
+    };
+    const rotCorners = portraitCorners.map(([nx, ny]) => {
+      const ux = (nx - crop.x0) / (crop.x1 - crop.x0);
+      const uy = (ny - crop.y0) / (crop.y1 - crop.y0);
+      return rotateNormalizedPoint([ux, uy], 270);
+    }) as BoardCorners;
+    const Hrot = computeHomography(
+      [
+        [0, 0],
+        [8, 0],
+        [8, 8],
+        [0, 8],
+      ],
+      rotCorners
+    );
+    const posFlat = new Float32Array(192);
+    for (let i = 0; i < 64; i++) {
+      const [rx, ry] = applyHomography(Hrot, [(i & 7) + 0.5, (i >> 3) + 0.5]);
+      posFlat[i * 3] = rx;
+      posFlat[i * 3 + 1] = ry;
+      posFlat[i * 3 + 2] = 0.1;
+    }
+
+    const portraitEngine = new NeuralWasmEngine({
+      corners: portraitCorners,
+      orientation: 'black',
+      runner: {
+        init: vi.fn(async () => ({ threaded: false })),
+        run: vi.fn(async () => [probsFlat, posFlat, new Float32Array(128)]),
+        dispose: vi.fn(),
+      },
+    });
+    await portraitEngine.init();
+    const portraitFrame = makeSolidImage(432, 768, 120, 120, 120);
+    const obs = await portraitEngine.processFrameLike(
+      portraitFrame,
+      makeCtx({ timestamp: 2000, playerColor: 'w', corners: portraitCorners })
+    );
+    // White's d2->d4 pawn MUST remain on d4 (NOT flipped to e5!)
+    expect(obs.probs![squareToIndex('d4')][PieceClassIndex.wP]).toBeGreaterThan(0.9);
+    expect(obs.probs![squareToIndex('e5')][PieceClassIndex.Empty]).toBeGreaterThan(0.9);
+    // Un-rotated detectedCorners must match the original full-frame calibrated corners
+    expect(obs.detectedCorners).not.toBeNull();
+    expect(obs.detectedCorners![0][0]).toBeCloseTo(portraitCorners[0][0], 2);
+    expect(obs.detectedCorners![0][1]).toBeCloseTo(portraitCorners[0][1], 2);
+    expect(obs.detectedCorners![2][0]).toBeCloseTo(portraitCorners[2][0], 2);
+    expect(obs.detectedCorners![2][1]).toBeCloseTo(portraitCorners[2][1], 2);
   });
 });
 

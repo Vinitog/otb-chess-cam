@@ -8,11 +8,14 @@ import type {
   VisionFrameContext,
 } from '../types/index.ts';
 import {
+  computeUprightPanelRotationDeg,
   fitBoardFromSquareCenters,
   isConvexQuad,
   rotateCorners180,
+  unrotateNormalizedPoint,
   type BoardFitOptions,
   type BoardFitResult,
+  type QuarterTurnDeg,
 } from './homography.ts';
 import {
   WakeOnMotionGate,
@@ -119,13 +122,16 @@ function clamp01(v: number): number {
 
 /**
  * Resize an RGBA frame (or normalized sub-crop) directly to 320x320 uint8 NHWC RGBA
- * using bilinear interpolation. No pixel normalization is applied because
- * RGBANormalize is baked into the chesscam-mobilenetv4 .tflite graph (#11).
+ * using bilinear interpolation, optionally applying a 90°/180°/270° clockwise upright
+ * rotation so sideways portrait cameras present standing pieces to MobileNetV4.
+ * No pixel normalization is applied because RGBANormalize is baked into the
+ * chesscam-mobilenetv4 .tflite graph (#11).
  */
 export function resizeRgbaTo320(
   imageData: ImageDataLike,
   crop?: CropRect | null,
-  targetSize = NEURAL_INPUT_SIZE
+  targetSize = NEURAL_INPUT_SIZE,
+  rotationDeg: QuarterTurnDeg = 0
 ): Uint8Array {
   const { data: src, width, height } = imageData;
   const dst = new Uint8Array(targetSize * targetSize * 4);
@@ -144,18 +150,24 @@ export function resizeRgbaTo320(
 
   let outIdx = 0;
   for (let y = 0; y < targetSize; y++) {
-    const sy = y0 + ((y + 0.5) / targetSize) * cropH - 0.5;
-    const cy = sy < 0 ? 0 : sy > maxY ? maxY : sy;
-    const iy0 = Math.floor(cy);
-    const iy1 = iy0 < maxY ? iy0 + 1 : maxY;
-    const fy = cy - iy0;
-
+    const vRot = (y + 0.5) / targetSize;
     for (let x = 0; x < targetSize; x++) {
-      const sx = x0 + ((x + 0.5) / targetSize) * cropW - 0.5;
+      const uRot = (x + 0.5) / targetSize;
+      const [uSrc, vSrc] =
+        rotationDeg === 0
+          ? [uRot, vRot]
+          : unrotateNormalizedPoint([uRot, vRot], rotationDeg);
+
+      const sx = x0 + uSrc * cropW - 0.5;
+      const sy = y0 + vSrc * cropH - 0.5;
       const cx = sx < 0 ? 0 : sx > maxX ? maxX : sx;
+      const cy = sy < 0 ? 0 : sy > maxY ? maxY : sy;
       const ix0 = Math.floor(cx);
+      const iy0 = Math.floor(cy);
       const ix1 = ix0 < maxX ? ix0 + 1 : maxX;
+      const iy1 = iy0 < maxY ? iy0 + 1 : maxY;
       const fx = cx - ix0;
+      const fy = cy - iy0;
 
       const w00 = (1 - fx) * (1 - fy);
       const w10 = fx * (1 - fy);
@@ -234,8 +246,10 @@ export function parseModelOutputs(
 }
 
 /**
- * Check if the model's predicted rank-8 vs rank-1 vertical axis is inverted relative to
- * the locked player orientation ('white' => rank 8 nearer top; 'black' => rank 8 nearer bottom).
+ * Check if the model's predicted rank-8 -> rank-1 axis is 180-degree inverted relative to
+ * either the calibrated physical corners `[a8, h8, h1, a1]` (2D vector dot product, working
+ * at ANY camera angle including sideways portrait/landscape mounts) or the locked vertical
+ * camera orientation ('white' => rank 8 nearer top; 'black' => rank 8 nearer bottom).
  * If inverted, flips the 64 squares by 180 degrees and rotates corners accordingly.
  */
 export function enforceBoardOrientation(
@@ -243,28 +257,39 @@ export function enforceBoardOrientation(
   positions: Float32Array | null,
   centroids: Float32Array | null,
   corners: BoardCorners | null,
-  orientation: BoardOrientation
+  orientation: BoardOrientation,
+  referenceCorners?: BoardCorners | null
 ): { probs: SquareProbabilities; corners: BoardCorners | null; flipped180: boolean } {
+  let rank8X = 0;
   let rank8Y = 0;
+  let rank1X = 0;
   let rank1Y = 0;
   let count = 0;
 
   if (positions && positions.length >= EXPECTED_POSITIONS_LEN) {
     for (let f = 0; f < 8; f++) {
+      const x8 = positions[f * 3];
       const y8 = positions[f * 3 + 1];
+      const x1 = positions[(56 + f) * 3];
       const y1 = positions[(56 + f) * 3 + 1];
-      if (Number.isFinite(y8) && Number.isFinite(y1)) {
+      if (Number.isFinite(x8) && Number.isFinite(y8) && Number.isFinite(x1) && Number.isFinite(y1)) {
+        rank8X += x8;
         rank8Y += y8;
+        rank1X += x1;
         rank1Y += y1;
         count++;
       }
     }
   } else if (centroids && centroids.length >= EXPECTED_CENTROIDS_LEN) {
     for (let f = 0; f < 8; f++) {
+      const x8 = centroids[f * 2];
       const y8 = centroids[f * 2 + 1];
+      const x1 = centroids[(56 + f) * 2];
       const y1 = centroids[(56 + f) * 2 + 1];
-      if (Number.isFinite(y8) && Number.isFinite(y1)) {
+      if (Number.isFinite(x8) && Number.isFinite(y8) && Number.isFinite(x1) && Number.isFinite(y1)) {
+        rank8X += x8;
         rank8Y += y8;
+        rank1X += x1;
         rank1Y += y1;
         count++;
       }
@@ -275,13 +300,34 @@ export function enforceBoardOrientation(
     return { probs, corners, flipped180: false };
   }
 
+  rank8X /= count;
   rank8Y /= count;
+  rank1X /= count;
   rank1Y /= count;
-  const dy = rank1Y - rank8Y; // positive when rank 8 is above rank 1 in the image
 
-  // Only flip when vertical separation is unambiguous (ignore side-on edge case where |dy| < 0.06)
-  const shouldFlip =
-    (orientation === 'white' && dy < -0.06) || (orientation === 'black' && dy > 0.06);
+  let shouldFlip = false;
+  if (referenceCorners && isConvexQuad(referenceCorners, 0.005)) {
+    const expRank8X = 0.5 * (referenceCorners[0][0] + referenceCorners[1][0]);
+    const expRank8Y = 0.5 * (referenceCorners[0][1] + referenceCorners[1][1]);
+    const expRank1X = 0.5 * (referenceCorners[2][0] + referenceCorners[3][0]);
+    const expRank1Y = 0.5 * (referenceCorners[2][1] + referenceCorners[3][1]);
+
+    const predDx = rank1X - rank8X;
+    const predDy = rank1Y - rank8Y;
+    const expDx = expRank1X - expRank8X;
+    const expDy = expRank1Y - expRank8Y;
+    const predLen = Math.hypot(predDx, predDy);
+    const expLen = Math.hypot(expDx, expDy);
+    if (predLen >= 0.06 && expLen >= 0.06) {
+      const cosSim = (predDx * expDx + predDy * expDy) / (predLen * expLen);
+      shouldFlip = cosSim < -0.25;
+    }
+  } else {
+    const dy = rank1Y - rank8Y; // positive when rank 8 is above rank 1 in the image
+    // Only flip when vertical separation is unambiguous (ignore side-on edge case where |dy| < 0.06)
+    shouldFlip =
+      (orientation === 'white' && dy < -0.06) || (orientation === 'black' && dy > 0.06);
+  }
 
   if (!shouldFlip) {
     return { probs, corners, flipped180: false };
@@ -850,13 +896,64 @@ export class NeuralWasmEngine implements BoardVisionEngine {
     return rect;
   }
 
-  private mapCropCornersToFullFrame(corners: BoardCorners, crop: CropRect | null): BoardCorners {
-    if (!crop) return corners;
+  private mapCropPointToFullFrame(
+    pt: NormalizedPoint,
+    crop: CropRect | null,
+    rotDeg: QuarterTurnDeg
+  ): NormalizedPoint {
+    const [ux, uy] = rotDeg === 0 ? pt : unrotateNormalizedPoint(pt, rotDeg);
+    if (!crop) return [ux, uy];
     const cw = crop.x1 - crop.x0;
     const ch = crop.y1 - crop.y0;
-    return corners.map(
-      ([x, y]) => [crop.x0 + x * cw, crop.y0 + y * ch] as NormalizedPoint
-    ) as BoardCorners;
+    return [crop.x0 + ux * cw, crop.y0 + uy * ch];
+  }
+
+  private mapCropCornersToFullFrame(
+    corners: BoardCorners,
+    crop: CropRect | null,
+    rotDeg: QuarterTurnDeg = 0
+  ): BoardCorners {
+    if (!crop && rotDeg === 0) return corners;
+    return corners.map((pt) => this.mapCropPointToFullFrame(pt, crop, rotDeg)) as BoardCorners;
+  }
+
+  private mapCropPositionsToFullFrame(
+    positions: Float32Array | null,
+    crop: CropRect | null,
+    rotDeg: QuarterTurnDeg
+  ): Float32Array | null {
+    if (!positions || (!crop && rotDeg === 0)) return positions;
+    const out = new Float32Array(positions.length);
+    for (let i = 0; i < 64 && i * 3 + 2 < positions.length; i++) {
+      const [fx, fy] = this.mapCropPointToFullFrame(
+        [positions[i * 3], positions[i * 3 + 1]],
+        crop,
+        rotDeg
+      );
+      out[i * 3] = fx;
+      out[i * 3 + 1] = fy;
+      out[i * 3 + 2] = positions[i * 3 + 2];
+    }
+    return out;
+  }
+
+  private mapCropCentroidsToFullFrame(
+    centroids: Float32Array | null,
+    crop: CropRect | null,
+    rotDeg: QuarterTurnDeg
+  ): Float32Array | null {
+    if (!centroids || (!crop && rotDeg === 0)) return centroids;
+    const out = new Float32Array(centroids.length);
+    for (let i = 0; i < 64 && i * 2 + 1 < centroids.length; i++) {
+      const [fx, fy] = this.mapCropPointToFullFrame(
+        [centroids[i * 2], centroids[i * 2 + 1]],
+        crop,
+        rotDeg
+      );
+      out[i * 2] = fx;
+      out[i * 2 + 1] = fy;
+    }
+    return out;
   }
 
   async processFrame(imageData: ImageData, ctx: VisionFrameContext): Promise<BoardObservation> {
@@ -875,7 +972,8 @@ export class NeuralWasmEngine implements BoardVisionEngine {
 
     const activeOrientation: BoardOrientation =
       this.orientation ?? (ctx.playerColor === 'b' ? 'black' : 'white');
-    const roiCorners = ctx.corners ?? this.manualCorners ?? this.lastDetectedCorners;
+    const calibratedCorners = ctx.corners ?? this.manualCorners ?? null;
+    const roiCorners = calibratedCorners ?? this.lastDetectedCorners;
 
     // 1. Cheap Wake-on-Motion stillness gate
     const gate = this.wakeOnMotion.evaluate(imageData, ctx.timestamp, roiCorners);
@@ -907,38 +1005,45 @@ export class NeuralWasmEngine implements BoardVisionEngine {
       };
     }
 
-    // 3. Prepare 320x320 uint8 RGBA tensor (using loose corner crop if locked & healthy)
-    const cropSource =
-      this.consecutiveCropMisses >= 2 ? null : ctx.corners ?? this.manualCorners ?? this.lastDetectedCorners;
+    // 3. Prepare 320x320 uint8 RGBA tensor (using loose corner crop + upright rotation if sideways)
+    const cropSource = this.consecutiveCropMisses >= 2 ? null : roiCorners;
     const crop = this.computeLooseCrop(cropSource);
-    const inputRgba = resizeRgbaTo320(imageData, crop, NEURAL_INPUT_SIZE);
+    const rotDeg: QuarterTurnDeg = cropSource
+      ? computeUprightPanelRotationDeg(cropSource, imageData.width, imageData.height)
+      : 0;
+    const inputRgba = resizeRgbaTo320(imageData, crop, NEURAL_INPUT_SIZE, rotDeg);
 
     // 4. Execute neural inference & select outputs strictly by flat length
     const rawOutputs = await this.runner.run(inputRgba);
     const parsed = parseModelOutputs(rawOutputs);
 
-    // 5. Fit board outer corners via IRLS square-center homography
+    // 5. Fit board outer corners via IRLS square-center homography & map back to full-frame space
     let detectedCorners: BoardCorners | null = null;
     if (parsed.positions) {
       const fit = fitBoardFromSquareCenters(parsed.positions, this.boardFitOptions);
       this.lastFit = fit;
       if (fit.valid && fit.corners) {
-        detectedCorners = this.mapCropCornersToFullFrame(fit.corners, crop);
+        detectedCorners = this.mapCropCornersToFullFrame(fit.corners, crop, rotDeg);
         this.consecutiveCropMisses = 0;
       } else if (crop) {
         this.consecutiveCropMisses++;
       }
     }
 
-    // 6. Enforce locked orientation (prevents 180-degree symmetric-endgame flips)
+    const fullPositions = this.mapCropPositionsToFullFrame(parsed.positions, crop, rotDeg);
+    const fullCentroids = this.mapCropCentroidsToFullFrame(parsed.centroids, crop, rotDeg);
+
+    // 6. Enforce locked orientation (aligns 2D rank8->rank1 axis with calibrated corners when
+    //    available, or falls back to vertical orientation lock to prevent 180° endgame flips)
     let probs = parsed.probs;
     if (this.lockOrientation) {
       const oriented = enforceBoardOrientation(
         probs,
-        parsed.positions,
-        parsed.centroids,
+        fullPositions,
+        fullCentroids,
         detectedCorners,
-        activeOrientation
+        activeOrientation,
+        calibratedCorners
       );
       probs = oriented.probs;
       detectedCorners = oriented.corners;

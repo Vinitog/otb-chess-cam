@@ -12,6 +12,7 @@ import {
   formatClockMs,
   getPhaseDisplay,
   renderSyntheticChessboardFrame,
+  resolveGameStartOrientationAndCorners,
   stopMediaStreamTracks,
   syncEngineOrientationAndCorners,
   transitionCanonicalCorners,
@@ -22,7 +23,7 @@ import { RemotePythonEngine, type WebSocketLike } from '../../cv/remotePythonEng
 import { SimulatedCameraEngine } from '../../cv/simulatedEngine.ts';
 import { AudioFeedbackManager } from '../../audio/index.ts';
 import { LegalMoveTracker, STARTING_FEN, resolveUciMove } from '../../core/legalMoveTracker.ts';
-import type { BoardObservation } from '../../types/index.ts';
+import type { BoardCorners, BoardObservation } from '../../types/index.ts';
 
 describe('UI & Camera Utilities', () => {
   it('stops all existing MediaStreamTracks cleanly before lens switches (ChessCam#159 fix)', () => {
@@ -197,6 +198,47 @@ describe('UI & Camera Utilities', () => {
     expect(setOrientationSpy).toHaveBeenCalledWith('white');
     expect(setCornersSpy).toHaveBeenCalledTimes(1);
     expect(setCornersSpy).toHaveBeenCalledWith(blackCorners);
+  });
+
+  it('preserves already-calibrated physical corners on gameStart even when playerColor differs from camera orientation', () => {
+    // Real portrait side-mounted camera calibration where Black (ranks 7-8) sits near the bottom
+    // and White (ranks 1-2) sits near the top of the raw frame.
+    const calibratedSidePortraitCorners: BoardCorners = [
+      [0.604, 0.706], // a8 (bottom-right)
+      [0.159, 0.847], // h8 (bottom-left)
+      [0.185, 0.232], // h1 (top-left)
+      [0.628, 0.355], // a1 (top-right)
+    ];
+
+    // Starting a game as White MUST NOT rotate calibrated [a8,h8,h1,a1] corners 180° (which turned d2-d4 into e7-e5)
+    const asWhite = resolveGameStartOrientationAndCorners({
+      currentCorners: calibratedSidePortraitCorners,
+      currentOrientation: 'black',
+      playerColor: 'w',
+      isBoardCalibrated: true,
+    });
+    expect(asWhite.corners).toEqual(calibratedSidePortraitCorners);
+    expect(asWhite.orientation).toBe('black');
+
+    // Starting a game as Black also preserves calibrated corners verbatim
+    const asBlack = resolveGameStartOrientationAndCorners({
+      currentCorners: calibratedSidePortraitCorners,
+      currentOrientation: 'black',
+      playerColor: 'b',
+      isBoardCalibrated: true,
+    });
+    expect(asBlack.corners).toEqual(calibratedSidePortraitCorners);
+    expect(asBlack.orientation).toBe('black');
+
+    // Uncalibrated default corners still follow the player's color as a fallback
+    const uncalibratedBlack = resolveGameStartOrientationAndCorners({
+      currentCorners: DEFAULT_BOARD_CORNERS,
+      currentOrientation: 'white',
+      playerColor: 'b',
+      isBoardCalibrated: false,
+    });
+    expect(uncalibratedBlack.orientation).toBe('black');
+    expect(uncalibratedBlack.corners[0]).toEqual(DEFAULT_BOARD_CORNERS[2]);
   });
 
   it('serializes RemotePythonEngine processFrame strictly behind async setReferenceFrame', async () => {
