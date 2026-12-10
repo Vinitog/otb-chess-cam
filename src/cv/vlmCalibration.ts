@@ -875,6 +875,36 @@ export function shouldAutoEscalateToVlm(input: AutoEscalationGateInput): {
   };
 }
 
+/**
+ * Decide whether a VLM `mismatch` disambiguation verdict should trigger a spoken
+ * `MISMATCH_WARNING` cue (including illegal player moves during `YOUR_TURN`).
+ * Deduplicates against the last spoken board fingerprint so the warning speaks once
+ * per distinct wrong/illegal board state without nagging.
+ */
+export function shouldSpeakDisambiguateMismatch(input: {
+  phase: string;
+  hint: string | null | undefined;
+  frameDiffSinceLastSpoken: number;
+}): { shouldSpeak: boolean; text: string | null } {
+  const eligiblePhase =
+    input.phase === 'YOUR_TURN' ||
+    input.phase === 'MISMATCH_RECOVERY' ||
+    input.phase === 'AWAITING_OPPONENT_EXECUTION';
+  if (!eligiblePhase) {
+    return { shouldSpeak: false, text: null };
+  }
+  const trimmedHint = typeof input.hint === 'string' ? input.hint.trim() : '';
+  const text =
+    trimmedHint || (input.phase === 'YOUR_TURN' ? 'Illegal move. Please take it back.' : '');
+  if (!text) {
+    return { shouldSpeak: false, text: null };
+  }
+  if (input.frameDiffSinceLastSpoken < 0.015) {
+    return { shouldSpeak: false, text: null };
+  }
+  return { shouldSpeak: true, text };
+}
+
 /* ============================================================================
  * Cheap 16x16 Frame Fingerprint for Periodic Auto-Sync Change Gating
  * ========================================================================== */

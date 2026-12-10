@@ -67,6 +67,7 @@ import {
   requestVisionProxy,
   rotateCorners180,
   shouldAutoEscalateToVlm,
+  shouldSpeakDisambiguateMismatch,
   shouldTriggerPeriodicVlmSync,
   summarizeShadowComparisons,
   verifyVlmMoveAgainstLocalDiff,
@@ -1138,7 +1139,7 @@ export function useOtbGameController(): OtbGameController {
 
           // As soon as the user's hand enters the frame to move/fix a piece, silence any
           // ongoing repeat or mismatch warning so it never talks over them.
-          if (obs.isHandPresent && snap.pendingOpponent) {
+          if (obs.isHandPresent && (snap.pendingOpponent || snap.phase === 'YOUR_TURN')) {
             audioManagerRef.current?.cancelSpeechForTypes([
               'REPEAT_OPPONENT_MOVE',
               'MISMATCH_WARNING',
@@ -1242,6 +1243,9 @@ export function useOtbGameController(): OtbGameController {
             }
           } else {
             uncertainSinceMsRef.current = null;
+            if (isStillCleanFrame && !hasBoardChange && nextSnap.phase === 'YOUR_TURN') {
+              lastAiSpokenMismatchFpRef.current = null;
+            }
           }
         })
         .catch((err) => {
@@ -2230,22 +2234,24 @@ export function useOtbGameController(): OtbGameController {
                 : 'Refreshed clean camera reference.');
           }
           uncertainSinceMsRef.current = null;
+          lastAiSpokenMismatchFpRef.current = null;
         } else if (verdict === 'mismatch') {
           consecutiveUnchangedRef.current = 0;
           syncKind = 'mismatch';
           sm.deferOpponentRepeat(Date.now());
-          const isNewMismatchFrame =
-            computeFingerprintDiff(lastAiSpokenMismatchFpRef.current, fp) >= 0.015;
-          if (
-            hint &&
-            isNewMismatchFrame &&
-            (latestSnap.phase === 'MISMATCH_RECOVERY' ||
-              latestSnap.phase === 'AWAITING_OPPONENT_EXECUTION')
-          ) {
+          const speakDecision = shouldSpeakDisambiguateMismatch({
+            phase: latestSnap.phase,
+            hint,
+            frameDiffSinceLastSpoken: computeFingerprintDiff(
+              lastAiSpokenMismatchFpRef.current,
+              fp
+            ),
+          });
+          if (speakDecision.shouldSpeak && speakDecision.text) {
             lastAiSpokenMismatchFpRef.current = fp;
             audioManagerRef.current?.playCue({
               type: 'MISMATCH_WARNING',
-              text: hint,
+              text: speakDecision.text,
               priority: 'high',
               timestamp: Date.now(),
             });

@@ -581,7 +581,7 @@ export class AudioFeedbackManager implements AudioCueHandler {
             priority: cue.priority,
             cancelPending: true,
             cueType: cue.type,
-            preserveActiveCueTypes: ['PENDING_SEND_READOUT'],
+            preserveActiveCueTypes: ['PENDING_SEND_READOUT', 'ANNOUNCE_OPPONENT_MOVE'],
           });
         } else {
           this.cancelSpeech();

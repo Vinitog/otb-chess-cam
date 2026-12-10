@@ -18,6 +18,7 @@ import {
   refineBoardCornersLocally,
   requestVisionProxy,
   shouldAutoEscalateToVlm,
+  shouldSpeakDisambiguateMismatch,
   shouldTriggerPeriodicVlmSync,
   summarizeShadowComparisons,
   verifyVlmMoveAgainstLocalDiff,
@@ -529,5 +530,56 @@ describe('VLM Calibration & Sync Client', () => {
     const topChanged = extractTopChangedSquares(scores, 0.35, 6);
     expect(topChanged).toContain('e2');
     expect(topChanged).toContain('e4');
+  });
+
+  it('announces illegal moves on YOUR_TURN via shouldSpeakDisambiguateMismatch while deduplicating static frames', () => {
+    // Player moved king into check on YOUR_TURN -> MUST speak the VLM hint
+    expect(
+      shouldSpeakDisambiguateMismatch({
+        phase: 'YOUR_TURN',
+        hint: 'White moved the king from d3 to e3, which is illegal (into check from the black queen on e6).',
+        frameDiffSinceLastSpoken: 1,
+      })
+    ).toEqual({
+      shouldSpeak: true,
+      text: 'White moved the king from d3 to e3, which is illegal (into check from the black queen on e6).',
+    });
+
+    // Fallback phrasing if hint is omitted during YOUR_TURN
+    expect(
+      shouldSpeakDisambiguateMismatch({
+        phase: 'YOUR_TURN',
+        hint: null,
+        frameDiffSinceLastSpoken: 1,
+      })
+    ).toEqual({
+      shouldSpeak: true,
+      text: 'Illegal move. Please take it back.',
+    });
+
+    // Deduplicate same unchanged board state (< 0.015 diff) so it never nags repeatedly
+    expect(
+      shouldSpeakDisambiguateMismatch({
+        phase: 'YOUR_TURN',
+        hint: 'Illegal move.',
+        frameDiffSinceLastSpoken: 0.005,
+      }).shouldSpeak
+    ).toBe(false);
+
+    // Still speaks on opponent-verification mismatch phases, and stays silent on GAME_OVER / PENDING_SEND
+    expect(
+      shouldSpeakDisambiguateMismatch({
+        phase: 'MISMATCH_RECOVERY',
+        hint: 'Place the black queen on b1.',
+        frameDiffSinceLastSpoken: 0.08,
+      }).shouldSpeak
+    ).toBe(true);
+    expect(
+      shouldSpeakDisambiguateMismatch({
+        phase: 'GAME_OVER',
+        hint: 'Illegal move.',
+        frameDiffSinceLastSpoken: 1,
+      }).shouldSpeak
+    ).toBe(false);
   });
 });

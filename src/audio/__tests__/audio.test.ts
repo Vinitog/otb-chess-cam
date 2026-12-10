@@ -949,4 +949,56 @@ describe('AudioFeedbackManager — TTS hygiene, voice ranking, settings & captio
 
     manager.dispose();
   });
+
+  it('announces the final checkmating opponent move in full without GAME_EVENT cutting it off', () => {
+    const audioMock = createMockAudioContext('running');
+    const speechMock = createMockSpeechSynthesis();
+    const manager = new AudioFeedbackManager({
+      settings: { playerColor: 'w' },
+      soundEffects: new SoundEffects({ audioContextFactory: () => audioMock.ctx }),
+      speechSynthesis: speechMock.synth,
+      utteranceFactory: speechMock.utteranceFactory,
+    });
+
+    // Fool's mate: opponent plays d8h4 (Qh4#) delivering checkmate in a single terminal gameState event
+    const fsm = new GameSyncStateMachine();
+    fsm.startGame({
+      gameId: 'mate-end',
+      playerColor: 'w',
+      opponentName: 'Maia',
+      moves: ['f2f3', 'e7e5', 'g2g4'],
+      nowMs: 1000,
+    });
+
+    const actions = fsm.onPlatformEvent(
+      {
+        type: 'gameState',
+        gameId: 'mate-end',
+        moves: ['f2f3', 'e7e5', 'g2g4', 'd8h4'],
+        status: 'mate',
+        winner: 'b',
+      },
+      2000
+    );
+
+    const snap = fsm.getSnapshot();
+    const audioCues = actions.filter((a) => a.type === 'AUDIO_CUE').map((a) => a.cue);
+    expect(audioCues.map((c) => c.type)).toEqual(['ANNOUNCE_OPPONENT_MOVE', 'GAME_EVENT']);
+
+    const cancelsBefore = speechMock.getCancelCount();
+    for (const cue of audioCues) {
+      const lastMove = snap.moveHistory[snap.moveHistory.length - 1];
+      const matched = lastMove && cue.uci === lastMove.uci ? lastMove : undefined;
+      manager.playCue(cue, matched);
+    }
+
+    // GAME_EVENT must queue behind ANNOUNCE_OPPONENT_MOVE instead of canceling it!
+    expect(speechMock.getCancelCount()).toBe(cancelsBefore + 1); // only initial ANNOUNCE_OPPONENT_MOVE cancels prior
+    expect(speechMock.spokenUtterances.map((u) => u.text)).toEqual([
+      'Queen d 8 to h 4, checkmate',
+      'Checkmate. Black wins.',
+    ]);
+
+    manager.dispose();
+  });
 });

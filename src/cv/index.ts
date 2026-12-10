@@ -108,6 +108,7 @@ export {
   extractDisambiguationChangedSquares,
   verifyVlmMoveAgainstLocalDiff,
   shouldAutoEscalateToVlm,
+  shouldSpeakDisambiguateMismatch,
   computeFrameFingerprint,
   computeFingerprintDiff,
   computeMeanCornerShift,
