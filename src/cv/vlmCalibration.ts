@@ -11,6 +11,7 @@ import {
   indexToSquare,
   squareToIndex,
   enumerateLegalMoves,
+  resolveUciMove,
 } from '../core/legalMoveTracker.ts';
 import {
   applyHomography,
@@ -720,13 +721,18 @@ export function verifyVlmMoveAgainstLocalDiff(
   const fromBleedDiff = sampleBleedNeighbor(fromIdx, toIdx);
   const toBleedDiff = sampleBleedNeighbor(toIdx, fromIdx);
 
-  const fromSupported = fromDiff >= 0.18 || (fromDiff >= 0.12 && fromBleedDiff >= 0.28);
+  const isTallPiece = move.piece !== 'p';
+  const fromSupported =
+    fromDiff >= 0.18 || (isTallPiece && fromDiff >= 0.12 && fromBleedDiff >= 0.28);
   const isDirectRecapture = Boolean(
     options?.allowRecaptureOnSquare && move.to === options.allowRecaptureOnSquare
   );
   const toSupported =
-    isDirectRecapture || toDiff >= 0.18 || (toDiff >= 0.08 && toBleedDiff >= 0.28);
-  const peakOk = Math.max(fromDiff, toDiff, toBleedDiff) >= 0.28;
+    isDirectRecapture ||
+    (isTallPiece
+      ? toDiff >= 0.18 || (toDiff >= 0.08 && toBleedDiff >= 0.28)
+      : toDiff >= 0.15);
+  const peakOk = Math.max(fromDiff, toDiff, isTallPiece ? toBleedDiff : 0) >= 0.28;
 
   if (!fromSupported) {
     return { supported: false, fromDiff, toDiff, toBleedDiff, reason: 'origin_unchanged' };
@@ -752,6 +758,124 @@ export function verifyVlmMoveAgainstLocalDiff(
   }
 
   return { supported: true, fromDiff, toDiff, toBleedDiff, reason: 'supported' };
+}
+
+export interface OpponentVlmDisambiguationInput {
+  verdict: 'matched_opponent_move' | 'matched_opponent_and_player_move';
+  confidence: number;
+  detectedUci: string | null | undefined;
+  opponentMove: MoveDetail;
+  diffScores: readonly number[] | null | undefined;
+  perspectiveBleedDir?: readonly [number, number] | null;
+  localMismatchHint?: string | null;
+}
+
+export interface OpponentVlmDisambiguationDecision {
+  action:
+    | 'confirm_opponent'
+    | 'confirm_opponent_and_pending_send'
+    | 'reject_mismatch'
+    | 'reject_unchanged';
+  replyMove: MoveDetail | null;
+  mismatchHint: string | null;
+  reason: string;
+}
+
+function buildOpponentDiffMismatchHint(
+  opponentMove: MoveDetail,
+  diffReason: string,
+  localMismatchHint?: string | null
+): string {
+  if (diffReason === 'castling_rook_unchanged') {
+    return `Castling incomplete for ${opponentMove.spokenFull}. Please move the rook too.`;
+  }
+  if (diffReason === 'destination_unchanged') {
+    return `Board mismatch: ${opponentMove.to} looks unchanged. Please place ${opponentMove.spokenFull}.`;
+  }
+  if (diffReason === 'origin_unchanged') {
+    return `Board mismatch: ${opponentMove.from} looks unchanged. Please place ${opponentMove.spokenFull}.`;
+  }
+  const trimmedLocal = typeof localMismatchHint === 'string' ? localMismatchHint.trim() : '';
+  return trimmedLocal || `Board mismatch. Please place ${opponentMove.spokenFull}.`;
+}
+
+/**
+ * Guard VLM `matched_opponent_move` and `matched_opponent_and_player_move` verdicts against
+ * local physical square-change scores so VLM confirmation bias (e.g. confirming `e7e6` when the
+ * user actually placed the pawn on `d6`, or confirming `Be7` when `e7` is still empty) can NEVER
+ * falsely advance the game or overwrite the clean reference frame.
+ */
+export function resolveOpponentVlmDisambiguation(
+  input: OpponentVlmDisambiguationInput
+): OpponentVlmDisambiguationDecision {
+  const { opponentMove, diffScores, perspectiveBleedDir, localMismatchHint } = input;
+
+  if (input.verdict === 'matched_opponent_and_player_move' && input.detectedUci) {
+    const resolvedReply = resolveUciMove(opponentMove.fenAfter, input.detectedUci);
+    if (resolvedReply && input.confidence >= 0.85) {
+      const isDirectRecapture = resolvedReply.to === opponentMove.to;
+      const replyCheck = verifyVlmMoveAgainstLocalDiff(
+        resolvedReply,
+        diffScores,
+        perspectiveBleedDir,
+        { allowRecaptureOnSquare: opponentMove.to }
+      );
+      const oppCheckForCombo = verifyVlmMoveAgainstLocalDiff(
+        opponentMove,
+        diffScores,
+        perspectiveBleedDir,
+        isDirectRecapture ? { allowRecaptureOnSquare: opponentMove.to } : undefined
+      );
+      if (oppCheckForCombo.supported && replyCheck.supported) {
+        return {
+          action: 'confirm_opponent_and_pending_send',
+          replyMove: resolvedReply,
+          mismatchHint: null,
+          reason: 'combo_supported',
+        };
+      }
+    }
+  }
+
+  // Verify the opponent move itself (either primary matched_opponent_move or fallback when combo reply failed)
+  const oppCheck = verifyVlmMoveAgainstLocalDiff(opponentMove, diffScores, perspectiveBleedDir);
+  if (oppCheck.supported) {
+    return {
+      action: 'confirm_opponent',
+      replyMove: null,
+      mismatchHint: null,
+      reason:
+        input.verdict === 'matched_opponent_and_player_move'
+          ? 'opponent_only_supported'
+          : 'opponent_supported',
+    };
+  }
+
+  // Distinguish a real misplaced piece (mismatch warning) from an untouched/glare board (quiet reject)
+  const physicalPieceMoved =
+    oppCheck.reason === 'destination_unchanged' ||
+    oppCheck.reason === 'castling_rook_unchanged' ||
+    hasMeaningfulBoardChange(diffScores);
+
+  if (physicalPieceMoved) {
+    return {
+      action: 'reject_mismatch',
+      replyMove: null,
+      mismatchHint: buildOpponentDiffMismatchHint(
+        opponentMove,
+        oppCheck.reason,
+        localMismatchHint
+      ),
+      reason: `opponent_${oppCheck.reason}`,
+    };
+  }
+
+  return {
+    action: 'reject_unchanged',
+    replyMove: null,
+    mismatchHint: null,
+    reason: `opponent_${oppCheck.reason}_quiet`,
+  };
 }
 
 /**

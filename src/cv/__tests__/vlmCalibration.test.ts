@@ -17,6 +17,7 @@ import {
   isValidFenPlacement,
   refineBoardCornersLocally,
   requestVisionProxy,
+  resolveOpponentVlmDisambiguation,
   shouldAutoEscalateToVlm,
   shouldSpeakDisambiguateMismatch,
   shouldTriggerPeriodicVlmSync,
@@ -581,5 +582,123 @@ describe('VLM Calibration & Sync Client', () => {
         frameDiffSinceLastSpoken: 1,
       }).shouldSpeak
     ).toBe(false);
+  });
+
+  it('blocks hallucinated VLM opponent confirmations when e7-e6 is placed on d6 or Be7 leaves e7 empty', () => {
+    // Real Incident 1: Black played e7-e6, user moved pawn diagonally e7->d6 (leaving e6 empty).
+    // Even with oblique bleedDir [-1, 0] (where d6 is e6's bleed neighbor!) and faint 0.10 shadow on e6,
+    // a pawn destination cannot be rescued by bleed -> MUST reject VLM's 0.98 matched_opponent_move as mismatch!
+    const fenBeforeE6 = 'rnbqkb1r/ppp1pppp/5n2/3p4/2PP4/2N5/PP2PPPP/R1BQKBNR b KQkq - 2 3';
+    const e7e6 = resolveUciMove(fenBeforeE6, 'e7e6')!;
+    const wrongD6Diffs = new Array<number>(64).fill(0.02);
+    wrongD6Diffs[squareToIndex('e7')] = 0.82;
+    wrongD6Diffs[squareToIndex('d6')] = 0.85;
+    wrongD6Diffs[squareToIndex('e6')] = 0.10; // faint edge shadow only; e6 is empty
+
+    const resE6 = resolveOpponentVlmDisambiguation({
+      verdict: 'matched_opponent_move',
+      confidence: 0.98,
+      detectedUci: 'e7e6',
+      opponentMove: e7e6,
+      diffScores: wrongD6Diffs,
+      perspectiveBleedDir: [-1, 0],
+    });
+    expect(resE6.action).toBe('reject_mismatch');
+    expect(resE6.reason).toBe('opponent_destination_unchanged');
+    expect(resE6.mismatchHint).toContain('e6');
+
+    // Real Incident 2: Black played Be7 (f8e7), user moved bishop off f8 onto e6 / removed d6 leaving e7 empty.
+    const fenBeforeBe7 = 'rnbqkb1r/ppp2ppp/4pn2/3p2B1/2PP4/2N5/PP2PPPP/R2QKBNR b KQkq - 1 4';
+    const f8e7 = resolveUciMove(fenBeforeBe7, 'f8e7')!;
+    const wrongBe7Diffs = new Array<number>(64).fill(0.02);
+    wrongBe7Diffs[squareToIndex('f8')] = 0.78;
+    wrongBe7Diffs[squareToIndex('d6')] = 0.74;
+    wrongBe7Diffs[squareToIndex('e6')] = 0.56;
+    wrongBe7Diffs[squareToIndex('e7')] = 0.03;
+
+    const resBe7 = resolveOpponentVlmDisambiguation({
+      verdict: 'matched_opponent_move',
+      confidence: 0.98,
+      detectedUci: 'f8e7',
+      opponentMove: f8e7,
+      diffScores: wrongBe7Diffs,
+      perspectiveBleedDir: [-1, 0],
+    });
+    expect(resBe7.action).toBe('reject_mismatch');
+    expect(resBe7.reason).toBe('opponent_destination_unchanged');
+    expect(resBe7.mismatchHint).toContain('e7');
+
+    // Hallucinated combo (matched_opponent_and_player_move) when opponent's own destination e7 is untouched
+    // must NOT fall back to confirming opponent's move either!
+    const resFakeCombo = resolveOpponentVlmDisambiguation({
+      verdict: 'matched_opponent_and_player_move',
+      confidence: 0.95,
+      detectedUci: 'g1f3',
+      opponentMove: f8e7,
+      diffScores: wrongBe7Diffs,
+      perspectiveBleedDir: [-1, 0],
+    });
+    expect(resFakeCombo.action).toBe('reject_mismatch');
+    expect(resFakeCombo.reason).toBe('opponent_destination_unchanged');
+
+    // When the user actually fixes the board (moves pawn to e6), confirmation succeeds cleanly
+    const validE6Diffs = new Array<number>(64).fill(0.02);
+    validE6Diffs[squareToIndex('e7')] = 0.78;
+    validE6Diffs[squareToIndex('e6')] = 0.64;
+    expect(
+      resolveOpponentVlmDisambiguation({
+        verdict: 'matched_opponent_move',
+        confidence: 0.98,
+        detectedUci: 'e7e6',
+        opponentMove: e7e6,
+        diffScores: validE6Diffs,
+        perspectiveBleedDir: [-1, 0],
+      }).action
+    ).toBe('confirm_opponent');
+
+    // Valid combo where reply is a hallucination still safely falls back to confirm_opponent
+    // ONLY when the opponent move itself is physically verified
+    expect(
+      resolveOpponentVlmDisambiguation({
+        verdict: 'matched_opponent_and_player_move',
+        confidence: 0.95,
+        detectedUci: 'g1f3',
+        opponentMove: e7e6,
+        diffScores: validE6Diffs,
+        perspectiveBleedDir: [-1, 0],
+      }).action
+    ).toBe('confirm_opponent');
+
+    // Valid fast-play direct recapture combo (Black exd4 + White cxd4: d4 has White pawn before & after!)
+    const fenRecap = 'rnbqkbnr/ppp2ppp/8/4p3/3P4/2P5/PP2PPPP/RNBQKBNR b KQkq - 0 3';
+    const exd4 = resolveUciMove(fenRecap, 'e5d4')!;
+    const recapDiffs = new Array<number>(64).fill(0.02);
+    recapDiffs[squareToIndex('e5')] = 0.72;
+    recapDiffs[squareToIndex('c3')] = 0.75;
+    recapDiffs[squareToIndex('d4')] = 0.04; // White pawn replaced White pawn -> unchanged!
+    const resRecap = resolveOpponentVlmDisambiguation({
+      verdict: 'matched_opponent_and_player_move',
+      confidence: 0.94,
+      detectedUci: 'c3d4',
+      opponentMove: exd4,
+      diffScores: recapDiffs,
+      perspectiveBleedDir: null,
+    });
+    expect(resRecap.action).toBe('confirm_opponent_and_pending_send');
+    expect(resRecap.replyMove?.uci).toBe('c3d4');
+
+    // Quiet glare frame (no real board movement) must reject quietly without nagging mismatch
+    const glareOnlyDiffs = new Array<number>(64).fill(0.02);
+    glareOnlyDiffs[squareToIndex('b1')] = 0.24;
+    expect(
+      resolveOpponentVlmDisambiguation({
+        verdict: 'matched_opponent_move',
+        confidence: 0.85,
+        detectedUci: 'e7e6',
+        opponentMove: e7e6,
+        diffScores: glareOnlyDiffs,
+        perspectiveBleedDir: [-1, 0],
+      }).action
+    ).toBe('reject_unchanged');
   });
 });

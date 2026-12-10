@@ -65,6 +65,7 @@ import {
   isConvexQuad,
   refineBoardCornersLocally,
   requestVisionProxy,
+  resolveOpponentVlmDisambiguation,
   rotateCorners180,
   shouldAutoEscalateToVlm,
   shouldSpeakDisambiguateMismatch,
@@ -1248,7 +1249,11 @@ export function useOtbGameController(): OtbGameController {
             }
           } else {
             uncertainSinceMsRef.current = null;
-            if (isStillCleanFrame && !hasBoardChange && nextSnap.phase === 'YOUR_TURN') {
+            if (
+              isStillCleanFrame &&
+              !hasBoardChange &&
+              (nextSnap.phase === 'YOUR_TURN' || nextSnap.phase === 'AWAITING_OPPONENT_EXECUTION')
+            ) {
               lastAiSpokenMismatchFpRef.current = null;
             }
           }
@@ -2122,45 +2127,30 @@ export function useOtbGameController(): OtbGameController {
         let hint = resp.suggestedHint;
 
         if (
-          verdict === 'matched_opponent_move' &&
-          resp.confidence >= 0.72 &&
-          latestSnap.pendingOpponent
-        ) {
-          consecutiveUnchangedRef.current = 0;
-          syncKind = 'matched_opponent_move';
-          matchedLegalMove = latestSnap.pendingOpponent.move;
-          const actions = sm.confirmOpponentMoveManually(Date.now());
-          executeSyncActions(actions, frameImg);
-          syncSnapshot();
-          uncertainSinceMsRef.current = null;
-          lastEscalatedAtRef.current = 0;
-          lastEscalatedFingerprintRef.current = null;
-          lastAiSpokenMismatchFpRef.current = null;
-        } else if (
-          verdict === 'matched_opponent_and_player_move' &&
-          resp.detectedUci &&
+          (verdict === 'matched_opponent_move' ||
+            verdict === 'matched_opponent_and_player_move') &&
           resp.confidence >= 0.72 &&
           latestSnap.pendingOpponent
         ) {
           consecutiveUnchangedRef.current = 0;
           const oppMove = latestSnap.pendingOpponent.move;
-          const resolvedReply = resolveUciMove(oppMove.fenAfter, resp.detectedUci);
-          const replyCheck = resolvedReply
-            ? verifyVlmMoveAgainstLocalDiff(
-                resolvedReply,
-                effectiveSquareScores,
-                obs.perspectiveBleedDir,
-                { allowRecaptureOnSquare: oppMove.to }
-              )
-            : null;
+          const decision = resolveOpponentVlmDisambiguation({
+            verdict,
+            confidence: resp.confidence,
+            detectedUci: resp.detectedUci,
+            opponentMove: oppMove,
+            diffScores: effectiveSquareScores,
+            perspectiveBleedDir: obs.perspectiveBleedDir,
+            localMismatchHint: latestSnap.mismatch?.hint,
+          });
 
-          if (resolvedReply && resp.confidence >= 0.85 && replyCheck?.supported) {
+          if (decision.action === 'confirm_opponent_and_pending_send' && decision.replyMove) {
             // Route through cancelable PENDING_SEND (spoken readout + 1.5s undo window + Cancel)
             // rather than silently committing immediately.
             syncKind = 'matched_opponent_and_player_move';
-            matchedLegalMove = resolvedReply;
+            matchedLegalMove = decision.replyMove;
             const { result, actions } = sm.confirmOpponentAndStartPendingSend(
-              resolvedReply.uci,
+              decision.replyMove.uci,
               Date.now(),
               'vlm'
             );
@@ -2169,12 +2159,9 @@ export function useOtbGameController(): OtbGameController {
             if (result.ok) {
               uncertainSinceMsRef.current = null;
               lastAiSpokenMismatchFpRef.current = null;
-              hint = `AI confirmed opponent's ${oppMove.san} — sending ${resolvedReply.san}.`;
+              hint = `AI confirmed opponent's ${oppMove.san} — sending ${decision.replyMove.san}.`;
             }
-          } else {
-            // Physical diff did not support the claimed reply (e.g. phantom c7d8 or c5c4 when
-            // destination was untouched): safely confirm ONLY the opponent's move and anchor
-            // the reference frame so the player's actual move is evaluated cleanly next.
+          } else if (decision.action === 'confirm_opponent') {
             syncKind = 'matched_opponent_move';
             matchedLegalMove = oppMove;
             const actions = sm.confirmOpponentMoveManually(Date.now());
@@ -2184,7 +2171,40 @@ export function useOtbGameController(): OtbGameController {
             lastEscalatedAtRef.current = 0;
             lastEscalatedFingerprintRef.current = null;
             lastAiSpokenMismatchFpRef.current = null;
-            hint = `Confirmed opponent's ${oppMove.san} on the board.`;
+            if (verdict === 'matched_opponent_and_player_move') {
+              hint = `Confirmed opponent's ${oppMove.san} on the board.`;
+            }
+          } else if (decision.action === 'reject_mismatch') {
+            // Local physical diff contradicts VLM's opponent confirmation (e.g. pawn placed on d6
+            // instead of e6, or bishop missing from e7): keep reference frame untouched and warn!
+            syncKind = 'mismatch';
+            matchedLegalMove = null;
+            hint = decision.mismatchHint;
+            sm.deferOpponentRepeat(Date.now());
+            const speakDecision = shouldSpeakDisambiguateMismatch({
+              phase: latestSnap.phase,
+              hint: decision.mismatchHint,
+              frameDiffSinceLastSpoken: computeFingerprintDiff(
+                lastAiSpokenMismatchFpRef.current,
+                fp
+              ),
+            });
+            if (speakDecision.shouldSpeak && speakDecision.text) {
+              lastAiSpokenMismatchFpRef.current = fp;
+              audioManagerRef.current?.playCue({
+                type: 'MISMATCH_WARNING',
+                text: speakDecision.text,
+                priority: 'high',
+                timestamp: Date.now(),
+              });
+            }
+          } else {
+            // Untouched board with glare/noise where VLM falsely claimed opponent moved
+            syncKind = 'matched_current';
+            matchedLegalMove = null;
+            hint = null;
+            uncertainSinceMsRef.current = null;
+            sm.deferOpponentRepeat(Date.now());
           }
         } else if (
           verdict === 'matched_legal_move' &&

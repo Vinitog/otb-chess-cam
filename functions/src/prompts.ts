@@ -106,7 +106,7 @@ Rules:
 
     const changedHint =
       ctx.changedSquaresHint && ctx.changedSquaresHint.length > 0
-        ? `\n- Noisy local pixel-diff sensor noticed changes near: ${ctx.changedSquaresHint.join(', ')} (WARNING: this often includes glare, shadows, rim jitter, and 3D piece tops leaning 1-2 squares above their true base — NEVER trust this list blindly; ALWAYS verify directly from the BEFORE vs AFTER panels!).`
+        ? `\n- Local pixel-diff sensor noticed changes near: ${ctx.changedSquaresHint.join(', ')} (Note: this can include glare, shadows, rim jitter, or 3D piece tops leaning 1-2 squares above their true base — verify directly from BEFORE vs AFTER, and if an unexpected square changed while the expected destination is missing, inspect BOTH squares extra carefully!).`
         : '';
 
     if (ctx.pendingOpponentMove) {
@@ -115,10 +115,10 @@ Rules:
           ? `\n- Player's legal reply moves AFTER "${ctx.pendingOpponentMove}" (format "uci (SAN)"): ${ctx.legalMoves.join(', ')}`
           : '';
       const comboRule = replyMovesList
-        ? `\n  * "matched_opponent_and_player_move": STRICT — choose this ONLY if the expected opponent move IS executed AND a SECOND, DISTINCT piece of the player's color UNAMBIGUOUSLY moved between BEFORE and AFTER (its base clearly disappeared from its exact "from" square in BEFORE AND clearly appeared on its exact "to" square in AFTER, matching one UCI in the player's legal replies list above). Set "uci" to that PLAYER reply UCI.`
+        ? `\n  * "matched_opponent_and_player_move": STRICT — choose this ONLY if the expected opponent move passes Steps 1–3 below AND a SECOND, DISTINCT piece of the player's color UNAMBIGUOUSLY moved between BEFORE and AFTER (its base clearly disappeared from its exact "from" square in BEFORE AND clearly appeared on its exact "to" square in AFTER, matching one UCI in the player's legal replies list above). Set "uci" to that PLAYER reply UCI.`
         : '';
 
-      return `Task: Verify whether the opponent's expected move was executed on the physical board (or whether the player quickly played both the opponent's move and their own legal reply back-to-back).
+      return `Task: Strictly verify whether the opponent's expected move was accurately executed on the physical board (or whether the player made a mistake/illegal placement, has not moved yet, or quickly played both the opponent's move and their own legal reply back-to-back).
 ${splitDesc}${hintBlock}
 - Expected opponent move to verify: "${ctx.pendingOpponentMove}"${replyMovesList}${changedHint}
 
@@ -133,13 +133,19 @@ Return ONLY this JSON object:
 }
 Rules:
 - "verdict" MUST be one of:
-  * "matched_opponent_move": ONLY the expected opponent move IS now executed in the AFTER panel. Set "uci" to that opponent move's UCI string.${comboRule}
+  * "matched_opponent_move": ONLY when the expected opponent move passes ALL 4 verification steps below AND no other piece moved. Set "uci" to that opponent move's UCI string.${comboRule}
   * "unchanged": the board still looks like the BEFORE position (move not made yet). Set "uci": null.
-  * "mismatch": a piece was moved to the wrong square, castling is incomplete, OR an extra non-legal/out-of-sync piece move occurred. Set "uci": null and give a concise 1-sentence fix in "suggestedHint".
+  * "mismatch": the opponent's piece was placed on the WRONG square (even 1 square off!), the wrong piece was moved, a piece was removed/missing from the expected destination, castling is incomplete, OR an extra non-legal/out-of-sync piece move occurred. Set "uci": null and give a concise 1-sentence spoken fix in "suggestedHint" (e.g. "Wrong square: move the black pawn from d6 to e6." or "Black bishop is missing from e7; place it on e7.").
   * "hand_present": a hand/arm is currently blocking the board. Set "uci": null.
-- DEFAULT TO "matched_opponent_move" if only the opponent's piece moved! NEVER choose "matched_opponent_and_player_move" if the candidate reply's "from" square still contains the same piece in AFTER, or if the candidate reply's "to" square is visibly EMPTY in AFTER!
-- NEVER force an out-of-sync board move onto a wrong legal move (e.g. if a pawn actually moved c6->c5 while expectedFen already had a pawn on c5, c4 is visibly empty — do NOT report c5c4; report "mismatch" or "matched_opponent_move").
-- For sliding pieces (Rook, Queen, Bishop) moving along a rank or file, trace the ENTIRE line from the vacated square to locate the exact blue grid cell containing the piece's circular BASE in AFTER — confirm intermediate squares are visibly empty and never stop short on a closer empty square.
+- NEVER assume the human placed the opponent's piece on the right square! Players frequently drop a piece on an adjacent file/rank (e.g. d6 instead of e6, or e6 instead of e7) or remove the wrong piece.
+- MANDATORY 4-STEP VERIFICATION BEFORE OUTPUTTING "matched_opponent_move" OR "matched_opponent_and_player_move":
+  1. UNCHANGED CHECK: Compare BEFORE vs AFTER directly. If every piece is standing in the same place, return "verdict": "unchanged" with "uci": null.
+  2. EXACT ORIGIN CHECK: Inspect the expected opponent move's exact "from" square in BEFORE vs AFTER. The expected opponent piece MUST be visibly GONE from "from" in AFTER (for castling, BOTH king and rook must have vacated their origin squares).
+  3. EXACT DESTINATION BASE CHECK (CRITICAL): Inspect the expected opponent move's exact "to" square in AFTER by tracing down to the flat board plane inside that exact blue grid cell. Confirm the moved opponent piece's circular BASE is standing INSIDE that exact "to" square — NOT on a neighboring square and NOT absent! (For castling, verify BOTH king and rook bases on their exact destination squares.) If the expected "to" square is visibly EMPTY in AFTER (except when a verified player reply in "matched_opponent_and_player_move" is a direct recapture ON that exact square) or the piece actually landed on a different square, you MUST return "verdict": "mismatch" with "uci": null!
+  4. NO EXTRA UNEXPLAINED CHANGES: Confirm no other piece disappeared, appeared, or shifted illegally between BEFORE and AFTER (except a verified legal player reply for "matched_opponent_and_player_move"). If an extra piece was removed or displaced, return "verdict": "mismatch" with "uci": null!
+- NEVER choose "matched_opponent_and_player_move" if the candidate reply's "from" square still contains the same piece in AFTER, or if the candidate reply's "to" square is visibly EMPTY in AFTER.
+- NEVER force an out-of-sync board move onto a wrong legal move (e.g. if a pawn actually moved c6->c5 while expectedFen already had a pawn on c5, c4 is visibly empty — do NOT report c5c4; report "mismatch").
+- For sliding pieces (Rook, Queen, Bishop) moving along a rank, file, or diagonal, trace the ENTIRE line from the vacated square to locate the exact blue grid cell containing the piece's circular BASE in AFTER — confirm intermediate squares are visibly empty and never stop short on a closer empty square.
 - Ignore shadows, lighting shifts, or tall pieces leaning over adjacent empty squares.`;
     }
 

@@ -382,6 +382,21 @@ test('resync and calibrate_and_sync prompts read blind without expectedFen to pr
   assert.match(disambigPrompt, /DESTINATION BASE CHECK/i);
   assert.match(disambigPrompt, /UNCHANGED CHECK/i);
 
+  const oppDisambigPrompt = buildUserPrompt({
+    mode: 'disambiguate',
+    expectedFen: 'rnbqkb1r/ppp1pppp/5n2/3p4/2PP4/2N5/PP2PPPP/R1BQKBNR b KQkq - 2 3',
+    expectedOrientation: 'white',
+    hasBeforeAfterSplit: true,
+    pendingOpponentMove: 'e7e6 (e6)',
+    changedSquaresHint: ['e7', 'd6'],
+    legalMoves: ['c1g5 (Bg5)', 'g1f3 (Nf3)'],
+  });
+  assert.equal(oppDisambigPrompt.includes('DEFAULT TO "matched_opponent_move"'), false);
+  assert.match(oppDisambigPrompt, /EXACT ORIGIN CHECK/i);
+  assert.match(oppDisambigPrompt, /EXACT DESTINATION BASE CHECK/i);
+  assert.match(oppDisambigPrompt, /NO EXTRA UNEXPLAINED CHANGES/i);
+  assert.match(oppDisambigPrompt, /WRONG square/i);
+
   const validReq = validateVisionRequest(
     {
       mode: 'resync',
