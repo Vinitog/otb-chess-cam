@@ -4,12 +4,14 @@ import {
   checkVisionProxyHealth,
   compareVlmPlacementWithGame,
   computeBoardCropRect,
+  computeBoardFingerprint,
   computeFingerprintDiff,
   computeFrameFingerprint,
   computeMeanCornerShift,
   computeObservationSquareChangeScores,
   computeUprightPanelRotationDeg,
   estimateUsageCostUsd,
+  evaluateStartBoardSetup,
   extractDisambiguationChangedSquares,
   extractTopChangedSquares,
   hasMeaningfulBoardChange,
@@ -700,5 +702,110 @@ describe('VLM Calibration & Sync Client', () => {
         perspectiveBleedDir: [-1, 0],
       }).action
     ).toBe('reject_unchanged');
+  });
+
+  it('computes exposure-invariant board-cropped fingerprints that ignore background motion and exposure drift', () => {
+    const rendered = renderSyntheticChessboardFrame(STARTING_FEN, { width: 200, height: 200 });
+    const base = rendered.imageData;
+    const corners = rendered.corners;
+    const rect = computeBoardCropRect(corners, 0.02);
+
+    // 1. Shift global brightness by +24 inside the board (auto-exposure drift) + alter outer table border
+    const drifted = {
+      width: base.width,
+      height: base.height,
+      data: new Uint8ClampedArray(base.data),
+    };
+    for (let y = 0; y < base.height; y++) {
+      for (let x = 0; x < base.width; x++) {
+        const idx = (y * base.width + x) * 4;
+        const nx = x / base.width;
+        const ny = y / base.height;
+        const outsideBoard = nx < rect.x0 || nx > rect.x1 || ny < rect.y0 || ny > rect.y1;
+        if (outsideBoard) {
+          drifted.data[idx] = 20;
+          drifted.data[idx + 1] = 20;
+          drifted.data[idx + 2] = 20;
+        } else {
+          drifted.data[idx] = Math.min(255, drifted.data[idx] + 24);
+          drifted.data[idx + 1] = Math.min(255, drifted.data[idx + 1] + 24);
+          drifted.data[idx + 2] = Math.min(255, drifted.data[idx + 2] + 24);
+        }
+      }
+    }
+
+    // Raw full-frame fingerprint spikes > 0.05 on exposure + background shift,
+    // while mean-centered board fingerprint stays near zero (< 0.01)!
+    const rawDiff = computeFingerprintDiff(
+      computeFrameFingerprint(base),
+      computeFrameFingerprint(drifted)
+    );
+    const boardDiff = computeFingerprintDiff(
+      computeBoardFingerprint(base, corners),
+      computeBoardFingerprint(drifted, corners)
+    );
+    expect(rawDiff).toBeGreaterThan(0.05);
+    expect(boardDiff).toBeLessThan(0.01);
+
+    // 2. Placing a dark piece inside the board ROI produces a clear board fingerprint delta
+    const pieceMoved = {
+      width: base.width,
+      height: base.height,
+      data: new Uint8ClampedArray(base.data),
+    };
+    for (let y = 80; y < 120; y++) {
+      for (let x = 80; x < 120; x++) {
+        const idx = (y * base.width + x) * 4;
+        pieceMoved.data[idx] = 15;
+        pieceMoved.data[idx + 1] = 15;
+        pieceMoved.data[idx + 2] = 15;
+      }
+    }
+    const moveDiff = computeFingerprintDiff(
+      computeBoardFingerprint(base, corners),
+      computeBoardFingerprint(pieceMoved, corners)
+    );
+    expect(moveDiff).toBeGreaterThan(0.025);
+  });
+
+  it('verifies starting board setup and generates natural spoken hints for misplaced or swapped pieces', () => {
+    const startPlacement = STARTING_FEN.split(' ')[0];
+    const e4Move = resolveUciMove(STARTING_FEN, 'e2e4')!;
+
+    // 1. Exact starting position passes cleanly (even when playing Black with pending 1. e4)
+    expect(evaluateStartBoardSetup(startPlacement, STARTING_FEN, e4Move)).toEqual({
+      status: 'ok',
+      hint: 'Board setup verified.',
+      discrepancies: [],
+      alreadyMoved: false,
+    });
+
+    // 2. Real session bug: two black pawns left out on d5 and e6 instead of d7 and e7
+    const strayPawns = 'rnbqkbnr/ppp2ppp/4p3/3p4/8/8/PPPPPPPP/RNBQKBNR';
+    const resStray = evaluateStartBoardSetup(strayPawns, STARTING_FEN, e4Move);
+    expect(resStray.status).toBe('mismatch');
+    expect(resStray.discrepancies).toHaveLength(4);
+    expect(resStray.hint).toMatch(/Check board setup\./);
+    expect(resStray.hint).toMatch(/Move black pawn from d5 to d7/i);
+    expect(resStray.hint).toMatch(/Move black pawn from e6 to e7/i);
+
+    // 3. Real session test: white pawn on c3 instead of c2 + white f1/g1 bishop & knight swapped
+    const swappedAndPawn = 'rnbqkbnr/pppppppp/8/8/8/2P5/PP1PPPPP/RNBQKNBR';
+    const resSwap = evaluateStartBoardSetup(swappedAndPawn, STARTING_FEN, null);
+    expect(resSwap.status).toBe('mismatch');
+    expect(resSwap.hint).toMatch(/Move white pawn from c3 to c2/i);
+    expect(resSwap.hint).toMatch(/Swap/i);
+
+    // 4. 180-degree rotated starting board gives targeted rotation guidance
+    const rotated = 'RNBKQBNR/PPPPPPPP/8/8/8/8/pppppppp/rnbkqbnr';
+    const resRot = evaluateStartBoardSetup(rotated, STARTING_FEN, null);
+    expect(resRot.status).toBe('mismatch');
+    expect(resRot.hint).toMatch(/rotated 180 degrees/i);
+
+    // 5. If player already played 1. e4 before the setup check returned, treat setup as OK
+    const afterE4 = e4Move.fenAfter.split(' ')[0];
+    const resMoved = evaluateStartBoardSetup(afterE4, STARTING_FEN, null);
+    expect(resMoved.status).toBe('ok');
+    expect(resMoved.alreadyMoved).toBe(true);
   });
 });

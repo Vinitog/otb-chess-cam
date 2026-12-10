@@ -51,6 +51,7 @@ import {
   checkVisionProxyHealth,
   clearNeuralModelCache,
   compareVlmPlacementWithGame,
+  computeBoardFingerprint,
   computeFingerprintDiff,
   computeFrameFingerprint,
   computeMeanCornerShift,
@@ -58,6 +59,7 @@ import {
   encodeBoardComparisonForVlm,
   encodeFrameForVlm,
   estimateBoardCorners,
+  evaluateStartBoardSetup,
   extractDisambiguationChangedSquares,
   hasObservationBoardChange,
   inferOrientationFromCorners,
@@ -141,6 +143,22 @@ export interface AiVisionLastResult {
   fallbackFromModel: string | null;
   shadowComparison: VlmShadowComparison | null;
 }
+
+export interface BoardSetupCheckState {
+  status: 'idle' | 'checking' | 'ok' | 'mismatch';
+  gameId: string | null;
+  hint: string | null;
+  discrepancies: VlmDiscrepancy[];
+  checkedAtMs: number;
+}
+
+const DEFAULT_BOARD_SETUP_CHECK: BoardSetupCheckState = {
+  status: 'idle',
+  gameId: null,
+  hint: null,
+  discrepancies: [],
+  checkedAtMs: 0,
+};
 
 const AI_VISION_SETTINGS_STORAGE_KEY = 'otb_ai_vision_settings_v2';
 const AI_SHADOW_LOG_STORAGE_KEY = 'otb_ai_shadow_log_v1';
@@ -356,6 +374,9 @@ export interface OtbGameController {
   clearShadowComparisonLog: () => void;
   aiCalibrateBoard: () => Promise<void>;
   aiResyncBoard: (opts?: { alsoRecalibrate?: boolean }) => Promise<void>;
+  boardSetupCheck: BoardSetupCheckState;
+  recheckBoardSetup: () => Promise<void>;
+  dismissBoardSetupCheck: () => void;
 
   // Simulated Camera Dry-Run Dock controls
   simPhysicalFen: string;
@@ -549,6 +570,21 @@ export function useOtbGameController(): OtbGameController {
   const consecutiveUnchangedRef = useRef<number>(0);
   const runAiDisambiguateRef = useRef<
     ((img: ImageData, obs: BoardObservation) => Promise<void>) | null
+  >(null);
+  const [boardSetupCheck, setBoardSetupCheckState] = useState<BoardSetupCheckState>(
+    DEFAULT_BOARD_SETUP_CHECK
+  );
+  const boardSetupCheckRef = useRef<BoardSetupCheckState>(DEFAULT_BOARD_SETUP_CHECK);
+  const setBoardSetupCheck = useCallback((next: BoardSetupCheckState) => {
+    boardSetupCheckRef.current = next;
+    setBoardSetupCheckState(next);
+  }, []);
+  const pendingStartSetupCheckGameIdRef = useRef<string | null>(null);
+  const setupMismatchFingerprintRef = useRef<Float32Array | null>(null);
+  const setupRecheckChangedSinceMsRef = useRef<number | null>(null);
+  const lastSetupCheckAtRef = useRef<number>(0);
+  const runStartSetupCheckRef = useRef<
+    ((img: ImageData, isRecheck: boolean) => Promise<void>) | null
   >(null);
 
   // Simulator state
@@ -853,8 +889,30 @@ export function useOtbGameController(): OtbGameController {
           eng.reset(chess.fen());
           setSimPhysicalFen(chess.fen());
           setSimHandPresent(false);
+          pendingStartSetupCheckGameIdRef.current = null;
+          setupMismatchFingerprintRef.current = null;
+          setupRecheckChangedSinceMsRef.current = null;
+          setBoardSetupCheck(DEFAULT_BOARD_SETUP_CHECK);
         } else {
           syncEngineOrientationAndCorners(eng, nextCorners, nextOrientation);
+          setupMismatchFingerprintRef.current = null;
+          setupRecheckChangedSinceMsRef.current = null;
+          if (
+            isBoardCalibratedRef.current &&
+            aiVisionSettingsRef.current.autoEscalateOnUncertain
+          ) {
+            pendingStartSetupCheckGameIdRef.current = event.gameId;
+            setBoardSetupCheck({
+              status: 'checking',
+              gameId: event.gameId,
+              hint: null,
+              discrepancies: [],
+              checkedAtMs: 0,
+            });
+          } else {
+            pendingStartSetupCheckGameIdRef.current = null;
+            setBoardSetupCheck(DEFAULT_BOARD_SETUP_CHECK);
+          }
         }
       }
 
@@ -894,7 +952,7 @@ export function useOtbGameController(): OtbGameController {
       unsubLichess();
       unsubLichessRich();
     };
-  }, [executeSyncActions, speakSystemError, syncSnapshot]);
+  }, [executeSyncActions, setBoardSetupCheck, speakSystemError, syncSnapshot]);
 
   // Handle Lichess OAuth 2.0 PKCE callback URL (?code=...&state=...) on startup
   useEffect(() => {
@@ -1143,13 +1201,45 @@ export function useOtbGameController(): OtbGameController {
             setCornersState(obs.detectedCorners);
           }
 
-          // As soon as the user's hand enters the frame to move/fix a piece, silence any
-          // ongoing repeat or mismatch warning so it never talks over them.
-          if (obs.isHandPresent && (snap.pendingOpponent || snap.phase === 'YOUR_TURN')) {
-            audioManagerRef.current?.cancelSpeechForTypes([
-              'REPEAT_OPPONENT_MOVE',
-              'MISMATCH_WARNING',
-            ]);
+          // Silence repetitive opponent-move reminders as soon as a hand enters the frame,
+          // but NEVER cut off an active MISMATCH_WARNING ("Wrong move..." / "Illegal move...")
+          // while the player is still listening to which square needs to be fixed.
+          if (obs.isHandPresent && snap.pendingOpponent) {
+            audioManagerRef.current?.cancelSpeechForTypes(['REPEAT_OPPONENT_MOVE']);
+          }
+
+          // While a game-start board setup mismatch is active, pause move tracking so resetting
+          // misplaced pieces never submits a phantom move, and automatically re-verify once settled.
+          if (
+            snap.gameId &&
+            boardSetupCheckRef.current.status === 'mismatch' &&
+            boardSetupCheckRef.current.gameId === snap.gameId &&
+            snap.phase !== 'TIME_SCRAMBLE' &&
+            snap.phase !== 'GAME_OVER' &&
+            snap.phase !== 'IDLE'
+          ) {
+            if (isStillCleanFrame && !aiVisionBusyRef.current) {
+              const boardFp = computeBoardFingerprint(imageData, cornersRef.current);
+              const fpDiff = computeFingerprintDiff(setupMismatchFingerprintRef.current, boardFp);
+              const nowMs = Date.now();
+              if (fpDiff >= 0.02) {
+                if (setupRecheckChangedSinceMsRef.current === null) {
+                  setupRecheckChangedSinceMsRef.current = nowMs;
+                }
+                if (
+                  nowMs - setupRecheckChangedSinceMsRef.current >= 1000 &&
+                  nowMs - lastSetupCheckAtRef.current >= 4000
+                ) {
+                  setupRecheckChangedSinceMsRef.current = null;
+                  void runStartSetupCheckRef.current?.(imageData, true);
+                }
+              } else {
+                setupRecheckChangedSinceMsRef.current = null;
+              }
+            } else {
+              setupRecheckChangedSinceMsRef.current = null;
+            }
+            return;
           }
 
           const actions = sm.onObservation(obs);
@@ -1158,6 +1248,26 @@ export function useOtbGameController(): OtbGameController {
           }
           const nextSnap = sm.getSnapshot();
           setSnapshot(nextSnap);
+
+          // Kick off one-shot automatic board setup verification on the first clean frame of a new game
+          if (
+            pendingStartSetupCheckGameIdRef.current &&
+            pendingStartSetupCheckGameIdRef.current === nextSnap.gameId &&
+            isStillCleanFrame &&
+            !aiVisionBusyRef.current
+          ) {
+            pendingStartSetupCheckGameIdRef.current = null;
+            if (
+              nextSnap.moveHistory.length === 0 &&
+              nextSnap.phase !== 'GAME_OVER' &&
+              nextSnap.phase !== 'IDLE' &&
+              nextSnap.phase !== 'TIME_SCRAMBLE'
+            ) {
+              void runStartSetupCheckRef.current?.(imageData, false);
+            } else {
+              setBoardSetupCheck(DEFAULT_BOARD_SETUP_CHECK);
+            }
+          }
 
           // Hybrid self-healing: when Classical Diff sees global lighting/shadow drift
           // (>=12 mild squares, peak <0.55) while MobileNetV4 confirms every square still
@@ -1225,7 +1335,7 @@ export function useOtbGameController(): OtbGameController {
               uncertainSinceMsRef.current = nowMs;
             }
             const uncertainDurationMs = nowMs - uncertainSinceMsRef.current;
-            const fp = computeFrameFingerprint(imageData);
+            const fp = computeBoardFingerprint(imageData, cornersRef.current);
             const fpDiff = computeFingerprintDiff(lastEscalatedFingerprintRef.current, fp);
             // If the physical board genuinely changed after an earlier escalation, allow a prompt re-check
             // while keeping the full 8s cooldown + same_frame dedupe for static frames.
@@ -1268,7 +1378,7 @@ export function useOtbGameController(): OtbGameController {
     }, intervalMs);
 
     return () => window.clearInterval(timer);
-  }, [engineId, cameraActive, captureCurrentFrameImageData, executeSyncActions]);
+  }, [engineId, cameraActive, captureCurrentFrameImageData, executeSyncActions, setBoardSetupCheck]);
 
   // Camera controls (strictly stops previous tracks before requesting new camera!)
   const refreshCameraDevices = useCallback(async () => {
@@ -2020,6 +2130,191 @@ export function useOtbGameController(): OtbGameController {
     [runAiVisionTask]
   );
 
+  // Automatic one-shot board setup verification at game start (and auto-recheck after user fixes pieces):
+  // runs a 100% blind `resync` inventory and compares against starting/resumed FEN.
+  const runStartSetupCheck = useCallback(
+    async (frameImg: ImageData, isRecheck: boolean) => {
+      if (aiVisionBusyRef.current) return;
+
+      const sm = stateMachineRef.current!;
+      const snap = sm.getSnapshot();
+      if (
+        !snap.gameId ||
+        snap.phase === 'IDLE' ||
+        snap.phase === 'GAME_OVER' ||
+        snap.phase === 'TIME_SCRAMBLE'
+      ) {
+        setBoardSetupCheck(DEFAULT_BOARD_SETUP_CHECK);
+        return;
+      }
+
+      aiVisionBusyRef.current = true;
+      lastSetupCheckAtRef.current = Date.now();
+      setAiVisionBusy('resync');
+      setBoardSetupCheck({
+        status: 'checking',
+        gameId: snap.gameId,
+        hint: isRecheck ? 'Re-checking board setup...' : null,
+        discrepancies: boardSetupCheckRef.current.discrepancies,
+        checkedAtMs: boardSetupCheckRef.current.checkedAtMs,
+      });
+
+      const settings = aiVisionSettingsRef.current;
+      try {
+        const activeCorners = cornersRef.current;
+        const hasValidCorners = isConvexQuad(activeCorners, 0.01);
+        const imageBase64 = hasValidCorners
+          ? encodeBoardComparisonForVlm(null, frameImg, activeCorners, {
+              maxPanelDim: 768,
+              quality: 0.87,
+            }).dataUrl
+          : encodeFrameForVlm(frameImg, 768, 0.82);
+        const expectedOrientation = hasValidCorners
+          ? inferUprightPanelOrientation(
+              activeCorners,
+              frameImg.width,
+              frameImg.height,
+              orientationRef.current
+            )
+          : orientationRef.current;
+
+        const resp = await requestVisionProxy({
+          mode: 'resync',
+          imageBase64,
+          hasGridOverlay: hasValidCorners,
+          model: settings.model,
+          expectedFen: snap.currentFen,
+          expectedOrientation,
+        });
+
+        setAiVisionCallCount((c) => c + 1);
+
+        const latestSnap = sm.getSnapshot();
+        if (
+          latestSnap.gameId !== snap.gameId ||
+          latestSnap.currentFen !== snap.currentFen ||
+          latestSnap.phase === 'IDLE' ||
+          latestSnap.phase === 'GAME_OVER' ||
+          latestSnap.phase === 'TIME_SCRAMBLE'
+        ) {
+          setBoardSetupCheck(DEFAULT_BOARD_SETUP_CHECK);
+          return;
+        }
+
+        if (!resp.boardVisible || resp.handPresent || resp.confidence < 0.7 || !resp.fenPlacement) {
+          // If a hand passed through during initial scan, re-arm once cleanly; otherwise don't block play
+          if (!isRecheck && resp.handPresent) {
+            pendingStartSetupCheckGameIdRef.current = latestSnap.gameId;
+          } else {
+            setBoardSetupCheck(
+              isRecheck
+                ? {
+                    ...boardSetupCheckRef.current,
+                    status: 'mismatch',
+                    checkedAtMs: Date.now(),
+                  }
+                : DEFAULT_BOARD_SETUP_CHECK
+            );
+          }
+          return;
+        }
+
+        const evalRes = evaluateStartBoardSetup(
+          resp.fenPlacement,
+          snap.currentFen,
+          latestSnap.pendingOpponent?.move ?? null
+        );
+
+        if (evalRes.status === 'ok') {
+          setupMismatchFingerprintRef.current = null;
+          setupRecheckChangedSinceMsRef.current = null;
+          if (!evalRes.alreadyMoved) {
+            const eng = visionEngineRef.current;
+            eng?.setReferenceFrame?.(frameImg, latestSnap.currentFen);
+            referenceFrameImageDataRef.current = frameImg;
+            sm.acknowledgeReferenceFrame();
+            captureRefNextFrameRef.current = false;
+          }
+          setBoardSetupCheck({
+            status: 'ok',
+            gameId: latestSnap.gameId,
+            hint: evalRes.hint,
+            discrepancies: [],
+            checkedAtMs: Date.now(),
+          });
+          if (isRecheck) {
+            audioManagerRef.current?.playBoardLockedChime();
+            audioManagerRef.current?.playCue({
+              type: 'GAME_EVENT',
+              text: 'Board setup verified.',
+              priority: 'normal',
+              timestamp: Date.now(),
+            });
+          }
+        } else if (evalRes.status === 'mismatch') {
+          const boardFp = computeBoardFingerprint(frameImg, cornersRef.current);
+          setupMismatchFingerprintRef.current = boardFp;
+          setupRecheckChangedSinceMsRef.current = null;
+          setBoardSetupCheck({
+            status: 'mismatch',
+            gameId: latestSnap.gameId,
+            hint: evalRes.hint,
+            discrepancies: evalRes.discrepancies,
+            checkedAtMs: Date.now(),
+          });
+          if (evalRes.hint) {
+            audioManagerRef.current?.playCue({
+              type: 'MISMATCH_WARNING',
+              text: evalRes.hint,
+              priority: 'high',
+              timestamp: Date.now(),
+            });
+          }
+        } else {
+          setBoardSetupCheck(DEFAULT_BOARD_SETUP_CHECK);
+        }
+      } catch {
+        // Network/proxy failure must never lock the user out of playing
+        setBoardSetupCheck(DEFAULT_BOARD_SETUP_CHECK);
+      } finally {
+        lastSetupCheckAtRef.current = Date.now();
+        aiVisionBusyRef.current = false;
+        setAiVisionBusy(null);
+      }
+    },
+    [setBoardSetupCheck]
+  );
+
+  runStartSetupCheckRef.current = runStartSetupCheck;
+
+  const recheckBoardSetup = useCallback(async () => {
+    const img = captureCurrentFrameImageData();
+    if (!img) return;
+    await runStartSetupCheck(img, true);
+  }, [captureCurrentFrameImageData, runStartSetupCheck]);
+
+  const dismissBoardSetupCheck = useCallback(() => {
+    const sm = stateMachineRef.current!;
+    const snap = sm.getSnapshot();
+    pendingStartSetupCheckGameIdRef.current = null;
+    setupMismatchFingerprintRef.current = null;
+    setupRecheckChangedSinceMsRef.current = null;
+    setBoardSetupCheck({
+      status: 'ok',
+      gameId: snap.gameId,
+      hint: null,
+      discrepancies: [],
+      checkedAtMs: Date.now(),
+    });
+    const img = captureCurrentFrameImageData();
+    if (img) {
+      visionEngineRef.current?.setReferenceFrame?.(img, snap.currentFen);
+      referenceFrameImageDataRef.current = img;
+      sm.acknowledgeReferenceFrame();
+      captureRefNextFrameRef.current = false;
+    }
+  }, [captureCurrentFrameImageData, setBoardSetupCheck]);
+
   // Event-driven Hydrogen disambiguation when local CV is stuck/uncertain:
   // sends tightly cropped BEFORE|AFTER board composite + exact legal move list (~2-4s).
   const runAiDisambiguate = useCallback(
@@ -2028,13 +2323,11 @@ export function useOtbGameController(): OtbGameController {
 
       const sm = stateMachineRef.current!;
       const snap = sm.getSnapshot();
-      const fp = computeFrameFingerprint(frameImg);
+      const fp = computeBoardFingerprint(frameImg, cornersRef.current);
 
-      // Immediately silence any in-flight repeat/mismatch speech and push back repeat timer
-      audioManagerRef.current?.cancelSpeechForTypes([
-        'REPEAT_OPPONENT_MOVE',
-        'MISMATCH_WARNING',
-      ]);
+      // Silence repetitive opponent-move reminders and push back repeat timer, but NEVER
+      // chop off an active MISMATCH_WARNING ("Wrong move..." / "Illegal move...") mid-sentence!
+      audioManagerRef.current?.cancelSpeechForTypes(['REPEAT_OPPONENT_MOVE']);
       sm.deferOpponentRepeat(Date.now());
 
       aiVisionBusyRef.current = true;
@@ -2654,6 +2947,11 @@ export function useOtbGameController(): OtbGameController {
     lastAiSpokenMismatchFpRef.current = null;
     consecutiveUnchangedRef.current = 0;
     lastCleanFrameRef.current = null;
+    pendingStartSetupCheckGameIdRef.current = null;
+    setupMismatchFingerprintRef.current = null;
+    setupRecheckChangedSinceMsRef.current = null;
+    lastSetupCheckAtRef.current = 0;
+    setBoardSetupCheck(DEFAULT_BOARD_SETUP_CHECK);
     setAiVisionError(null);
     setAiVisionLastResult((prev) => (prev?.mode === 'calibrate' ? prev : null));
     const eng = visionEngineRef.current;
@@ -2662,7 +2960,7 @@ export function useOtbGameController(): OtbGameController {
       setSimPhysicalFen(STARTING_FEN);
       setSimHandPresent(false);
     }
-  }, [executeSyncActions, syncSnapshot]);
+  }, [executeSyncActions, setBoardSetupCheck, syncSnapshot]);
 
   // Manual sync & voice controls
   const repeatOpponentAnnouncement = useCallback(() => {
@@ -2712,7 +3010,7 @@ export function useOtbGameController(): OtbGameController {
     }
     const nowImg = captureCurrentFrameImageData();
     if (nowImg) {
-      lastEscalatedFingerprintRef.current = computeFrameFingerprint(nowImg);
+      lastEscalatedFingerprintRef.current = computeBoardFingerprint(nowImg, cornersRef.current);
     }
     lastEscalatedAtRef.current = Date.now();
     uncertainSinceMsRef.current = null;
@@ -3073,6 +3371,9 @@ export function useOtbGameController(): OtbGameController {
     clearShadowComparisonLog,
     aiCalibrateBoard,
     aiResyncBoard,
+    boardSetupCheck,
+    recheckBoardSetup,
+    dismissBoardSetupCheck,
 
     simPhysicalFen,
     simHandPresent,

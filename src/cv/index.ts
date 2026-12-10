@@ -111,12 +111,15 @@ export {
   shouldAutoEscalateToVlm,
   shouldSpeakDisambiguateMismatch,
   computeFrameFingerprint,
+  computeBoardFingerprint,
   computeFingerprintDiff,
   computeMeanCornerShift,
   computeObservationSquareChangeScores,
   hasObservationBoardChange,
   refineBoardCornersLocally,
   compareVlmPlacementWithGame,
+  formatBoardSetupMismatchHint,
+  evaluateStartBoardSetup,
   shouldTriggerPeriodicVlmSync,
   estimateUsageCostUsd,
   buildShadowLogEntry,
@@ -147,6 +150,7 @@ export {
   type CornerRefinementResult,
   type VlmSyncMatchKind,
   type VlmSyncComparison,
+  type StartBoardSetupEvaluation,
   type PeriodicVlmGateInput,
 } from './vlmCalibration.ts';
 export {

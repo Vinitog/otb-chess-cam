@@ -483,7 +483,7 @@ export class AudioFeedbackManager implements AudioCueHandler {
             priority: cue.priority,
             cancelPending: true,
             cueType: cue.type,
-            preserveActiveCueTypes: ['PENDING_SEND_READOUT'],
+            preserveActiveCueTypes: ['PENDING_SEND_READOUT', 'MISMATCH_WARNING'],
           });
         } else {
           this.cancelSpeechForTypes([
@@ -529,6 +529,10 @@ export class AudioFeedbackManager implements AudioCueHandler {
             priority: cue.priority,
             cancelPending: true,
             cueType: cue.type,
+            // Non-urgent AI mismatch/setup warnings queue cleanly behind an active
+            // "Game started..." or in-progress mismatch hint instead of chopping it mid-sentence.
+            preserveActiveCueTypes:
+              cue.priority === 'urgent' ? undefined : ['GAME_EVENT', 'MISMATCH_WARNING'],
           });
         } else {
           this.cancelSpeech();
@@ -591,7 +595,11 @@ export class AudioFeedbackManager implements AudioCueHandler {
             priority: cue.priority,
             cancelPending: true,
             cueType: cue.type,
-            preserveActiveCueTypes: ['PENDING_SEND_READOUT', 'ANNOUNCE_OPPONENT_MOVE'],
+            preserveActiveCueTypes: [
+              'PENDING_SEND_READOUT',
+              'ANNOUNCE_OPPONENT_MOVE',
+              'MISMATCH_WARNING',
+            ],
           });
         } else {
           this.cancelSpeech();
@@ -645,15 +653,26 @@ export class AudioFeedbackManager implements AudioCueHandler {
       return false;
     }
 
-    // Protect a recently started readout (e.g. "Sending Knight f3") from being chopped mid-sentence
-    // when an immediate engine reply or game event arrives; cap protection at 4s so stuck mobile
+    // Do not interrupt or queue a duplicate MISMATCH_WARNING while one is already actively speaking
+    if (
+      isBusy &&
+      options.cueType === 'MISMATCH_WARNING' &&
+      this.activeCueType === 'MISMATCH_WARNING' &&
+      priority !== 'urgent' &&
+      Date.now() - this.activeStartedAtMs < 6500
+    ) {
+      return false;
+    }
+
+    // Protect a recently started readout (e.g. "Sending Knight f3" or "Wrong move...") from being
+    // chopped mid-sentence when another event arrives; cap protection at 6.5s so stuck mobile
     // TTS callbacks can never stall the speech queue.
     const preserveActive =
       Boolean(options.preserveActiveCueTypes?.length) &&
       isBusy &&
       this.activeCueType !== null &&
       options.preserveActiveCueTypes!.includes(this.activeCueType) &&
-      Date.now() - this.activeStartedAtMs < 4000;
+      Date.now() - this.activeStartedAtMs < 6500;
 
     // Cancel stale queued/active utterances on priority state changes or equal/higher priority preemption
     if (

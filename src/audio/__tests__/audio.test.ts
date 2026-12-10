@@ -1037,4 +1037,72 @@ describe('AudioFeedbackManager — TTS hygiene, voice ranking, settings & captio
 
     manager.dispose();
   });
+
+  it('never truncates active MISMATCH_WARNING on duplicate warnings, repeats cancel, or queued game-start setup alerts', () => {
+    const audioMock = createMockAudioContext('running');
+    const speechMock = createMockSpeechSynthesis();
+    const manager = new AudioFeedbackManager({
+      soundEffects: new SoundEffects({ audioContextFactory: () => audioMock.ctx }),
+      speechSynthesis: speechMock.synth,
+      utteranceFactory: speechMock.utteranceFactory,
+    });
+
+    // 1. Game started announcement followed immediately by high-priority setup warning -> queues cleanly!
+    manager.playCue({
+      type: 'GAME_EVENT',
+      text: 'Game started against Maia. You are playing White.',
+      priority: 'normal',
+      timestamp: 1000,
+    });
+    const cancelsAfterStart = speechMock.getCancelCount();
+    manager.playCue({
+      type: 'MISMATCH_WARNING',
+      text: 'Check board setup. Move white pawn from c3 to c2.',
+      priority: 'high',
+      timestamp: 1500,
+    });
+    expect(speechMock.getCancelCount()).toBe(cancelsAfterStart);
+    expect(speechMock.spokenUtterances.map((u) => u.text)).toEqual([
+      'Game started against Maia. You are playing White.',
+      'Check board setup. Move white pawn from c 3 to c 2',
+    ]);
+
+    // Finish both utterances in FIFO order
+    speechMock.spokenUtterances[0].onend?.({});
+    speechMock.finishCurrentSpeech();
+
+    // 2. Active "Wrong move..." / illegal move MISMATCH_WARNING must NOT be cut off by
+    //    duplicate high-priority MISMATCH_WARNING or by cancelSpeechForTypes(['REPEAT_OPPONENT_MOVE'])
+    manager.playCue({
+      type: 'MISMATCH_WARNING',
+      text: 'Wrong move: move the white pawn back from c4 to c2, and play e2 to e4.',
+      priority: 'high',
+      timestamp: 5000,
+    });
+    const cancelsAfterWrong = speechMock.getCancelCount();
+
+    expect(manager.cancelSpeechForTypes(['REPEAT_OPPONENT_MOVE'])).toBe(false);
+    manager.playCue({
+      type: 'MISMATCH_WARNING',
+      text: 'Wrong move: move the white pawn back from c4 to c2, and play e2 to e4.',
+      priority: 'high',
+      timestamp: 6000,
+    });
+    expect(speechMock.getCancelCount()).toBe(cancelsAfterWrong);
+    expect(speechMock.spokenUtterances).toHaveLength(3);
+
+    // 3. Even if an opponent move announcement arrives while MISMATCH_WARNING is speaking, it queues behind it
+    manager.playCue({
+      type: 'ANNOUNCE_OPPONENT_MOVE',
+      text: 'Pawn e2 to e4',
+      priority: 'high',
+      timestamp: 6500,
+      uci: 'e2e4',
+      san: 'e4',
+    });
+    expect(speechMock.getCancelCount()).toBe(cancelsAfterWrong);
+    expect(speechMock.spokenUtterances).toHaveLength(4);
+
+    manager.dispose();
+  });
 });

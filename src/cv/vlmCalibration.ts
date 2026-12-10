@@ -1052,6 +1052,51 @@ export function computeFrameFingerprint(imageData: ImageDataLike, gridSize = 16)
   return out;
 }
 
+/**
+ * Exposure-invariant, board-cropped 16x16 fingerprint: samples only inside the calibrated
+ * board ROI (ignoring people/arms/table outside the board) and subtracts mean luminance so
+ * phone auto-exposure drift does not spuriously re-trigger VLM escalation or repeat speech.
+ */
+export function computeBoardFingerprint(
+  imageData: ImageDataLike,
+  corners?: BoardCorners | null,
+  gridSize = 16
+): Float32Array {
+  const n = gridSize * gridSize;
+  const out = new Float32Array(n);
+  const { data, width, height } = imageData;
+  if (width <= 0 || height <= 0 || data.length < width * height * 4) {
+    return out;
+  }
+
+  const rect =
+    corners && isConvexQuad(corners, 0.01)
+      ? computeBoardCropRect(corners, 0.02)
+      : { x0: 0, y0: 0, x1: 1, y1: 1 };
+  const xStart = rect.x0 * width;
+  const yStart = rect.y0 * height;
+  const spanW = Math.max(1, (rect.x1 - rect.x0) * width);
+  const spanH = Math.max(1, (rect.y1 - rect.y0) * height);
+
+  let sum = 0;
+  for (let gy = 0; gy < gridSize; gy++) {
+    const py = Math.min(height - 1, Math.max(0, Math.floor(yStart + ((gy + 0.5) / gridSize) * spanH)));
+    for (let gx = 0; gx < gridSize; gx++) {
+      const px = Math.min(width - 1, Math.max(0, Math.floor(xStart + ((gx + 0.5) / gridSize) * spanW)));
+      const idx = (py * width + px) * 4;
+      const luma = ((77 * data[idx] + 150 * data[idx + 1] + 29 * data[idx + 2]) >> 8) / 255;
+      out[gy * gridSize + gx] = luma;
+      sum += luma;
+    }
+  }
+
+  const mean = sum / n;
+  for (let i = 0; i < n; i++) {
+    out[i] -= mean;
+  }
+  return out;
+}
+
 export function computeFingerprintDiff(a: Float32Array | null, b: Float32Array | null): number {
   if (!a || !b || a.length === 0 || a.length !== b.length) return 1;
   let sum = 0;
@@ -1503,6 +1548,221 @@ export function compareVlmPlacementWithGame(
       targetDiffs.length > 0
         ? `Board differs on ${targetDiffs.length} square${targetDiffs.length === 1 ? '' : 's'}: ${sqList}.`
         : 'Physical board does not match expected position.',
+  };
+}
+
+const PIECE_LABEL_SPOKEN: Record<string, string> = {
+  wP: 'white pawn',
+  wN: 'white knight',
+  wB: 'white bishop',
+  wR: 'white rook',
+  wQ: 'white queen',
+  wK: 'white king',
+  bP: 'black pawn',
+  bN: 'black knight',
+  bB: 'black bishop',
+  bR: 'black rook',
+  bQ: 'black queen',
+  bK: 'black king',
+  Empty: 'empty square',
+};
+
+function spokenPieceClass(label: string): string {
+  return PIECE_LABEL_SPOKEN[label] ?? label;
+}
+
+function rotateFenPlacement180(placement: string): string | null {
+  if (!isValidFenPlacement(placement)) return null;
+  return placement
+    .trim()
+    .split('/')
+    .reverse()
+    .map((rank) => rank.split('').reverse().join(''))
+    .join('/');
+}
+
+function squareDistSq(a: string, b: string): number {
+  const ia = squareToIndex(a);
+  const ib = squareToIndex(b);
+  const df = (ia & 7) - (ib & 7);
+  const dr = (ia >> 3) - (ib >> 3);
+  return df * df + dr * dr;
+}
+
+/**
+ * Turn raw per-square board discrepancies into concise, natural spoken instructions
+ * by pairing direct piece swaps (e.g. swapped king/queen or bishop/knight) and
+ * misplaced pieces (e.g. pawn on c3 instead of c2, or stray pawns on d5/e6).
+ */
+export function formatBoardSetupMismatchHint(
+  discrepancies: readonly VlmDiscrepancy[],
+  observedPlacement?: string | null,
+  expectedFen?: string | null
+): string {
+  if (discrepancies.length === 0) {
+    return 'Board setup looks correct.';
+  }
+
+  if (observedPlacement && expectedFen && discrepancies.length >= 8) {
+    const rotated = rotateFenPlacement180(observedPlacement);
+    if (rotated && diffPlacementClasses(expectedFen, rotated).length <= 2) {
+      return 'Check board setup. Board appears rotated 180 degrees. Make sure White is on ranks 1 and 2.';
+    }
+  }
+
+  if (discrepancies.length > 8) {
+    return `Check board setup. ${discrepancies.length} squares do not match the starting position. Please reset the pieces.`;
+  }
+
+  const used = new Set<number>();
+  const actions: string[] = [];
+
+  // 1. Pair direct swaps (A expects X saw Y, B expects Y saw X)
+  for (let i = 0; i < discrepancies.length; i++) {
+    if (used.has(i)) continue;
+    const a = discrepancies[i];
+    if (a.expected === 'Empty' || a.observed === 'Empty') continue;
+    for (let j = i + 1; j < discrepancies.length; j++) {
+      if (used.has(j)) continue;
+      const b = discrepancies[j];
+      if (a.expected === b.observed && b.expected === a.observed) {
+        used.add(i);
+        used.add(j);
+        actions.push(
+          `Swap ${spokenPieceClass(a.observed)} on ${a.square} and ${spokenPieceClass(b.observed)} on ${b.square}`
+        );
+        break;
+      }
+    }
+  }
+
+  // 2. Pair misplaced pieces (extra piece of type X on B + missing X on A, nearest first)
+  const missingIndices: number[] = [];
+  const extraIndices: number[] = [];
+  for (let i = 0; i < discrepancies.length; i++) {
+    if (used.has(i)) continue;
+    const d = discrepancies[i];
+    if (d.observed === 'Empty' && d.expected !== 'Empty') missingIndices.push(i);
+    else if (d.expected === 'Empty' && d.observed !== 'Empty') extraIndices.push(i);
+  }
+
+  for (const eIdx of extraIndices) {
+    if (used.has(eIdx)) continue;
+    const extra = discrepancies[eIdx];
+    let bestMIdx = -1;
+    let bestDist = Infinity;
+    for (const mIdx of missingIndices) {
+      if (used.has(mIdx)) continue;
+      const missing = discrepancies[mIdx];
+      if (missing.expected !== extra.observed) continue;
+      const dist = squareDistSq(extra.square, missing.square);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestMIdx = mIdx;
+      }
+    }
+    if (bestMIdx >= 0) {
+      used.add(eIdx);
+      used.add(bestMIdx);
+      const missing = discrepancies[bestMIdx];
+      actions.push(
+        `Move ${spokenPieceClass(extra.observed)} from ${extra.square} to ${missing.square}`
+      );
+    }
+  }
+
+  // 3. Remaining unpaired discrepancies
+  for (let i = 0; i < discrepancies.length; i++) {
+    if (used.has(i)) continue;
+    const d = discrepancies[i];
+    if (d.expected === 'Empty') {
+      actions.push(`Remove ${spokenPieceClass(d.observed)} on ${d.square}`);
+    } else if (d.observed === 'Empty') {
+      actions.push(`Place ${spokenPieceClass(d.expected)} on ${d.square}`);
+    } else {
+      actions.push(
+        `Put ${spokenPieceClass(d.expected)} on ${d.square} instead of ${spokenPieceClass(d.observed)}`
+      );
+    }
+  }
+
+  const shown = actions.slice(0, 3);
+  const suffix = actions.length > 3 ? `. And check ${actions.length - 3} more.` : '.';
+  return `Check board setup. ${shown.join('. ')}${suffix}`;
+}
+
+export interface StartBoardSetupEvaluation {
+  status: 'ok' | 'mismatch' | 'unreadable';
+  hint: string | null;
+  discrepancies: VlmDiscrepancy[];
+  alreadyMoved: boolean;
+}
+
+/**
+ * Evaluate a blind VLM board inventory (`resync`) captured right after game start against
+ * the starting/resumed position `expectedFen` (tolerating a player or opponent who already
+ * executed a valid opening move while the scan was in flight).
+ */
+export function evaluateStartBoardSetup(
+  observedPlacement: string | null | undefined,
+  expectedFen: string,
+  pendingOpponentMove?: MoveDetail | null
+): StartBoardSetupEvaluation {
+  if (!observedPlacement || !isValidFenPlacement(observedPlacement)) {
+    return {
+      status: 'unreadable',
+      hint: null,
+      discrepancies: [],
+      alreadyMoved: false,
+    };
+  }
+
+  // Check exact starting position FIRST so a pending opponent opening move (when playing Black)
+  // doesn't falsely flag the unplayed opening move as a setup mismatch.
+  const baseCmp = compareVlmPlacementWithGame(observedPlacement, expectedFen, null);
+  if (baseCmp.kind === 'matched_current') {
+    return {
+      status: 'ok',
+      hint: 'Board setup verified.',
+      discrepancies: [],
+      alreadyMoved: false,
+    };
+  }
+
+  if (baseCmp.kind === 'matched_legal_move') {
+    return {
+      status: 'ok',
+      hint: null,
+      discrepancies: [],
+      alreadyMoved: true,
+    };
+  }
+
+  // If playing Black and user already placed White's opening move (or opening + reply), setup is valid
+  if (pendingOpponentMove) {
+    const oppCmp = compareVlmPlacementWithGame(
+      observedPlacement,
+      expectedFen,
+      pendingOpponentMove
+    );
+    if (
+      oppCmp.kind === 'matched_opponent_move' ||
+      oppCmp.kind === 'matched_opponent_and_player_move'
+    ) {
+      return {
+        status: 'ok',
+        hint: null,
+        discrepancies: [],
+        alreadyMoved: true,
+      };
+    }
+  }
+
+  return {
+    status: 'mismatch',
+    hint: formatBoardSetupMismatchHint(baseCmp.discrepancies, observedPlacement, expectedFen),
+    discrepancies: baseCmp.discrepancies,
+    alreadyMoved: false,
   };
 }
 
