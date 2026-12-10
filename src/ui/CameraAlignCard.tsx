@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Camera,
   CameraOff,
@@ -6,7 +6,9 @@ import {
   Move,
   RefreshCw,
   RotateCw,
+  ScanLine,
   Sparkles,
+  Sun,
   SwitchCamera,
   X,
   ZoomIn,
@@ -16,15 +18,22 @@ import type { BoardCorners, NormalizedPoint } from '../types/index.ts';
 import {
   CORNER_LABELS,
   DEFAULT_BOARD_CORNERS,
+  STILLNESS_THUMB_HEIGHT,
+  STILLNESS_THUMB_WIDTH,
   buildZoomPresets,
+  checkCameraPermissionGranted,
   clampNormalized,
   computeContainedVideoRect,
+  computeFrameStabilityDelta,
   drawPerspectiveGridOverlay,
+  extractGrayscaleLuma,
   findUltraWideCameraDevice,
+  interpolateCorners,
+  isFreshHandPresent,
 } from './cameraUtils.ts';
 import type { OtbGameController } from './useOtbGameController.ts';
 
-interface CameraAlignCardProps {
+export interface CameraAlignCardProps {
   controller: OtbGameController;
   /** When true, always render the full camera view (e.g. inside the mid-game Camera modal). */
   alwaysExpanded?: boolean;
@@ -36,9 +45,41 @@ interface CameraAlignCardProps {
   /** Optional controlled collapsed state (pre-game ready bar) for Back navigation integration. */
   collapsed?: boolean;
   onCollapsedChange?: (next: boolean) => void;
+  /** Invoked once the lock-on celebration completes and reference frame is captured. */
+  onAutoLocked?: () => void;
+  /** Banner copy shown when user tapped Start Game before calibrating. */
+  pendingAutoStartLabel?: string | null;
+  /** Optional cancel handler for a pending auto-start flow. */
+  onCancelPendingAutoStart?: () => void;
+  /** Auto-start the camera on mount when camera permission is already granted. Default: true. */
+  autoStartIfPermitted?: boolean;
 }
 
+type LockCelebrationStage = 'idle' | 'springing' | 'confirmed';
+
 const CORNER_COLORS = ['#38bdf8', '#a78bfa', '#34d399', '#fbbf24'] as const;
+const LOCK_EMERALD = 'rgba(16, 185, 129, 0.96)';
+
+const VIEWFINDER_QUAD: BoardCorners = [
+  [0.08, 0.08],
+  [0.92, 0.08],
+  [0.92, 0.92],
+  [0.08, 0.92],
+];
+
+const STILLNESS_POLL_MS = 120;
+const STILLNESS_HOLD_MS = 900;
+const STILL_DELTA_THRESHOLD = 0.024;
+const REPOSITION_FRAME_DELTA = 0.055;
+const REPOSITION_REF_DELTA = 0.065;
+const RETRY_COOLDOWN_MS = 4000;
+const MAX_AUTO_SCAN_FAILURES = 3;
+
+const LOCK_SPRING_MS = 420;
+const LOCK_CONFIRM_HOLD_MS = 900;
+
+/** Track explicit user Stop clicks across remounts in the current session. */
+let userStoppedCameraInSession = false;
 
 export function CameraAlignCard({
   controller,
@@ -48,10 +89,15 @@ export function CameraAlignCard({
   onManualAdjustChange,
   collapsed: controlledCollapsed,
   onCollapsedChange,
+  onAutoLocked,
+  pendingAutoStartLabel = null,
+  onCancelPendingAutoStart,
+  autoStartIfPermitted = true,
 }: CameraAlignCardProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
+  const thumbCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
   const [uncontrolledManualAdjust, setUncontrolledManualAdjust] = useState<boolean>(false);
   const [draggingIdx, setDraggingIdx] = useState<number | null>(null);
@@ -59,26 +105,143 @@ export function CameraAlignCard({
   const [videoDims, setVideoDims] = useState<{ w: number; h: number } | null>(null);
   const [stageDims, setStageDims] = useState<{ w: number; h: number }>({ w: 400, h: 300 });
 
+  // Zero-tap auto-calibration & stillness state
+  const [stillnessProgress, setStillnessProgress] = useState<number>(0);
+  const [needsReposition, setNeedsReposition] = useState<boolean>(false);
+  const [failedScanCount, setFailedScanCount] = useState<number>(0);
+  const [autoScanPaused, setAutoScanPaused] = useState<boolean>(false);
+
+  // 2-stage lock-on celebration state
+  const [lockStage, setLockStage] = useState<LockCelebrationStage>('idle');
+  const [lockOrientation, setLockOrientation] = useState<'white' | 'black'>(
+    controller.boardOrientation
+  );
+
+  // Refs for stable timers, RAF loops, and callbacks
+  const autoStartAttemptedRef = useRef<boolean>(false);
+  const prevGrayRef = useRef<Uint8Array | null>(null);
+  const lastScanThumbRef = useRef<Uint8Array | null>(null);
+  const failedThumbRef = useRef<Uint8Array | null>(null);
+  const steadySinceRef = useRef<number | null>(null);
+  const cooldownUntilRef = useRef<number>(0);
+  const needsRepositionRef = useRef<boolean>(false);
+  const failedScanCountRef = useRef<number>(0);
+  const prevBusyRef = useRef<OtbGameController['aiVisionBusy']>(controller.aiVisionBusy);
+  const calibrationStartedAtRef = useRef<number>(0);
+  const lastHandledCalibrationTsRef = useRef<number>(
+    controller.aiVisionLastResult?.timestamp ?? 0
+  );
+  const lockRafRef = useRef<number | null>(null);
+  const lockTimerRef = useRef<number | null>(null);
+  const videoDimsRef = useRef<{ w: number; h: number } | null>(videoDims);
+  const controllerRef = useRef<OtbGameController>(controller);
+  const onAutoLockedRef = useRef(onAutoLocked);
+  const onDoneRef = useRef(onDone);
+  const alwaysExpandedRef = useRef(alwaysExpanded);
+
+  videoDimsRef.current = videoDims;
+  controllerRef.current = controller;
+  onAutoLockedRef.current = onAutoLocked;
+  onDoneRef.current = onDone;
+  alwaysExpandedRef.current = alwaysExpanded;
+
   const manualAdjust = controlledManualAdjust ?? uncontrolledManualAdjust;
-  const setManualAdjust = (next: boolean) => {
-    setUncontrolledManualAdjust(next);
-    onManualAdjustChange?.(next);
-  };
+  const setManualAdjust = useCallback(
+    (next: boolean) => {
+      setUncontrolledManualAdjust(next);
+      onManualAdjustChange?.(next);
+    },
+    [onManualAdjustChange]
+  );
 
   const collapsed = controlledCollapsed ?? uncontrolledCollapsed;
-  const setCollapsed = (next: boolean) => {
-    setUncontrolledCollapsed(next);
-    onCollapsedChange?.(next);
-  };
+  const setCollapsed = useCallback(
+    (next: boolean) => {
+      setUncontrolledCollapsed(next);
+      onCollapsedChange?.(next);
+    },
+    [onCollapsedChange]
+  );
+
+  const cancelLockCelebration = useCallback(() => {
+    if (lockRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(lockRafRef.current);
+      lockRafRef.current = null;
+    }
+    if (lockTimerRef.current !== null) {
+      window.clearTimeout(lockTimerRef.current);
+      lockTimerRef.current = null;
+    }
+    setLockStage('idle');
+  }, []);
+
+  const resetAutoScanTracking = useCallback((clearFailures = false) => {
+    prevGrayRef.current = null;
+    steadySinceRef.current = null;
+    cooldownUntilRef.current = 0;
+    needsRepositionRef.current = false;
+    setNeedsReposition(false);
+    setStillnessProgress(0);
+    if (clearFailures) {
+      failedThumbRef.current = null;
+      failedScanCountRef.current = 0;
+      setFailedScanCount(0);
+      setAutoScanPaused(false);
+    }
+  }, []);
 
   const isSimulated = controller.engineId === 'simulated';
   const showCollapsedReadyBar =
     !alwaysExpanded &&
     collapsed &&
     !manualAdjust &&
+    lockStage === 'idle' &&
     controller.cameraActive &&
     controller.isBoardCalibrated &&
     !controller.aiVisionError;
+
+  // Cancel any in-flight lock celebration if the camera turns off externally
+  useEffect(() => {
+    if (!controller.cameraActive && lockStage !== 'idle') {
+      cancelLockCelebration();
+    }
+  }, [controller.cameraActive, lockStage, cancelLockCelebration]);
+
+  // Cleanup animation timers on unmount
+  useEffect(() => {
+    return () => {
+      cancelLockCelebration();
+    };
+  }, [cancelLockCelebration]);
+
+  // Auto-start camera on mount if permission is already granted and user hasn't explicitly stopped it
+  useEffect(() => {
+    if (
+      !autoStartIfPermitted ||
+      isSimulated ||
+      controller.cameraActive ||
+      userStoppedCameraInSession ||
+      autoStartAttemptedRef.current
+    ) {
+      return;
+    }
+    let cancelled = false;
+    void checkCameraPermissionGranted().then((granted) => {
+      if (cancelled) return;
+      autoStartAttemptedRef.current = true;
+      if (
+        !granted ||
+        userStoppedCameraInSession ||
+        controllerRef.current.cameraActive
+      ) {
+        return;
+      }
+      void controllerRef.current.startCamera();
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [autoStartIfPermitted, isSimulated, controller.cameraActive]);
 
   // Attach controller's live MediaStream to the visible <video> element & track intrinsic video dimensions
   useEffect(() => {
@@ -111,16 +274,16 @@ export function CameraAlignCard({
     };
   }, [controller.cameraStream, showCollapsedReadyBar]);
 
-  // Draw 8x8 perspective grid overlay aligned 1:1 with the contained video rectangle
-  useEffect(() => {
-    if (showCollapsedReadyBar) return;
-    const canvas = overlayCanvasRef.current;
-    const stage = stageRef.current;
-    if (!canvas || !stage) return;
+  // Helper to paint a grid frame onto the overlay canvas at exact stage dimensions
+  const paintOverlayGrid = useCallback(
+    (
+      corners: BoardCorners | null,
+      opts?: { accentColor?: string; glowIntensity?: number }
+    ) => {
+      const canvas = overlayCanvasRef.current;
+      const stage = stageRef.current;
+      if (!canvas || !stage) return;
 
-    const shouldDrawGrid = controller.isBoardCalibrated || manualAdjust;
-
-    const renderOverlay = () => {
       const rect = stage.getBoundingClientRect();
       const w = Math.max(200, Math.round(rect.width));
       const h = Math.max(150, Math.round(rect.height));
@@ -131,17 +294,47 @@ export function CameraAlignCard({
       }
       const ctx = canvas.getContext('2d');
       if (!ctx) return;
-      if (!shouldDrawGrid) {
+
+      if (!corners) {
         ctx.clearRect(0, 0, w, h);
         return;
       }
-      const videoRect = videoDims
-        ? computeContainedVideoRect(w, h, videoDims.w, videoDims.h)
-        : null;
-      drawPerspectiveGridOverlay(ctx, w, h, controller.corners, {
+
+      const dims = videoDimsRef.current;
+      const videoRect = dims ? computeContainedVideoRect(w, h, dims.w, dims.h) : null;
+      drawPerspectiveGridOverlay(ctx, w, h, corners, {
         showHeatmap: false,
         videoRect,
+        accentColor: opts?.accentColor,
+        glowIntensity: opts?.glowIntensity,
       });
+    },
+    []
+  );
+
+  // Draw 8x8 perspective grid overlay aligned 1:1 with the contained video rectangle
+  useEffect(() => {
+    if (showCollapsedReadyBar) return;
+    if (lockStage === 'springing') return;
+    const stage = stageRef.current;
+    if (!stage) return;
+
+    const shouldDrawGrid =
+      controller.isBoardCalibrated || manualAdjust || lockStage === 'confirmed';
+
+    const renderOverlay = () => {
+      if (!shouldDrawGrid) {
+        paintOverlayGrid(null);
+        return;
+      }
+      if (lockStage === 'confirmed') {
+        paintOverlayGrid(controller.corners, {
+          accentColor: LOCK_EMERALD,
+          glowIntensity: 0.9,
+        });
+      } else {
+        paintOverlayGrid(controller.corners);
+      }
     };
 
     renderOverlay();
@@ -149,7 +342,302 @@ export function CameraAlignCard({
       typeof ResizeObserver !== 'undefined' ? new ResizeObserver(renderOverlay) : null;
     observer?.observe(stage);
     return () => observer?.disconnect();
-  }, [controller.corners, controller.isBoardCalibrated, manualAdjust, showCollapsedReadyBar, videoDims]);
+  }, [
+    controller.corners,
+    controller.isBoardCalibrated,
+    lockStage,
+    manualAdjust,
+    paintOverlayGrid,
+    showCollapsedReadyBar,
+    videoDims,
+  ]);
+
+  // Automatic unobtrusive lighting diagnostics: run once ~1.5s after camera starts, then every 6s while expanded
+  useEffect(() => {
+    if (!controller.cameraActive || showCollapsedReadyBar || isSimulated) return;
+
+    const initialTimer = window.setTimeout(() => {
+      controllerRef.current.runLightingDiagnostics();
+    }, 1500);
+
+    const interval = window.setInterval(() => {
+      controllerRef.current.runLightingDiagnostics();
+    }, 6000);
+
+    return () => {
+      window.clearTimeout(initialTimer);
+      window.clearInterval(interval);
+    };
+  }, [controller.cameraActive, showCollapsedReadyBar, isSimulated]);
+
+  // Automatic stillness-triggered board scan when uncalibrated & camera active
+  useEffect(() => {
+    const canAutoScan =
+      !showCollapsedReadyBar &&
+      !isSimulated &&
+      controller.cameraActive &&
+      !controller.isBoardCalibrated &&
+      !manualAdjust &&
+      controller.aiVisionBusy === null &&
+      lockStage === 'idle' &&
+      !autoScanPaused;
+
+    if (!canAutoScan) {
+      steadySinceRef.current = null;
+      setStillnessProgress(0);
+      return;
+    }
+
+    if (!thumbCanvasRef.current && typeof document !== 'undefined') {
+      const c = document.createElement('canvas');
+      c.width = STILLNESS_THUMB_WIDTH;
+      c.height = STILLNESS_THUMB_HEIGHT;
+      thumbCanvasRef.current = c;
+    }
+
+    let effectAlive = true;
+    let triggeredInEffect = false;
+
+    const interval = window.setInterval(() => {
+      if (!effectAlive || triggeredInEffect) return;
+      const video = videoRef.current;
+      const thumbCanvas = thumbCanvasRef.current;
+      if (!video || !thumbCanvas || video.readyState < 2 || video.videoWidth <= 0 || video.videoHeight <= 0) {
+        return;
+      }
+
+      if (isFreshHandPresent(controllerRef.current.lastObservation)) {
+        steadySinceRef.current = null;
+        setStillnessProgress(0);
+        return;
+      }
+
+      const ctx = thumbCanvas.getContext('2d', { willReadFrequently: true });
+      if (!ctx) return;
+
+      ctx.drawImage(video, 0, 0, STILLNESS_THUMB_WIDTH, STILLNESS_THUMB_HEIGHT);
+      const rgba = ctx.getImageData(0, 0, STILLNESS_THUMB_WIDTH, STILLNESS_THUMB_HEIGHT).data;
+      const gray = extractGrayscaleLuma(rgba);
+
+      // Ignore dark/uninitialized video frames
+      let lumaSum = 0;
+      for (let i = 0; i < gray.length; i++) lumaSum += gray[i];
+      if (lumaSum / gray.length < 4) {
+        return;
+      }
+
+      const now = Date.now();
+      const prevGray = prevGrayRef.current;
+      const frameDelta = prevGray ? computeFrameStabilityDelta(prevGray, gray) : 1;
+      prevGrayRef.current = gray;
+
+      // After a failed scan, require noticeable repositioning + cooldown before re-arming
+      if (needsRepositionRef.current) {
+        const refDelta = failedThumbRef.current
+          ? computeFrameStabilityDelta(failedThumbRef.current, gray)
+          : 0;
+        if (frameDelta >= REPOSITION_FRAME_DELTA || refDelta >= REPOSITION_REF_DELTA) {
+          needsRepositionRef.current = false;
+          setNeedsReposition(false);
+          steadySinceRef.current = null;
+        }
+        setStillnessProgress(0);
+        return;
+      }
+
+      if (now < cooldownUntilRef.current) {
+        steadySinceRef.current = null;
+        setStillnessProgress(0);
+        return;
+      }
+
+      if (frameDelta <= STILL_DELTA_THRESHOLD) {
+        if (steadySinceRef.current === null) {
+          steadySinceRef.current = now;
+        }
+        const elapsed = now - steadySinceRef.current;
+        const progress = Math.min(1, elapsed / STILLNESS_HOLD_MS);
+        setStillnessProgress(progress);
+
+        if (elapsed >= STILLNESS_HOLD_MS) {
+          triggeredInEffect = true;
+          steadySinceRef.current = null;
+          setStillnessProgress(0);
+          lastScanThumbRef.current = gray;
+          controllerRef.current.clearAiVisionError();
+          void Promise.resolve(controllerRef.current.aiCalibrateBoard()).finally(() => {
+            if (!effectAlive) return;
+            // Recover cleanly if aiCalibrateBoard returned early without toggling aiVisionBusy
+            triggeredInEffect = false;
+            cooldownUntilRef.current = Math.max(cooldownUntilRef.current, Date.now() + 1000);
+          });
+        }
+      } else {
+        steadySinceRef.current = null;
+        setStillnessProgress(0);
+      }
+    }, STILLNESS_POLL_MS);
+
+    return () => {
+      effectAlive = false;
+      window.clearInterval(interval);
+    };
+  }, [
+    autoScanPaused,
+    controller.aiVisionBusy,
+    controller.cameraActive,
+    controller.isBoardCalibrated,
+    isSimulated,
+    lockStage,
+    manualAdjust,
+    showCollapsedReadyBar,
+  ]);
+
+  // Track failed calibration attempts for smart cooldown + max auto-retry cap
+  useEffect(() => {
+    const prevBusy = prevBusyRef.current;
+    prevBusyRef.current = controller.aiVisionBusy;
+
+    if (prevBusy !== 'calibrate' && controller.aiVisionBusy === 'calibrate') {
+      calibrationStartedAtRef.current = Date.now();
+      return;
+    }
+
+    if (prevBusy === 'calibrate' && controller.aiVisionBusy === null) {
+      const res = controller.aiVisionLastResult;
+      const succeeded = Boolean(
+        res &&
+          res.timestamp >= calibrationStartedAtRef.current - 50 &&
+          res.boardVisible &&
+          !res.handPresent &&
+          controller.isBoardCalibrated &&
+          !controller.aiVisionError
+      );
+
+      if (!succeeded) {
+        const nextFails = failedScanCountRef.current + 1;
+        failedScanCountRef.current = nextFails;
+        setFailedScanCount(nextFails);
+        cooldownUntilRef.current = Date.now() + RETRY_COOLDOWN_MS;
+        failedThumbRef.current = lastScanThumbRef.current ?? prevGrayRef.current;
+        needsRepositionRef.current = true;
+        setNeedsReposition(true);
+        steadySinceRef.current = null;
+        setStillnessProgress(0);
+        if (nextFails >= MAX_AUTO_SCAN_FAILURES) {
+          setAutoScanPaused(true);
+        }
+      }
+    }
+  }, [
+    controller.aiVisionBusy,
+    controller.aiVisionError,
+    controller.aiVisionLastResult,
+    controller.isBoardCalibrated,
+  ]);
+
+  // Trigger 2-stage Lock-On Celebration -> Interceptable Auto-Advance on fresh calibration success
+  useEffect(() => {
+    const res = controller.aiVisionLastResult;
+    if (!res) return;
+    if (res.timestamp <= lastHandledCalibrationTsRef.current) return;
+    if (res.trigger === 'periodic') {
+      lastHandledCalibrationTsRef.current = res.timestamp;
+      return;
+    }
+    if (res.mode !== 'calibrate' && res.mode !== 'calibrate_and_sync') return;
+    if (!res.boardVisible || res.handPresent || !controller.isBoardCalibrated) return;
+
+    lastHandledCalibrationTsRef.current = res.timestamp;
+
+    // If user is manually dragging corners or camera stopped, skip celebration
+    if (manualAdjust || !controller.cameraActive || showCollapsedReadyBar) {
+      return;
+    }
+
+    resetAutoScanTracking(true);
+    cancelLockCelebration();
+
+    const latestCorners = controllerRef.current.corners;
+    const targetCorners: BoardCorners = [
+      [...latestCorners[0]],
+      [...latestCorners[1]],
+      [...latestCorners[2]],
+      [...latestCorners[3]],
+    ];
+    setLockOrientation(controllerRef.current.boardOrientation);
+
+    const prefersReducedMotion =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+    const enterConfirmedStage = () => {
+      setLockStage('confirmed');
+      paintOverlayGrid(targetCorners, {
+        accentColor: LOCK_EMERALD,
+        glowIntensity: 0.92,
+      });
+
+      // Play warm ascending lock-on chime & subtle haptic tap
+      controllerRef.current.playBoardLockedChime?.();
+      try {
+        if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+          navigator.vibrate(35);
+        }
+      } catch {
+        // Ignore unsupported haptics
+      }
+
+      lockTimerRef.current = window.setTimeout(() => {
+        lockTimerRef.current = null;
+        setLockStage('idle');
+        if (!alwaysExpandedRef.current) {
+          setCollapsed(true);
+        }
+        onAutoLockedRef.current?.();
+        if (alwaysExpandedRef.current) {
+          onDoneRef.current?.();
+        }
+      }, LOCK_CONFIRM_HOLD_MS);
+    };
+
+    if (prefersReducedMotion || typeof requestAnimationFrame !== 'function') {
+      enterConfirmedStage();
+      return;
+    }
+
+    setLockStage('springing');
+    const startTs = performance.now();
+
+    const step = (now: number) => {
+      const progress = Math.min(1, (now - startTs) / LOCK_SPRING_MS);
+      const currentQuad = interpolateCorners(VIEWFINDER_QUAD, targetCorners, progress);
+      paintOverlayGrid(currentQuad, {
+        accentColor: LOCK_EMERALD,
+        glowIntensity: 0.35 + 0.65 * progress,
+      });
+
+      if (progress < 1) {
+        lockRafRef.current = requestAnimationFrame(step);
+      } else {
+        lockRafRef.current = null;
+        enterConfirmedStage();
+      }
+    };
+
+    lockRafRef.current = requestAnimationFrame(step);
+  }, [
+    cancelLockCelebration,
+    controller.aiVisionLastResult,
+    controller.cameraActive,
+    controller.isBoardCalibrated,
+    manualAdjust,
+    paintOverlayGrid,
+    resetAutoScanTracking,
+    setCollapsed,
+    showCollapsedReadyBar,
+  ]);
 
   const activeVideoRect = videoDims
     ? computeContainedVideoRect(stageDims.w, stageDims.h, videoDims.w, videoDims.h)
@@ -199,19 +687,16 @@ export function CameraAlignCard({
     );
   }
 
-  // Collapsed green "Board Aligned" bar once Step 1 is done
+  // Collapsed green "Board Locked" bar once Step 1 is done
   if (showCollapsedReadyBar) {
     return (
       <div className="flow-ready-bar is-ready">
         <div className="flow-ready-left">
           <CheckCircle2 size={18} className="text-emerald" />
           <div>
-            <strong>Board Aligned</strong>
+            <strong>Board Locked</strong>
             <span className="muted-sm">
               {controller.boardOrientation === 'white' ? 'White' : 'Black'} at bottom
-              {controller.aiVisionLastResult?.boardVisible
-                ? ` · ${Math.round(controller.aiVisionLastResult.confidence * 100)}%`
-                : ''}
             </span>
           </div>
         </div>
@@ -228,10 +713,33 @@ export function CameraAlignCard({
     );
   }
 
-  const handleAutoAlign = async () => {
+  const handleManualScan = async () => {
+    cancelLockCelebration();
     setManualAdjust(false);
     setCollapsed(false);
+    resetAutoScanTracking(true);
+    controller.clearAiVisionError();
+    lastScanThumbRef.current = prevGrayRef.current;
     await controller.aiCalibrateBoard();
+  };
+
+  const handleStopCamera = () => {
+    userStoppedCameraInSession = true;
+    cancelLockCelebration();
+    resetAutoScanTracking(true);
+    onCancelPendingAutoStart?.();
+    controller.stopCamera();
+  };
+
+  const handleStartCamera = () => {
+    userStoppedCameraInSession = false;
+    resetAutoScanTracking(true);
+    void controller.startCamera();
+  };
+
+  const handleInterceptAdjust = () => {
+    cancelLockCelebration();
+    setManualAdjust(true);
   };
 
   const zoomPresets = buildZoomPresets(controller.cameraZoom);
@@ -246,6 +754,7 @@ export function CameraAlignCard({
     const z = controller.cameraZoom;
     if (!z.supported) return;
     const step = Math.max(0.1, z.step);
+    resetAutoScanTracking(false);
     void controller.setCameraZoom(Number((z.value + delta * step).toFixed(2)));
   };
 
@@ -257,47 +766,114 @@ export function CameraAlignCard({
       controller.neuralProgress.stage === 'compiling' ||
       controller.neuralProgress.stage === 'error');
 
+  const isScanning = controller.aiVisionBusy === 'calibrate';
+  const showViewfinder =
+    controller.cameraActive &&
+    !controller.isBoardCalibrated &&
+    !manualAdjust &&
+    lockStage === 'idle';
+  const isLocking = lockStage !== 'idle';
+  const handPresentNow = isFreshHandPresent(controller.lastObservation);
+
+  // Suppress noisy red error banners for routine framing hints (already shown as gentle amber pill)
+  const isFramingHintError =
+    !controller.isBoardCalibrated &&
+    Boolean(controller.aiVisionLastResult) &&
+    (!controller.aiVisionLastResult!.boardVisible ||
+      controller.aiVisionLastResult!.handPresent) &&
+    controller.aiVisionError !== null &&
+    (controller.aiVisionLastResult!.issues.includes(controller.aiVisionError) ||
+      /not clearly visible|hand detected/i.test(controller.aiVisionError));
+
+  const showLightingTip =
+    controller.cameraActive &&
+    !manualAdjust &&
+    lockStage === 'idle' &&
+    Boolean(controller.lightingDiagnostics) &&
+    (controller.lightingDiagnostics!.status === 'poor' ||
+      controller.lightingDiagnostics!.status === 'warning');
+
+  const viewfinderRectStyle = videoDims
+    ? {
+        left: `${((activeVideoRect.offsetX + activeVideoRect.width * 0.08) / stageDims.w) * 100}%`,
+        top: `${((activeVideoRect.offsetY + activeVideoRect.height * 0.08) / stageDims.h) * 100}%`,
+        width: `${((activeVideoRect.width * 0.84) / stageDims.w) * 100}%`,
+        height: `${((activeVideoRect.height * 0.84) / stageDims.h) * 100}%`,
+      }
+    : undefined;
+
+  const ContainerTag = alwaysExpanded ? 'div' : 'section';
+  const containerClassName = alwaysExpanded ? 'stack-sm' : 'panel flow-card stack-sm';
+
   return (
-    <section className="panel flow-card stack-sm">
-      <div className="panel-header">
-        <div className="panel-title-row">
-          <span className="step-num">1</span>
-          <h3>Point Camera at Board</h3>
+    <ContainerTag className={containerClassName}>
+      {!alwaysExpanded && (
+        <div className="panel-header">
+          <div className="panel-title-row">
+            <span className="step-num">1</span>
+            <h3>Point Camera at Board</h3>
+          </div>
+          <div className="btn-row">
+            {controller.cameraActive && (
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={handleStopCamera}
+                title="Turn off camera"
+              >
+                <CameraOff size={14} /> Stop
+              </button>
+            )}
+            {controller.cameraActive &&
+              controller.isBoardCalibrated &&
+              !manualAdjust &&
+              lockStage === 'idle' && (
+                <button
+                  type="button"
+                  className="btn btn-emerald btn-sm"
+                  onClick={() => {
+                    setManualAdjust(false);
+                    setCollapsed(true);
+                    if (!isFreshHandPresent(controller.lastObservation)) {
+                      controller.captureReferenceFrameNow();
+                    }
+                    if (pendingAutoStartLabel) {
+                      onAutoLocked?.();
+                    }
+                  }}
+                >
+                  <CheckCircle2 size={14} /> Done
+                </button>
+              )}
+          </div>
         </div>
-        <div className="btn-row">
-          {controller.cameraActive && (
+      )}
+
+      {pendingAutoStartLabel && (
+        <div className="camera-autostart-banner" role="status">
+          <div className="camera-autostart-text">
+            <Sparkles size={14} className="text-cyan" />
+            <span>{pendingAutoStartLabel}</span>
+          </div>
+          {onCancelPendingAutoStart && (
             <button
               type="button"
               className="btn btn-ghost btn-sm"
-              onClick={controller.stopCamera}
-              title="Turn off camera"
+              onClick={onCancelPendingAutoStart}
             >
-              <CameraOff size={14} /> Stop
-            </button>
-          )}
-          {!alwaysExpanded && controller.isBoardCalibrated && (
-            <button
-              type="button"
-              className="btn btn-emerald btn-sm"
-              onClick={() => {
-                setManualAdjust(false);
-                setCollapsed(true);
-                controller.captureReferenceFrameNow();
-              }}
-            >
-              <CheckCircle2 size={14} /> Looks Good
+              Cancel
             </button>
           )}
         </div>
-      </div>
+      )}
 
       {showNeuralStatus && (
         <div className="subcard stack-xs">
           <div className="progress-meta-row">
             <span className="muted-sm">
               {controller.neuralProgress.stage === 'error'
-                ? `MobileNetV4 v5 offline (${controller.neuralProgress.message}) — Classical Diff active`
-                : controller.neuralProgress.message}
+                ? 'Offline board tracking active'
+                : 'Preparing board tracker…'}
             </span>
             {controller.neuralProgress.stage === 'error' ? (
               <button
@@ -326,7 +902,7 @@ export function CameraAlignCard({
         <div className="inline-alert alert-rose">{controller.cameraError}</div>
       )}
 
-      {controller.aiVisionError && (
+      {controller.aiVisionError && !isFramingHintError && (
         <div className="inline-alert alert-rose">
           <span>{controller.aiVisionError}</span>
           <button
@@ -343,7 +919,9 @@ export function CameraAlignCard({
       {/* Camera Viewport — matches live camera aspect ratio cleanly with 1:1 overlay mapping */}
       <div
         ref={stageRef}
-        className="camera-stage camera-stage-compact"
+        className={`camera-stage camera-stage-compact${
+          !controller.cameraActive ? ' is-empty' : ''
+        }${isLocking ? ' is-locking' : ''}`}
         style={videoDims ? { aspectRatio: `${videoDims.w} / ${videoDims.h}` } : undefined}
         onPointerMove={(e) => {
           if (draggingIdx === null) return;
@@ -363,7 +941,7 @@ export function CameraAlignCard({
             <button
               type="button"
               className="btn btn-primary btn-lg"
-              onClick={() => void controller.startCamera()}
+              onClick={handleStartCamera}
             >
               <Camera size={17} /> Turn On Camera
             </button>
@@ -381,12 +959,114 @@ export function CameraAlignCard({
 
         <canvas ref={overlayCanvasRef} className="camera-overlay-canvas" />
 
+        {/* Translucent Viewfinder Brackets & Live Status Pill while uncalibrated */}
+        {showViewfinder && (
+          <>
+            <div
+              className={`vf-overlay${isScanning ? ' is-scanning' : ''}${
+                stillnessProgress > 0.35 ? ' is-steady' : ''
+              }`}
+              style={viewfinderRectStyle}
+              aria-hidden="true"
+            >
+              <span className="vf-bracket vf-tl" />
+              <span className="vf-bracket vf-tr" />
+              <span className="vf-bracket vf-bl" />
+              <span className="vf-bracket vf-br" />
+            </div>
+
+            {isScanning && <div className="scan-line-sweep" aria-hidden="true" />}
+
+            <div
+              className={`camera-hud-pill${
+                isScanning
+                  ? ' is-scanning'
+                  : autoScanPaused || needsReposition || handPresentNow
+                    ? ' is-amber'
+                    : ''
+              }`}
+              role="status"
+            >
+              {isScanning ? (
+                <span>Finding board…</span>
+              ) : autoScanPaused ? (
+                <div className="camera-hud-pill-row">
+                  <span>Show all 4 board corners to lock on</span>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={() => void handleManualScan()}
+                  >
+                    Tap to Scan
+                  </button>
+                </div>
+              ) : needsReposition ? (
+                <div className="camera-hud-pill-row">
+                  <span>Show all 4 board corners to lock on</span>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => void handleManualScan()}
+                  >
+                    Scan Again
+                  </button>
+                </div>
+              ) : handPresentNow ? (
+                <span>Move hand away from board…</span>
+              ) : (
+                <>
+                  <span>Point at your chessboard — hold steady…</span>
+                  <div className="vf-stillness-track" aria-hidden="true">
+                    <div
+                      className="vf-stillness-fill"
+                      style={{ width: `${Math.round(stillnessProgress * 100)}%` }}
+                    />
+                  </div>
+                </>
+              )}
+            </div>
+          </>
+        )}
+
+        {/* Scan-line sweep also displays when re-aligning an already calibrated board */}
+        {controller.cameraActive && controller.isBoardCalibrated && isScanning && (
+          <>
+            <div className="scan-line-sweep" aria-hidden="true" />
+            <div className="camera-hud-pill is-scanning" role="status">
+              <span>Finding board…</span>
+            </div>
+          </>
+        )}
+
+        {/* Lock-On Celebration Overlay with Interceptable Adjust Button */}
+        {isLocking && (
+          <div className="camera-lock-overlay" role="status">
+            {lockStage === 'confirmed' && (
+              <div className="camera-lock-badge">
+                <CheckCircle2 size={16} />
+                <span>
+                  Board Locked · {lockOrientation === 'white' ? 'White' : 'Black'} at bottom
+                </span>
+              </div>
+            )}
+            <button
+              type="button"
+              className="camera-lock-adjust-btn"
+              onClick={handleInterceptAdjust}
+            >
+              <Move size={13} /> Adjust
+            </button>
+          </div>
+        )}
+
         {/* Draggable corner handles ONLY shown when user taps "Adjust" */}
         {controller.cameraActive &&
           manualAdjust &&
           controller.corners.map(([nx, ny], idx) => {
-            const leftPct = ((activeVideoRect.offsetX + nx * activeVideoRect.width) / stageDims.w) * 100;
-            const topPct = ((activeVideoRect.offsetY + ny * activeVideoRect.height) / stageDims.h) * 100;
+            const leftPct =
+              ((activeVideoRect.offsetX + nx * activeVideoRect.width) / stageDims.w) * 100;
+            const topPct =
+              ((activeVideoRect.offsetY + ny * activeVideoRect.height) / stageDims.h) * 100;
             return (
               <button
                 key={CORNER_LABELS[idx]}
@@ -412,30 +1092,53 @@ export function CameraAlignCard({
           })}
       </div>
 
-      {/* Primary Action Row when camera is active */}
+      {/* Subtle automatic lighting tip — ONLY rendered for warning/poor lighting */}
+      {showLightingTip && controller.lightingDiagnostics && (
+        <div className="camera-lighting-tip" role="status">
+          <Sun size={13} />
+          <span>{controller.lightingDiagnostics.tip}</span>
+        </div>
+      )}
+
+      {/* Camera Action Controls when active */}
       {controller.cameraActive && (
         <div className="stack-xs">
           {!manualAdjust ? (
             <>
-              <button
-                type="button"
-                className="btn btn-primary btn-lg full-width"
-                disabled={controller.aiVisionBusy !== null}
-                onClick={() => void handleAutoAlign()}
-              >
-                <Sparkles size={17} />
-                {controller.aiVisionBusy === 'calibrate'
-                  ? 'Aligning Board with AI...'
-                  : controller.isBoardCalibrated
-                    ? 'Re-Align Board with AI'
-                    : 'Auto-Align Board'}
-              </button>
+              {(autoScanPaused || controller.isBoardCalibrated) && !isLocking && (
+                <button
+                  type="button"
+                  className={`btn ${autoScanPaused ? 'btn-primary' : 'btn-secondary'} full-width`}
+                  disabled={controller.aiVisionBusy !== null}
+                  onClick={() => void handleManualScan()}
+                >
+                  {autoScanPaused ? <ScanLine size={16} /> : <Sparkles size={16} />}
+                  {isScanning
+                    ? 'Finding board…'
+                    : autoScanPaused
+                      ? 'Tap to Scan Board'
+                      : 'Re-Align Board'}
+                </button>
+              )}
 
               <div className="flow-secondary-row">
+                {!controller.isBoardCalibrated && !autoScanPaused && !isLocking && (
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    disabled={controller.aiVisionBusy !== null}
+                    onClick={() => void handleManualScan()}
+                  >
+                    <ScanLine size={14} /> {failedScanCount > 0 ? 'Scan Again' : 'Scan Now'}
+                  </button>
+                )}
                 <button
                   type="button"
                   className="btn btn-ghost btn-sm"
-                  onClick={() => void controller.switchCameraFacing()}
+                  onClick={() => {
+                    resetAutoScanTracking(true);
+                    void controller.switchCameraFacing();
+                  }}
                 >
                   <SwitchCamera size={14} />{' '}
                   {controller.cameraFacingMode === 'environment' ? 'Rear Lens' : 'Front Lens'}
@@ -443,7 +1146,10 @@ export function CameraAlignCard({
                 <button
                   type="button"
                   className="btn btn-ghost btn-sm"
-                  onClick={() => setManualAdjust(true)}
+                  onClick={() => {
+                    cancelLockCelebration();
+                    setManualAdjust(true);
+                  }}
                 >
                   <Move size={14} /> Adjust Corners
                 </button>
@@ -457,6 +1163,16 @@ export function CameraAlignCard({
                     {controller.boardOrientation === 'white' ? 'White Bottom' : 'Black Bottom'}
                   </button>
                 )}
+                {alwaysExpanded && (
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={handleStopCamera}
+                    title="Turn off camera"
+                  >
+                    <CameraOff size={14} /> Stop
+                  </button>
+                )}
               </div>
 
               {/* Optical / Digital Zoom & Ultra-Wide (0.5x / 0.7x) Controls */}
@@ -466,11 +1182,12 @@ export function CameraAlignCard({
                     <button
                       type="button"
                       className={`chip-btn ${isUsingUltraWide ? 'active' : ''}`}
-                      onClick={() =>
+                      onClick={() => {
+                        resetAutoScanTracking(true);
                         void (isUsingUltraWide
                           ? controller.startCamera({ deviceId: null, facingMode: 'environment' })
-                          : controller.selectCameraDevice(ultraWideDevice.deviceId))
-                      }
+                          : controller.selectCameraDevice(ultraWideDevice.deviceId));
+                      }}
                     >
                       0.5× Wide
                     </button>
@@ -495,7 +1212,10 @@ export function CameraAlignCard({
                             key={preset}
                             type="button"
                             className={`chip-btn ${active ? 'active' : ''}`}
-                            onClick={() => void controller.setCameraZoom(preset)}
+                            onClick={() => {
+                              resetAutoScanTracking(false);
+                              void controller.setCameraZoom(preset);
+                            }}
                           >
                             {preset}×
                           </button>
@@ -530,8 +1250,13 @@ export function CameraAlignCard({
                   onClick={() => {
                     controller.confirmManualCalibration();
                     setManualAdjust(false);
-                    setCollapsed(true);
-                    onDone?.();
+                    if (!alwaysExpanded) {
+                      setCollapsed(true);
+                    }
+                    onAutoLocked?.();
+                    if (alwaysExpanded) {
+                      onDone?.();
+                    }
                   }}
                 >
                   <CheckCircle2 size={14} /> Save Alignment
@@ -553,38 +1278,20 @@ export function CameraAlignCard({
                 <button
                   type="button"
                   className="btn btn-ghost btn-sm"
-                  onClick={() => setManualAdjust(false)}
+                  onClick={() => {
+                    setManualAdjust(false);
+                    if (controller.isBoardCalibrated) {
+                      onCancelPendingAutoStart?.();
+                    }
+                  }}
                 >
                   Cancel
                 </button>
               </div>
             </div>
           )}
-
-          {/* Concise AI alignment confirmation */}
-          {controller.aiVisionLastResult && !manualAdjust && (
-            <div
-              className={`inline-alert ${
-                controller.aiVisionLastResult.issues.length > 0 ||
-                !controller.aiVisionLastResult.boardVisible
-                  ? 'alert-amber'
-                  : 'alert-emerald'
-              }`}
-            >
-              <div>
-                <strong>
-                  {controller.aiVisionLastResult.boardVisible
-                    ? `Board aligned (${controller.aiVisionLastResult.orientation === 'white' ? 'White' : 'Black'} at bottom)`
-                    : 'Board not clearly visible'}
-                </strong>
-                {controller.aiVisionLastResult.issues.length > 0 && (
-                  <div className="muted-sm">{controller.aiVisionLastResult.issues.join(' · ')}</div>
-                )}
-              </div>
-            </div>
-          )}
         </div>
       )}
-    </section>
+    </ContainerTag>
   );
 }

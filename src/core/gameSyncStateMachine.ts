@@ -694,10 +694,12 @@ export class GameSyncStateMachine {
           this.mismatchSettledSinceMs = null;
           // Give the user breathing room after removing their hand before repeating again
           const nextRepeatMs = this.getNextOpponentRepeatIntervalMs();
-          const minGrace = Math.min(4000, nextRepeatMs);
-          const floorAnnouncedAt = nowMs - nextRepeatMs + minGrace;
-          if (this.pendingOpponent.lastAnnouncedAtMs < floorAnnouncedAt) {
-            this.pendingOpponent.lastAnnouncedAtMs = floorAnnouncedAt;
+          if (nextRepeatMs > 0) {
+            const minGrace = Math.min(4000, nextRepeatMs);
+            const floorAnnouncedAt = nowMs - nextRepeatMs + minGrace;
+            if (this.pendingOpponent.lastAnnouncedAtMs < floorAnnouncedAt) {
+              this.pendingOpponent.lastAnnouncedAtMs = floorAnnouncedAt;
+            }
           }
           break;
         }
@@ -1357,8 +1359,10 @@ export class GameSyncStateMachine {
   /**
    * Exponential backoff interval for opponent move repeats:
    * 1st repeat after 1× base, 2nd after 2×, 3rd after 4×, ..., capped at 2 minutes.
+   * Returns 0 when automatic opponent move reminders are turned Off (`repeatOpponentMoveMs <= 0`).
    */
   private getNextOpponentRepeatIntervalMs(): number {
+    if (this.config.repeatOpponentMoveMs <= 0) return 0;
     const base = Math.max(1000, this.config.repeatOpponentMoveMs);
     const repeatsDone = Math.max(0, (this.pendingOpponent?.announceCount ?? 1) - 1);
     const cap = Math.max(120_000, base * 8);
@@ -1378,7 +1382,9 @@ export class GameSyncStateMachine {
 
   private maybeEmitOpponentRepeat(nowMs: number, actions: GameSyncOutputAction[]): void {
     if (!this.pendingOpponent) return;
+    if (this.config.repeatOpponentMoveMs <= 0) return;
     const intervalMs = this.getNextOpponentRepeatIntervalMs();
+    if (intervalMs <= 0) return;
     if (nowMs - this.pendingOpponent.lastAnnouncedAtMs >= intervalMs) {
       this.pendingOpponent.lastAnnouncedAtMs = nowMs;
       this.pendingOpponent.announceCount += 1;

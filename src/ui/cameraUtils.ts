@@ -212,6 +212,26 @@ export async function enumerateVideoDevices(): Promise<CameraDeviceOption[]> {
 }
 
 /**
+ * Safely check whether browser camera permission is already `'granted'` without prompting.
+ * Never throws on Safari, Firefox, or environments lacking `navigator.permissions.query`.
+ */
+export async function checkCameraPermissionGranted(): Promise<boolean> {
+  if (
+    typeof navigator === 'undefined' ||
+    !navigator.permissions ||
+    typeof navigator.permissions.query !== 'function'
+  ) {
+    return false;
+  }
+  try {
+    const status = await navigator.permissions.query({ name: 'camera' as PermissionName });
+    return status?.state === 'granted';
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Request a 720p @ ~15 FPS camera stream after stopping any previous stream's tracks.
  */
 export async function requestCameraStream(
@@ -288,6 +308,93 @@ export function clampNormalized(v: number): number {
   return Math.min(0.99, Math.max(0.01, v));
 }
 
+/**
+ * Smooth ease-out curve with subtle spring overshoot (`~1.25` by default) so the
+ * calibrated 8x8 grid locks satisfyingly onto the detected board corners.
+ */
+export function easeOutBack(t: number, overshoot = 1.25): number {
+  const clamped = Math.min(1, Math.max(0, Number.isFinite(t) ? t : 0));
+  const c3 = overshoot + 1;
+  const x = clamped - 1;
+  return 1 + c3 * x * x * x + overshoot * x * x;
+}
+
+/**
+ * Interpolate a 4-corner board quad from `from` to `to` at progress `t` in `[0, 1]`.
+ * Uses `easeOutBack` by default and clamps all output coordinates to `[0.01, 0.99]`.
+ */
+export function interpolateCorners(
+  from: BoardCorners,
+  to: BoardCorners,
+  t: number,
+  easing: (progress: number) => number = easeOutBack
+): BoardCorners {
+  const eased = easing(Math.min(1, Math.max(0, Number.isFinite(t) ? t : 0)));
+  const lerpPt = (a: NormalizedPoint, b: NormalizedPoint): NormalizedPoint => [
+    clampNormalized(a[0] + (b[0] - a[0]) * eased),
+    clampNormalized(a[1] + (b[1] - a[1]) * eased),
+  ];
+  return [
+    lerpPt(from[0], to[0]),
+    lerpPt(from[1], to[1]),
+    lerpPt(from[2], to[2]),
+    lerpPt(from[3], to[3]),
+  ];
+}
+
+export const STILLNESS_THUMB_WIDTH = 32;
+export const STILLNESS_THUMB_HEIGHT = 24;
+
+/**
+ * Convert an RGBA pixel buffer into a compact grayscale luma `Uint8Array` for
+ * lightweight stillness detection before calibration or engine initialization completes.
+ */
+export function extractGrayscaleLuma(rgba: Uint8ClampedArray | Uint8Array): Uint8Array {
+  const pixelCount = Math.floor(rgba.length / 4);
+  const gray = new Uint8Array(pixelCount);
+  for (let i = 0; i < pixelCount; i++) {
+    const p = i * 4;
+    gray[i] = (77 * rgba[p] + 150 * rgba[p + 1] + 29 * rgba[p + 2]) >> 8;
+  }
+  return gray;
+}
+
+/**
+ * Compute normalized mean absolute luminance delta in `[0, 1]` between two matching
+ * grayscale thumbnails (e.g. 32x24 = 768 bytes). Returns `1` if empty or mismatched.
+ */
+export function computeFrameStabilityDelta(
+  prevGray: Uint8Array,
+  nextGray: Uint8Array
+): number {
+  const len = prevGray.length;
+  if (len === 0 || len !== nextGray.length) return 1;
+  let sumAbs = 0;
+  for (let i = 0; i < len; i++) {
+    const diff = prevGray[i] - nextGray[i];
+    sumAbs += diff < 0 ? -diff : diff;
+  }
+  return sumAbs / (len * 255);
+}
+
+export const FRESH_OBSERVATION_MAX_AGE_MS = 2000;
+
+/**
+ * Check whether an observation actively reports a hand over the board AND is fresh
+ * (prevents stale `isHandPresent: true` observations after camera stop or mode switch
+ * from blocking auto-calibration).
+ */
+export function isFreshHandPresent(
+  obs: BoardObservation | null | undefined,
+  now = Date.now(),
+  maxAgeMs = FRESH_OBSERVATION_MAX_AGE_MS
+): boolean {
+  if (!obs || !obs.isHandPresent) return false;
+  if (!Number.isFinite(obs.timestamp)) return false;
+  const age = now - obs.timestamp;
+  return age >= -500 && age < maxAgeMs;
+}
+
 export interface RenderedVideoRect {
   offsetX: number;
   offsetY: number;
@@ -338,11 +445,15 @@ export function drawPerspectiveGridOverlay(
     heatmapMode?: 'confidence' | 'diff';
     showHeatmap?: boolean;
     videoRect?: RenderedVideoRect | null;
+    accentColor?: string;
+    glowIntensity?: number;
   }
 ): void {
   ctx.clearRect(0, 0, width, height);
 
   const vr = options?.videoRect ?? { offsetX: 0, offsetY: 0, width, height };
+  const accentColor = options?.accentColor ?? 'rgba(56, 189, 248, 0.92)';
+  const glow = Math.min(1, Math.max(0, Number.isFinite(options?.glowIntensity) ? (options?.glowIntensity ?? 0) : 0));
 
   const srcBoard: [Point2D, Point2D, Point2D, Point2D] = [
     [0, 0],
@@ -367,13 +478,19 @@ export function drawPerspectiveGridOverlay(
   ctx.lineTo(dstImg[2][0], dstImg[2][1]);
   ctx.lineTo(dstImg[3][0], dstImg[3][1]);
   ctx.closePath();
-  ctx.strokeStyle = 'rgba(56, 189, 248, 0.92)';
-  ctx.lineWidth = 2.5;
+  ctx.strokeStyle = accentColor;
+  ctx.lineWidth = 2.5 + glow * 1.25;
+  if (glow > 0) {
+    ctx.shadowColor = accentColor;
+    ctx.shadowBlur = 18 * glow;
+  }
   ctx.stroke();
 
   if (H) {
-    // Optional per-square heatmap fill
+    // Optional per-square heatmap fill (drawn without glow)
     if (options?.showHeatmap && options.heatmap && options.heatmap.length === 64) {
+      ctx.save();
+      ctx.shadowBlur = 0;
       const mode = options.heatmapMode ?? 'diff';
       for (let sq = 0; sq < 64; sq++) {
         const row = sq >> 3;
@@ -407,11 +524,22 @@ export function drawPerspectiveGridOverlay(
         }
         ctx.fill();
       }
+      ctx.restore();
     }
 
     // Internal 8x8 perspective grid lines
-    ctx.strokeStyle = 'rgba(56, 189, 248, 0.52)';
+    ctx.save();
+    if (options?.accentColor) {
+      ctx.strokeStyle = options.accentColor;
+      ctx.globalAlpha = 0.56 + glow * 0.18;
+    } else {
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.52)';
+    }
     ctx.lineWidth = 1.25;
+    if (glow > 0) {
+      ctx.shadowColor = accentColor;
+      ctx.shadowBlur = 8 * glow;
+    }
     for (let i = 1; i < 8; i++) {
       const top = applyHomography(H, [i, 0]);
       const bot = applyHomography(H, [i, 8]);
@@ -427,8 +555,10 @@ export function drawPerspectiveGridOverlay(
       ctx.lineTo(right[0], right[1]);
       ctx.stroke();
     }
+    ctx.restore();
 
     // File & rank coordinate labels inside edge squares for unmistakable orientation
+    ctx.shadowBlur = 0;
     const files = 'abcdefgh';
     ctx.font = `600 ${Math.max(10, Math.round(Math.min(width, height) * 0.024))}px Inter, system-ui, sans-serif`;
     ctx.textAlign = 'center';
@@ -445,13 +575,15 @@ export function drawPerspectiveGridOverlay(
     }
   }
 
-  // Corner labels near each handle
+  // Corner markers near each handle
+  ctx.shadowBlur = glow > 0 ? 10 * glow : 0;
+  ctx.shadowColor = accentColor;
   const cornerColors = ['#38bdf8', '#a78bfa', '#34d399', '#fbbf24'];
   for (let i = 0; i < 4; i++) {
     const [cx, cy] = dstImg[i];
     ctx.beginPath();
     ctx.arc(cx, cy, 7, 0, Math.PI * 2);
-    ctx.fillStyle = cornerColors[i];
+    ctx.fillStyle = glow > 0 && options?.accentColor ? options.accentColor : cornerColors[i];
     ctx.fill();
     ctx.lineWidth = 2;
     ctx.strokeStyle = '#020617';
@@ -534,7 +666,7 @@ export function buildPgnFromHistory(
   }
 ): string {
   const headers: string[] = [
-    `[Event "OTB Chess Cam"]`,
+    `[Event "Overboard"]`,
     `[White "${options?.whiteName ?? 'White'}"]`,
     `[Black "${options?.blackName ?? 'Black'}"]`,
     `[Result "${options?.result ?? '*'}"]`,

@@ -146,11 +146,11 @@ const AI_SHADOW_LOG_STORAGE_KEY = 'otb_ai_shadow_log_v1';
 const MAX_SHADOW_LOG_ENTRIES = 50;
 
 function loadSavedAiVisionSettings(): AiVisionSettings {
-  if (typeof window === 'undefined' || !window.localStorage) {
+  if (typeof window === 'undefined') {
     return { ...DEFAULT_AI_VISION_SETTINGS };
   }
   try {
-    const raw = window.localStorage.getItem(AI_VISION_SETTINGS_STORAGE_KEY);
+    const raw = window.localStorage?.getItem(AI_VISION_SETTINGS_STORAGE_KEY);
     if (!raw) return { ...DEFAULT_AI_VISION_SETTINGS };
     const parsed = JSON.parse(raw) as Partial<AiVisionSettings>;
     const model: VlmModelId =
@@ -194,9 +194,9 @@ function loadSavedAiVisionSettings(): AiVisionSettings {
 }
 
 function loadSavedShadowLog(): ShadowComparisonLogEntry[] {
-  if (typeof window === 'undefined' || !window.localStorage) return [];
+  if (typeof window === 'undefined') return [];
   try {
-    const raw = window.localStorage.getItem(AI_SHADOW_LOG_STORAGE_KEY);
+    const raw = window.localStorage?.getItem(AI_SHADOW_LOG_STORAGE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? (parsed as ShadowComparisonLogEntry[]).slice(-MAX_SHADOW_LOG_ENTRIES) : [];
@@ -285,6 +285,7 @@ export interface OtbGameController {
   unlockAudio: () => Promise<void>;
   updateAudioSettings: (patch: Partial<AudioFeedbackSettings>) => void;
   testVoiceCue: () => void;
+  playBoardLockedChime: () => void;
   clearAudioLog: () => void;
 
   // WakeLock
@@ -371,7 +372,7 @@ export function useOtbGameController(): OtbGameController {
   // Core singleton instances (stable across renders)
   const stateMachineRef = useRef<GameSyncStateMachine | null>(null);
   if (!stateMachineRef.current) {
-    stateMachineRef.current = new GameSyncStateMachine();
+    stateMachineRef.current = new GameSyncStateMachine({ repeatOpponentMoveMs: 10_000 });
   }
 
   const audioManagerRef = useRef<AudioFeedbackManager | null>(null);
@@ -418,7 +419,7 @@ export function useOtbGameController(): OtbGameController {
   const [snapshot, setSnapshot] = useState<GameSyncSnapshot>(() =>
     stateMachineRef.current!.getSnapshot()
   );
-  const [repeatIntervalMs, setRepeatIntervalMsState] = useState<number>(12000);
+  const [repeatIntervalMs, setRepeatIntervalMsState] = useState<number>(10_000);
   const [repeatCountdownMs, setRepeatCountdownMs] = useState<number>(0);
   const [timeScrambleDismissedGameId, setTimeScrambleDismissedGameId] = useState<string | null>(
     null
@@ -1027,8 +1028,12 @@ export function useOtbGameController(): OtbGameController {
           !aiVisionBusyRef.current
         ) {
           const cfg = sm.getConfig();
-          const elapsed = now - snap.pendingOpponent.lastAnnouncedAtMs;
-          setRepeatCountdownMs(Math.max(0, cfg.repeatOpponentMoveMs - elapsed));
+          if (cfg.repeatOpponentMoveMs <= 0) {
+            setRepeatCountdownMs(0);
+          } else {
+            const elapsed = now - snap.pendingOpponent.lastAnnouncedAtMs;
+            setRepeatCountdownMs(Math.max(0, cfg.repeatOpponentMoveMs - elapsed));
+          }
         } else {
           setRepeatCountdownMs(0);
         }
@@ -1272,6 +1277,8 @@ export function useOtbGameController(): OtbGameController {
     if (captureVideoRef.current) {
       captureVideoRef.current.srcObject = null;
     }
+    lastObservationRef.current = null;
+    setLastObservation(null);
     setCameraStream(null);
     setCameraActive(false);
     setCameraZoomState({ ...DEFAULT_CAMERA_ZOOM });
@@ -1292,13 +1299,18 @@ export function useOtbGameController(): OtbGameController {
 
   const startCamera = useCallback(
     async (opts?: { deviceId?: string | null; facingMode?: 'environment' | 'user' }) => {
+      void unlockAudio();
       setCameraError(null);
+      const prevStream = streamRef.current;
+      const prevTrackDeviceId =
+        prevStream?.getVideoTracks?.()[0]?.getSettings?.().deviceId ?? null;
       const facing = opts?.facingMode ?? cameraFacingMode;
       const devId = opts?.deviceId !== undefined ? opts.deviceId : selectedDeviceId;
+      const lensChanged = facing !== cameraFacingMode || devId !== selectedDeviceId;
 
       try {
         // CRITICAL: requestCameraStream always calls stopMediaStreamTracks(previousStream) first
-        const nextStream = await requestCameraStream(streamRef.current, {
+        const nextStream = await requestCameraStream(prevStream, {
           deviceId: devId,
           facingMode: facing,
           width: 1280,
@@ -1306,10 +1318,27 @@ export function useOtbGameController(): OtbGameController {
           frameRate: 15,
         });
 
+        const nextTrackDeviceId =
+          nextStream.getVideoTracks?.()[0]?.getSettings?.().deviceId ?? null;
+        const sensorChanged =
+          lensChanged ||
+          (Boolean(prevStream) &&
+            prevTrackDeviceId !== null &&
+            nextTrackDeviceId !== null &&
+            prevTrackDeviceId !== nextTrackDeviceId);
+
         streamRef.current = nextStream;
         setCameraStream(nextStream);
         setCameraFacingMode(facing);
-        if (devId) setSelectedDeviceId(devId);
+        if (opts?.deviceId !== undefined) {
+          setSelectedDeviceId(opts.deviceId ?? null);
+        }
+        if (sensorChanged) {
+          hasCalibratedWithAiRef.current = false;
+          setIsBoardCalibrated(false);
+          lastObservationRef.current = null;
+          setLastObservation(null);
+        }
 
         if (typeof document !== 'undefined') {
           if (!captureVideoRef.current) {
@@ -1337,7 +1366,14 @@ export function useOtbGameController(): OtbGameController {
         speakSystemError(`Camera error: ${msg}`, 'high');
       }
     },
-    [cameraFacingMode, selectedDeviceId, refreshCameraDevices, speakSystemError]
+    [
+      cameraFacingMode,
+      selectedDeviceId,
+      refreshCameraDevices,
+      setIsBoardCalibrated,
+      speakSystemError,
+      unlockAudio,
+    ]
   );
 
   const switchCameraFacing = useCallback(async () => {
@@ -1373,6 +1409,8 @@ export function useOtbGameController(): OtbGameController {
       setEngineError(null);
       setEngineLoading(true);
       setEngineReady(false);
+      lastObservationRef.current = null;
+      setLastObservation(null);
 
       try {
         await visionEngineRef.current?.dispose();
@@ -1921,13 +1959,6 @@ export function useOtbGameController(): OtbGameController {
             setAiVisionError(issueMsg);
           } else if (resp.handPresent) {
             setAiVisionError('Hand detected over the board — remove hand and try again.');
-          } else if (mode === 'calibrate' && cornersUpdated) {
-            audioManagerRef.current?.playCue({
-              type: 'GAME_EVENT',
-              text: `Board calibrated. ${resp.orientation === 'white' ? 'White' : 'Black'} at bottom.`,
-              priority: 'normal',
-              timestamp: Date.now(),
-            });
           } else if (mode !== 'calibrate' && hint) {
             audioManagerRef.current?.playCue({
               type: syncKind === 'mismatch' ? 'MISMATCH_WARNING' : 'GAME_EVENT',
@@ -2375,7 +2406,11 @@ export function useOtbGameController(): OtbGameController {
 
   const updateMaiaSettings = useCallback((patch: Partial<Maia3UiSettings>) => {
     setMaiaSettings((prev) => {
-      const next = { ...prev, ...patch };
+      const mirroredPatch: Partial<Maia3UiSettings> =
+        patch.maiaElo !== undefined && patch.playerElo === undefined
+          ? { ...patch, playerElo: patch.maiaElo }
+          : patch;
+      const next = { ...prev, ...mirroredPatch };
       maiaAdapterRef.current!.configure({
         maiaElo: next.maiaElo,
         playerElo: next.playerElo,
@@ -2432,7 +2467,7 @@ export function useOtbGameController(): OtbGameController {
           ? `${window.location.origin}${window.location.pathname}`
           : 'http://localhost:5173/';
       try {
-        await lichess.startOAuthLogin(clientId.trim() || 'otb-chess-cam-pwa', redirectUri, {
+        await lichess.startOAuthLogin(clientId.trim() || 'overboard', redirectUri, {
           redirect: true,
         });
       } catch (err) {
@@ -2713,9 +2748,12 @@ export function useOtbGameController(): OtbGameController {
   }, []);
 
   const setRepeatIntervalMs = useCallback((ms: number) => {
-    const clamped = Math.min(30_000, Math.max(5000, Math.round(ms)));
-    setRepeatIntervalMsState(clamped);
-    stateMachineRef.current!.updateConfig({ repeatOpponentMoveMs: clamped });
+    const normalized = ms <= 0 ? 0 : Math.min(30_000, Math.max(5000, Math.round(ms)));
+    setRepeatIntervalMsState(normalized);
+    stateMachineRef.current!.updateConfig({ repeatOpponentMoveMs: normalized });
+    if (normalized === 0) {
+      setRepeatCountdownMs(0);
+    }
   }, []);
 
   const testVoiceCue = useCallback(() => {
@@ -2729,6 +2767,10 @@ export function useOtbGameController(): OtbGameController {
       san: 'Nf6',
     });
   }, [unlockAudio]);
+
+  const playBoardLockedChime = useCallback(() => {
+    audioManagerRef.current?.playBoardLockedChime();
+  }, []);
 
   const clearAudioLog = useCallback(() => {
     audioManagerRef.current!.clearLog();
@@ -2945,6 +2987,7 @@ export function useOtbGameController(): OtbGameController {
     unlockAudio,
     updateAudioSettings,
     testVoiceCue,
+    playBoardLockedChime,
     clearAudioLog,
 
     wakeLockSupported,

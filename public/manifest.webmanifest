@@ -1,13 +1,13 @@
 {
-  "name": "OTB Chess Cam",
-  "short_name": "ChessCam",
+  "name": "Overboard",
+  "short_name": "Overboard",
   "description": "Play online chess on a real physical board using your phone camera.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
   "orientation": "any",
-  "background_color": "#0f172a",
-  "theme_color": "#0f172a",
+  "background_color": "#05070c",
+  "theme_color": "#05070c",
   "categories": ["games", "utilities"],
   "icons": [
     {

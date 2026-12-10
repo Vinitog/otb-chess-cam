@@ -369,6 +369,16 @@ export class AudioFeedbackManager implements AudioCueHandler {
     return this.soundEffects;
   }
 
+  /**
+   * Play the crisp board-locked chime when auto-calibration locks onto the physical board.
+   */
+  public playBoardLockedChime(): boolean {
+    if (this.settings.muted || !this.settings.chimesEnabled) {
+      return false;
+    }
+    return this.soundEffects.playBoardLocked();
+  }
+
   /* ==========================================================================
    * Settings Management
    * ======================================================================== */

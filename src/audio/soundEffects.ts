@@ -177,6 +177,18 @@ export class SoundEffects {
   }
 
   /**
+   * Crisp, warm ascending two-note lock chime indicating the physical chessboard
+   * has been automatically detected and locked in.
+   */
+  public playBoardLocked(): boolean {
+    if (!this.canPlay()) return false;
+    // Ascending E5 -> B5 resonant marimba fifth for satisfying lock-on feedback
+    this.scheduleMarimbaNote(659.25, 0.0, 0.13, 0.42);
+    this.scheduleMarimbaNote(987.77, 0.085, 0.24, 0.5);
+    return true;
+  }
+
+  /**
    * Low, gentle double-pulse alert indicating a board mismatch
    * (wrong square or incomplete castling).
    */

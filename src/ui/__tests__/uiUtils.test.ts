@@ -6,11 +6,18 @@ import {
   SYNTHETIC_TEST_PRESETS,
   buildPgnFromHistory,
   buildZoomPresets,
+  checkCameraPermissionGranted,
   computeContainedVideoRect,
+  computeFrameStabilityDelta,
+  drawPerspectiveGridOverlay,
+  easeOutBack,
+  extractGrayscaleLuma,
   extractSquareHeatmap,
   findUltraWideCameraDevice,
   formatClockMs,
   getPhaseDisplay,
+  interpolateCorners,
+  isFreshHandPresent,
   renderSyntheticChessboardFrame,
   resolveGameStartOrientationAndCorners,
   stopMediaStreamTracks,
@@ -61,6 +68,7 @@ describe('UI & Camera Utilities', () => {
       result: '*',
     });
 
+    expect(pgn).toContain('[Event "Overboard"]');
     expect(pgn).toContain('[White "You"]');
     expect(pgn).toContain('[Black "Maia-3 (1500)"]');
     expect(pgn).toContain('1. e4 e5 2. Nf3');
@@ -440,5 +448,209 @@ describe('UI & Camera Utilities', () => {
     expect(closed).toEqual([]);
 
     nav.detach();
+  });
+
+  it('computes easeOutBack with subtle overshoot and safe boundary clamping', () => {
+    expect(easeOutBack(0)).toBeCloseTo(0, 6);
+    expect(easeOutBack(1)).toBeCloseTo(1, 6);
+    expect(easeOutBack(-0.5)).toBeCloseTo(0, 6);
+    expect(easeOutBack(2.5)).toBeCloseTo(1, 6);
+    expect(easeOutBack(Number.NaN)).toBeCloseTo(0, 6);
+
+    const mid = easeOutBack(0.65);
+    expect(mid).toBeGreaterThan(1);
+    expect(mid).toBeLessThan(1.12);
+  });
+
+  it('interpolates board corners smoothly with easeOutBack and clamps strictly to [0.01, 0.99]', () => {
+    const from: BoardCorners = [
+      [0.08, 0.08],
+      [0.92, 0.08],
+      [0.92, 0.92],
+      [0.08, 0.92],
+    ];
+    const to: BoardCorners = [
+      [0.2, 0.18],
+      [0.8, 0.16],
+      [0.84, 0.85],
+      [0.16, 0.84],
+    ];
+
+    expect(interpolateCorners(from, to, 0)).toEqual(from);
+    expect(interpolateCorners(from, to, 1)).toEqual(to);
+
+    // Subtle overshoot past `to` along the movement vector at t=0.65
+    const overshootFrame = interpolateCorners(from, to, 0.65);
+    expect(overshootFrame[0][0]).toBeGreaterThan(to[0][0]);
+    expect(overshootFrame[1][0]).toBeLessThan(to[1][0]);
+
+    // Extreme target near edge stays safely clamped within [0.01, 0.99] even during overshoot
+    const edgeFrom: BoardCorners = [
+      [0.5, 0.5],
+      [0.5, 0.5],
+      [0.5, 0.5],
+      [0.5, 0.5],
+    ];
+    const edgeTo: BoardCorners = [
+      [0.01, 0.01],
+      [0.99, 0.01],
+      [0.99, 0.99],
+      [0.01, 0.99],
+    ];
+    const clampedFrame = interpolateCorners(edgeFrom, edgeTo, 0.65);
+    for (const [x, y] of clampedFrame) {
+      expect(x).toBeGreaterThanOrEqual(0.01);
+      expect(x).toBeLessThanOrEqual(0.99);
+      expect(y).toBeGreaterThanOrEqual(0.01);
+      expect(y).toBeLessThanOrEqual(0.99);
+    }
+
+    // Custom linear easing is supported
+    const linearMid = interpolateCorners(from, to, 0.5, (p) => p);
+    expect(linearMid[0][0]).toBeCloseTo(0.14, 6);
+    expect(linearMid[0][1]).toBeCloseTo(0.13, 6);
+  });
+
+  it('computes grayscale luma and normalized frame stability deltas accurately', () => {
+    // 3 pixels: black, mid-gray, white
+    const rgba = new Uint8ClampedArray([
+      0, 0, 0, 255,
+      128, 128, 128, 255,
+      255, 255, 255, 255,
+    ]);
+    const gray = extractGrayscaleLuma(rgba);
+    expect(gray).toHaveLength(3);
+    expect(gray[0]).toBe(0);
+    expect(gray[1]).toBeGreaterThanOrEqual(126);
+    expect(gray[1]).toBeLessThanOrEqual(129);
+    expect(gray[2]).toBeGreaterThanOrEqual(254);
+
+    // Identical frames -> 0 delta
+    const a = new Uint8Array(32 * 24).fill(100);
+    const b = new Uint8Array(32 * 24).fill(100);
+    expect(computeFrameStabilityDelta(a, b)).toBe(0);
+
+    // Mild sensor noise (+5 luma) -> ~0.0196 (below stillness threshold)
+    const noisy = new Uint8Array(32 * 24).fill(105);
+    expect(computeFrameStabilityDelta(a, noisy)).toBeCloseTo(5 / 255, 4);
+
+    // Maximum possible contrast flip -> 1.0
+    const zeros = new Uint8Array(16).fill(0);
+    const maxes = new Uint8Array(16).fill(255);
+    expect(computeFrameStabilityDelta(zeros, maxes)).toBeCloseTo(1, 6);
+
+    // Empty or mismatched buffers safely return 1 (unstable)
+    expect(computeFrameStabilityDelta(new Uint8Array(0), new Uint8Array(0))).toBe(1);
+    expect(computeFrameStabilityDelta(new Uint8Array(10), new Uint8Array(12))).toBe(1);
+  });
+
+  it('safely checks camera permission granted without throwing on unsupported browsers', async () => {
+    const origNav = globalThis.navigator;
+    const setMockNavigator = (val: unknown) => {
+      Object.defineProperty(globalThis, 'navigator', {
+        value: val,
+        configurable: true,
+        writable: true,
+      });
+    };
+
+    try {
+      // Granted -> true
+      setMockNavigator({
+        permissions: {
+          query: vi.fn().mockResolvedValue({ state: 'granted' }),
+        },
+      });
+      await expect(checkCameraPermissionGranted()).resolves.toBe(true);
+
+      // Prompt / Denied -> false
+      setMockNavigator({
+        permissions: {
+          query: vi.fn().mockResolvedValue({ state: 'prompt' }),
+        },
+      });
+      await expect(checkCameraPermissionGranted()).resolves.toBe(false);
+
+      setMockNavigator({
+        permissions: {
+          query: vi.fn().mockResolvedValue({ state: 'denied' }),
+        },
+      });
+      await expect(checkCameraPermissionGranted()).resolves.toBe(false);
+
+      // Safari / unsupported query throwing TypeError -> false without throwing
+      setMockNavigator({
+        permissions: {
+          query: vi.fn().mockRejectedValue(new TypeError('camera permission unsupported')),
+        },
+      });
+      await expect(checkCameraPermissionGranted()).resolves.toBe(false);
+
+      // Missing navigator.permissions -> false
+      setMockNavigator({});
+      await expect(checkCameraPermissionGranted()).resolves.toBe(false);
+    } finally {
+      setMockNavigator(origNav);
+    }
+  });
+
+  it('draws perspective grid overlay with custom emerald accentColor and glowIntensity', () => {
+    const strokeColors: string[] = [];
+    const shadowBlurs: number[] = [];
+    const mockCtx = {
+      clearRect: vi.fn(),
+      save: vi.fn(),
+      restore: vi.fn(),
+      beginPath: vi.fn(),
+      moveTo: vi.fn(),
+      lineTo: vi.fn(),
+      closePath: vi.fn(),
+      stroke: vi.fn(function (this: { strokeStyle: string; shadowBlur: number }) {
+        strokeColors.push(this.strokeStyle);
+        shadowBlurs.push(this.shadowBlur);
+      }),
+      fill: vi.fn(),
+      arc: vi.fn(),
+      roundRect: vi.fn(),
+      fillText: vi.fn(),
+      strokeStyle: '',
+      fillStyle: '',
+      lineWidth: 1,
+      shadowColor: '',
+      shadowBlur: 0,
+      globalAlpha: 1,
+      font: '',
+      textAlign: 'center',
+      textBaseline: 'middle',
+    } as unknown as CanvasRenderingContext2D;
+
+    const emerald = 'rgba(16, 185, 129, 0.96)';
+    drawPerspectiveGridOverlay(mockCtx, 400, 300, DEFAULT_BOARD_CORNERS, {
+      accentColor: emerald,
+      glowIntensity: 1,
+    });
+
+    expect(strokeColors[0]).toBe(emerald);
+    expect(shadowBlurs[0]).toBeCloseTo(18, 2);
+    expect(mockCtx.clearRect).toHaveBeenCalledWith(0, 0, 400, 300);
+  });
+
+  it('requires fresh BoardObservation timestamps in isFreshHandPresent to avoid stale hand locks', () => {
+    const now = 10_000;
+    const baseObs: BoardObservation = {
+      timestamp: now - 400,
+      isHandPresent: true,
+      motionScore: 0.2,
+      confidence: 0.9,
+      latencyMs: 5,
+      engineId: 'classical-diff',
+    };
+
+    expect(isFreshHandPresent(baseObs, now)).toBe(true);
+    expect(isFreshHandPresent({ ...baseObs, timestamp: now - 2500 }, now)).toBe(false);
+    expect(isFreshHandPresent({ ...baseObs, isHandPresent: false }, now)).toBe(false);
+    expect(isFreshHandPresent({ ...baseObs, timestamp: Number.NaN }, now)).toBe(false);
+    expect(isFreshHandPresent(null, now)).toBe(false);
+    expect(isFreshHandPresent(undefined, now)).toBe(false);
   });
 });

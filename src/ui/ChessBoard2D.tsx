@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, type CSSProperties } from 'react';
 import {
   PieceClassIndex,
   type BoardOrientation,
@@ -7,6 +7,9 @@ import {
   type SquareName,
 } from '../types/index.ts';
 import { fenToBoardClasses, indexToSquare, squareToIndex } from '../core/legalMoveTracker.ts';
+import { findCheckedKingSquare } from './materialUtils.ts';
+
+export type BoardTheme = 'green' | 'walnut' | 'slate';
 
 export interface BoardArrow {
   from: SquareName;
@@ -17,6 +20,8 @@ export interface BoardArrow {
 export interface ChessBoard2DProps {
   fen: string;
   orientation: BoardOrientation;
+  /** Visual color palette for the 2D board squares. Defaults to 'green'. */
+  boardTheme?: BoardTheme;
   /** Enables tap-to-move (used in TIME_SCRAMBLE or Simulated dry-run mode). */
   interactive?: boolean;
   /** Legal moves available for tap-to-move highlighting & validation. */
@@ -128,20 +133,179 @@ function PieceSvg({ pieceId }: { pieceId: PieceClassId }) {
   }
 }
 
+function squareToVisualPos(
+  sq: SquareName,
+  orientation: BoardOrientation
+): { row: number; col: number } {
+  const idx = squareToIndex(sq);
+  const canonRow = idx >> 3; // 0 = rank 8, 7 = rank 1
+  const canonCol = idx & 7; // 0 = file a, 7 = file h
+  return {
+    row: orientation === 'white' ? canonRow : 7 - canonRow,
+    col: orientation === 'white' ? canonCol : 7 - canonCol,
+  };
+}
+
 function squareToBoardCoords(
   sq: SquareName,
   orientation: BoardOrientation
 ): { x: number; y: number } {
-  const idx = squareToIndex(sq);
-  const canonRow = idx >> 3; // 0 = rank 8, 7 = rank 1
-  const canonCol = idx & 7; // 0 = file a, 7 = file h
-  const visualRow = orientation === 'white' ? canonRow : 7 - canonRow;
-  const visualCol = orientation === 'white' ? canonCol : 7 - canonCol;
+  const { row, col } = squareToVisualPos(sq, orientation);
   return {
-    x: visualCol * 12.5 + 6.25,
-    y: visualRow * 12.5 + 6.25,
+    x: col * 12.5 + 6.25,
+    y: row * 12.5 + 6.25,
   };
 }
+
+interface GlideOffset {
+  dx: number;
+  dy: number;
+}
+
+const CASTLE_ROOK_MOVES: ReadonlyArray<{
+  kingFrom: SquareName;
+  kingTo: SquareName;
+  kingPiece: PieceClassId;
+  rookFrom: SquareName;
+  rookTo: SquareName;
+  rookPiece: PieceClassId;
+}> = [
+  {
+    kingFrom: 'e1',
+    kingTo: 'g1',
+    kingPiece: PieceClassIndex.wK,
+    rookFrom: 'h1',
+    rookTo: 'f1',
+    rookPiece: PieceClassIndex.wR,
+  },
+  {
+    kingFrom: 'e1',
+    kingTo: 'c1',
+    kingPiece: PieceClassIndex.wK,
+    rookFrom: 'a1',
+    rookTo: 'd1',
+    rookPiece: PieceClassIndex.wR,
+  },
+  {
+    kingFrom: 'e8',
+    kingTo: 'g8',
+    kingPiece: PieceClassIndex.bK,
+    rookFrom: 'h8',
+    rookTo: 'f8',
+    rookPiece: PieceClassIndex.bR,
+  },
+  {
+    kingFrom: 'e8',
+    kingTo: 'c8',
+    kingPiece: PieceClassIndex.bK,
+    rookFrom: 'a8',
+    rookTo: 'd8',
+    rookPiece: PieceClassIndex.bR,
+  },
+];
+
+/**
+ * Computes visual (dx, dy) square offsets for pieces that just moved between `prevFen` and `nextFen`.
+ * Returns null if the transition is not a single-move delta (e.g. game reset or arbitrary FEN jump)
+ * so pieces never glitch-glide across unrelated positions.
+ */
+export function computeGlideOffsets(
+  prevFen: string,
+  nextFen: string,
+  lastMove: { from: SquareName; to: SquareName } | null,
+  orientation: BoardOrientation
+): Record<SquareName, GlideOffset> | null {
+  if (!lastMove || prevFen === nextFen || lastMove.from === lastMove.to) return null;
+
+  let prevClasses: PieceClassId[];
+  let nextClasses: PieceClassId[];
+  let fromIdx: number;
+  let toIdx: number;
+  try {
+    prevClasses = fenToBoardClasses(prevFen);
+    nextClasses = fenToBoardClasses(nextFen);
+    fromIdx = squareToIndex(lastMove.from);
+    toIdx = squareToIndex(lastMove.to);
+  } catch {
+    return null;
+  }
+
+  if (
+    prevClasses[fromIdx] === PieceClassIndex.Empty ||
+    nextClasses[fromIdx] !== PieceClassIndex.Empty ||
+    nextClasses[toIdx] === PieceClassIndex.Empty
+  ) {
+    return null;
+  }
+
+  // Ensure the moving/promoting piece kept the same color at the destination square.
+  const prevWasWhite =
+    prevClasses[fromIdx] >= PieceClassIndex.wP && prevClasses[fromIdx] <= PieceClassIndex.wK;
+  const nextIsWhite =
+    nextClasses[toIdx] >= PieceClassIndex.wP && nextClasses[toIdx] <= PieceClassIndex.wK;
+  if (prevWasWhite !== nextIsWhite) {
+    return null;
+  }
+
+  // Normal move/capture/promotion touches 2 squares, en passant touches 3, castling touches 4.
+  let changedSquares = 0;
+  for (let i = 0; i < 64; i++) {
+    if (prevClasses[i] !== nextClasses[i]) {
+      changedSquares += 1;
+      if (changedSquares > 4) return null;
+    }
+  }
+  if (changedSquares < 2) return null;
+
+  const fromPos = squareToVisualPos(lastMove.from, orientation);
+  const toPos = squareToVisualPos(lastMove.to, orientation);
+  const offsets: Record<SquareName, GlideOffset> = {
+    [lastMove.to]: {
+      dx: fromPos.col - toPos.col,
+      dy: fromPos.row - toPos.row,
+    },
+  };
+
+  for (const castle of CASTLE_ROOK_MOVES) {
+    if (lastMove.from === castle.kingFrom && lastMove.to === castle.kingTo) {
+      const rookFromIdx = squareToIndex(castle.rookFrom);
+      const rookToIdx = squareToIndex(castle.rookTo);
+      if (
+        prevClasses[fromIdx] === castle.kingPiece &&
+        nextClasses[toIdx] === castle.kingPiece &&
+        prevClasses[rookFromIdx] === castle.rookPiece &&
+        nextClasses[rookToIdx] === castle.rookPiece &&
+        nextClasses[rookFromIdx] === PieceClassIndex.Empty
+      ) {
+        const rookFromPos = squareToVisualPos(castle.rookFrom, orientation);
+        const rookToPos = squareToVisualPos(castle.rookTo, orientation);
+        offsets[castle.rookTo] = {
+          dx: rookFromPos.col - rookToPos.col,
+          dy: rookFromPos.row - rookToPos.row,
+        };
+      }
+      break;
+    }
+  }
+
+  return offsets;
+}
+
+const PIECE_ARIA_LABELS: Readonly<Record<PieceClassId, string>> = {
+  [PieceClassIndex.Empty]: 'empty',
+  [PieceClassIndex.wP]: 'White Pawn',
+  [PieceClassIndex.wN]: 'White Knight',
+  [PieceClassIndex.wB]: 'White Bishop',
+  [PieceClassIndex.wR]: 'White Rook',
+  [PieceClassIndex.wQ]: 'White Queen',
+  [PieceClassIndex.wK]: 'White King',
+  [PieceClassIndex.bP]: 'Black Pawn',
+  [PieceClassIndex.bN]: 'Black Knight',
+  [PieceClassIndex.bB]: 'Black Bishop',
+  [PieceClassIndex.bR]: 'Black Rook',
+  [PieceClassIndex.bQ]: 'Black Queen',
+  [PieceClassIndex.bK]: 'Black King',
+};
 
 const ARROW_COLOR_MAP: Record<BoardArrow['color'], string> = {
   amber: '#f59e0b',
@@ -150,9 +314,17 @@ const ARROW_COLOR_MAP: Record<BoardArrow['color'], string> = {
   rose: '#f43f5e',
 };
 
+interface GlideTransitionState {
+  prevFen: string;
+  prevOrientation: BoardOrientation;
+  seq: number;
+  glides: Record<SquareName, GlideOffset>;
+}
+
 export function ChessBoard2D({
   fen,
   orientation,
+  boardTheme = 'green',
   interactive = false,
   legalMoves = [],
   onMoveUci,
@@ -164,6 +336,31 @@ export function ChessBoard2D({
   interactionHint,
 }: ChessBoard2DProps) {
   const [selectedSquare, setSelectedSquare] = useState<SquareName | null>(null);
+  const [glideState, setGlideState] = useState<GlideTransitionState>(() => ({
+    prevFen: fen,
+    prevOrientation: orientation,
+    seq: 0,
+    glides: {},
+  }));
+
+  useEffect(() => {
+    setSelectedSquare(null);
+  }, [fen, interactive]);
+
+  if (glideState.prevFen !== fen || glideState.prevOrientation !== orientation) {
+    const nextGlides =
+      glideState.prevOrientation === orientation && glideState.prevFen !== fen
+        ? computeGlideOffsets(glideState.prevFen, fen, lastMove ?? null, orientation)
+        : null;
+    setGlideState({
+      prevFen: fen,
+      prevOrientation: orientation,
+      seq: nextGlides ? glideState.seq + 1 : glideState.seq,
+      glides: nextGlides ?? {},
+    });
+  }
+
+  const activeSelectedSquare = interactive ? selectedSquare : null;
 
   const classes = useMemo(() => {
     try {
@@ -173,6 +370,8 @@ export function ChessBoard2D({
     }
   }, [fen]);
 
+  const checkedKingSquare = useMemo(() => findCheckedKingSquare(fen), [fen]);
+
   const mismatchSet = useMemo(
     () => new Set(mismatchSquares.map((s) => s.toLowerCase())),
     [mismatchSquares]
@@ -181,9 +380,9 @@ export function ChessBoard2D({
   // Legal destinations from currently selected square
   const legalTargets = useMemo(() => {
     const map = new Map<SquareName, MoveDetail>();
-    if (!selectedSquare) return map;
+    if (!activeSelectedSquare) return map;
     for (const m of legalMoves) {
-      if (m.from === selectedSquare) {
+      if (m.from === activeSelectedSquare) {
         // Prefer Queen promotion as default click target
         if (!map.has(m.to) || m.promotion === 'q') {
           map.set(m.to, m);
@@ -191,7 +390,7 @@ export function ChessBoard2D({
       }
     }
     return map;
-  }, [legalMoves, selectedSquare]);
+  }, [legalMoves, activeSelectedSquare]);
 
   // All squares that have at least one legal move
   const movableFromSet = useMemo(() => {
@@ -203,14 +402,14 @@ export function ChessBoard2D({
   const handleSquareClick = (sq: SquareName) => {
     if (!interactive || !onMoveUci) return;
 
-    if (selectedSquare && legalTargets.has(sq)) {
+    if (activeSelectedSquare && legalTargets.has(sq)) {
       const move = legalTargets.get(sq)!;
       setSelectedSquare(null);
       onMoveUci(move.uci);
       return;
     }
 
-    if (selectedSquare === sq) {
+    if (activeSelectedSquare === sq) {
       setSelectedSquare(null);
       return;
     }
@@ -257,15 +456,34 @@ export function ChessBoard2D({
       const dy = to.y - from.y;
       const len = Math.hypot(dx, dy);
       if (len < 0.1) return null;
-      // Shorten line slightly so arrowhead tip lands cleanly at destination center
-      const shorten = 3.2;
-      const endX = to.x - (dx / len) * shorten;
-      const endY = to.y - (dy / len) * shorten;
+
+      const ux = dx / len;
+      const uy = dy / len;
+      const px = -uy;
+      const py = ux;
+
+      // Render a crisp separate triangle arrowhead so it fades in as the shaft reaches it
+      const headLength = 5.4;
+      const headHalfWidth = 3.1;
+      const tipX = to.x + ux * 1.2;
+      const tipY = to.y + uy * 1.2;
+      const baseX = tipX - ux * headLength;
+      const baseY = tipY - uy * headLength;
+      // Overlap shaft slightly into head base to avoid any hairline gap
+      const endX = baseX + ux * 0.65;
+      const endY = baseY + uy * 0.65;
+
+      const leftX = baseX + px * headHalfWidth;
+      const leftY = baseY + py * headHalfWidth;
+      const rightX = baseX - px * headHalfWidth;
+      const rightY = baseY - py * headHalfWidth;
+
       return {
         x1: from.x,
         y1: from.y,
         x2: endX,
         y2: endY,
+        headPoints: `${tipX.toFixed(2)},${tipY.toFixed(2)} ${leftX.toFixed(2)},${leftY.toFixed(2)} ${rightX.toFixed(2)},${rightY.toFixed(2)}`,
         color: ARROW_COLOR_MAP[arrow.color],
       };
     } catch {
@@ -273,22 +491,26 @@ export function ChessBoard2D({
     }
   }, [arrow, orientation]);
 
+  const themeClass = `board-theme-${boardTheme}`;
+
   return (
-    <div className="chessboard-shell">
+    <div className={`chessboard-shell ${themeClass}`}>
       <div
-        className={`chessboard-grid ${interactive ? 'is-interactive' : ''}`}
-        role="grid"
+        className={`chessboard-grid ${themeClass} ${interactive ? 'is-interactive' : ''}`}
+        role="group"
         aria-label="Chessboard"
       >
         {visualSquares.map(({ canonIndex, square, visualRow, visualCol, isLight }) => {
           const pieceId = classes[canonIndex];
-          const isSelected = selectedSquare === square;
+          const isSelected = activeSelectedSquare === square;
           const isTarget = legalTargets.has(square);
           const isLast = lastMove && (lastMove.from === square || lastMove.to === square);
           const isPending =
             pendingMove && (pendingMove.from === square || pendingMove.to === square);
           const isMismatch = mismatchSet.has(square);
           const isMovable = interactive && movableFromSet.has(square);
+          const isInCheck = checkedKingSquare === square;
+          const glide = glideState.glides[square];
 
           const heatVal = heatmap ? heatmap.values[canonIndex] : null;
           let heatStyle: string | undefined;
@@ -323,11 +545,13 @@ export function ChessBoard2D({
                 isSelected ? 'sq-selected' : '',
                 isMismatch ? 'sq-mismatch' : '',
                 isMovable ? 'sq-movable' : '',
+                isInCheck ? 'sq-in-check' : '',
+                glide ? 'sq-gliding' : '',
               ]
                 .filter(Boolean)
                 .join(' ')}
               onClick={() => handleSquareClick(square)}
-              aria-label={`Square ${square}`}
+              aria-label={`${square}, ${PIECE_ARIA_LABELS[pieceId]}`}
               disabled={!interactive}
             >
               {heatStyle && (
@@ -337,7 +561,22 @@ export function ChessBoard2D({
               {showRankLabel && <span className="sq-coord sq-rank">{rankLabel}</span>}
               {showFileLabel && <span className="sq-coord sq-file">{fileLabel}</span>}
 
-              {pieceId !== PieceClassIndex.Empty && <PieceSvg pieceId={pieceId} />}
+              {pieceId !== PieceClassIndex.Empty && (
+                <span
+                  key={glide ? `glide-${glideState.seq}` : 'piece'}
+                  className={`board-piece-wrap ${glide ? 'piece-gliding' : ''}`}
+                  style={
+                    glide
+                      ? ({
+                          '--glide-x': glide.dx,
+                          '--glide-y': glide.dy,
+                        } as CSSProperties)
+                      : undefined
+                  }
+                >
+                  <PieceSvg pieceId={pieceId} />
+                </span>
+              )}
 
               {isTarget && (
                 <span
@@ -350,26 +589,19 @@ export function ChessBoard2D({
           );
         })}
 
-        {arrowGeom && (
+        {arrowGeom && arrow && (
           <svg
-            className="chessboard-arrow-layer"
+            key={`${arrow.from}-${arrow.to}-${arrow.color}`}
+            className={`chessboard-arrow-layer arrow-animate ${
+              arrow.color === 'amber' ? 'arrow-pulse' : ''
+            }`}
             viewBox="0 0 100 100"
             preserveAspectRatio="none"
             aria-hidden="true"
           >
-            <defs>
-              <marker
-                id={`arrow-head-${arrow?.color ?? 'amber'}`}
-                markerWidth="4.2"
-                markerHeight="4.2"
-                refX="2.2"
-                refY="2.1"
-                orient="auto"
-              >
-                <polygon points="0 0, 4.2 2.1, 0 4.2" fill={arrowGeom.color} />
-              </marker>
-            </defs>
             <line
+              className="chessboard-arrow-line"
+              pathLength={100}
               x1={arrowGeom.x1}
               y1={arrowGeom.y1}
               x2={arrowGeom.x2}
@@ -378,7 +610,12 @@ export function ChessBoard2D({
               strokeWidth="2.35"
               strokeLinecap="round"
               strokeOpacity="0.88"
-              markerEnd={`url(#arrow-head-${arrow?.color ?? 'amber'})`}
+            />
+            <polygon
+              className="chessboard-arrow-head"
+              points={arrowGeom.headPoints}
+              fill={arrowGeom.color}
+              fillOpacity="0.92"
             />
           </svg>
         )}

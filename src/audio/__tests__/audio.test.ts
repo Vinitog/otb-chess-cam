@@ -549,6 +549,14 @@ describe('SoundEffects — Web Audio API synthesizer', () => {
     expect(sfx.playOpponentMoveArrival()).toBe(true);
     expect(mock.oscillators.length).toBeGreaterThan(beforeArrival);
 
+    const beforeLocked = mock.oscillators.length;
+    expect(sfx.playBoardLocked()).toBe(true);
+    // Ascending 2-note marimba chime (2 notes × 2 oscillators each)
+    expect(mock.oscillators.length - beforeLocked).toBeGreaterThanOrEqual(2);
+    const lockNote1Freq = mock.oscillators[beforeLocked].freqCalls[0]?.value ?? 0;
+    const lockNote2Freq = mock.oscillators[beforeLocked + 2]?.freqCalls[0]?.value ?? 0;
+    expect(lockNote2Freq).toBeGreaterThan(lockNote1Freq);
+
     const kinds: GameEventSoundKind[] = ['start', 'check', 'victory', 'loss', 'draw'];
     for (const kind of kinds) {
       const before = mock.oscillators.length;
@@ -568,17 +576,45 @@ describe('SoundEffects — Web Audio API synthesizer', () => {
     const sfx = new SoundEffects({ audioContextFactory: () => mock.ctx });
     sfx.setMuted(true);
     expect(sfx.playConfirmPlaced()).toBe(false);
+    expect(sfx.playBoardLocked()).toBe(false);
     expect(mock.oscillators.length).toBe(0);
 
     sfx.setMuted(false);
     sfx.setVolume(0);
     expect(sfx.playMoveSent()).toBe(false);
+    expect(sfx.playBoardLocked()).toBe(false);
     expect(mock.oscillators.length).toBe(0);
 
     // No Web Audio environment (SSR / Node)
     const noAudio = new SoundEffects({ audioContextFactory: () => null });
     expect(await noAudio.unlockAudio()).toBe(false);
     expect(noAudio.playConfirmPlaced()).toBe(false);
+    expect(noAudio.playBoardLocked()).toBe(false);
+  });
+
+  it('wires playBoardLockedChime() through AudioFeedbackManager respecting mute and chimesEnabled', () => {
+    const audioMock = createMockAudioContext('running');
+    const speechMock = createMockSpeechSynthesis();
+    const manager = new AudioFeedbackManager({
+      soundEffects: new SoundEffects({ audioContextFactory: () => audioMock.ctx }),
+      speechSynthesis: speechMock.synth,
+      utteranceFactory: speechMock.utteranceFactory,
+    });
+
+    expect(manager.playBoardLockedChime()).toBe(true);
+    const afterFirst = audioMock.oscillators.length;
+    expect(afterFirst).toBeGreaterThanOrEqual(2);
+
+    manager.setChimesEnabled(false);
+    expect(manager.playBoardLockedChime()).toBe(false);
+    expect(audioMock.oscillators.length).toBe(afterFirst);
+
+    manager.setChimesEnabled(true);
+    manager.setMuted(true);
+    expect(manager.playBoardLockedChime()).toBe(false);
+    expect(audioMock.oscillators.length).toBe(afterFirst);
+
+    manager.dispose();
   });
 });
 

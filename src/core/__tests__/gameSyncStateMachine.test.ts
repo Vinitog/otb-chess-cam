@@ -744,4 +744,43 @@ describe('GameSyncStateMachine — Calm repeats & fast back-to-back play', () =>
     expect(sm.getSnapshot().phase).toBe('IDLE');
     expect(cues).toHaveLength(0);
   });
+
+  it('disables automatic opponent move repeat reminders cleanly when repeatOpponentMoveMs is 0 (Off)', () => {
+    const cues: AudioCue[] = [];
+    const sm = new GameSyncStateMachine(
+      { repeatOpponentMoveMs: 0, opponentVerifyStabilityMs: 300 },
+      { onAudioCue: (cue) => cues.push(cue) }
+    );
+
+    sm.startGame({ gameId: 'g-repeat-off', playerColor: 'w', moves: ['e2e4'], nowMs: 0 });
+    const fenAfterE4 = sm.getSnapshot().currentFen;
+    sm.receiveOpponentMove('g8f6', 1000);
+
+    // Initial announcement must still fire once
+    expect(cues.filter((c) => c.type === 'ANNOUNCE_OPPONENT_MOVE')).toHaveLength(1);
+
+    // Long ticks, untouched observations, and hand occlusion must NEVER emit REPEAT_OPPONENT_MOVE
+    sm.tick(15_000);
+    sm.onObservation(obs(30_000, fenAfterE4));
+    sm.onObservation(obs(45_000, fenAfterE4, { isHandPresent: true }));
+    sm.onObservation(obs(60_000, fenAfterE4));
+    sm.tick(300_000);
+    expect(cues.filter((c) => c.type === 'REPEAT_OPPONENT_MOVE')).toHaveLength(0);
+
+    // Turning reminders back on via updateConfig resumes repeats cleanly
+    sm.updateConfig({ repeatOpponentMoveMs: 10_000 });
+    sm.tick(310_000);
+    expect(cues.filter((c) => c.type === 'REPEAT_OPPONENT_MOVE')).toHaveLength(1);
+
+    // Turning back off silences subsequent repeats again
+    sm.updateConfig({ repeatOpponentMoveMs: 0 });
+    sm.tick(500_000);
+    expect(cues.filter((c) => c.type === 'REPEAT_OPPONENT_MOVE')).toHaveLength(1);
+
+    // Opponent move verification still works normally
+    const nf6 = resolveUciMove(fenAfterE4, 'g8f6')!;
+    sm.onObservation(obs(501_000, nf6.fenAfter));
+    sm.onObservation(obs(501_400, nf6.fenAfter));
+    expect(sm.getSnapshot().phase).toBe('YOUR_TURN');
+  });
 });

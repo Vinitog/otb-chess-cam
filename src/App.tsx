@@ -9,14 +9,40 @@ import { useOtbGameController } from './ui/useOtbGameController.ts';
 import { PlayView } from './ui/PlayView.tsx';
 import { CvLabView } from './ui/CvLabView.tsx';
 import { SettingsModal } from './ui/SettingsModal.tsx';
-import { getPhaseDisplay } from './ui/cameraUtils.ts';
+import type { BoardTheme } from './ui/ChessBoard2D.tsx';
 import { BackNavigationController, type BackLayer } from './ui/backNavigation.ts';
+
+const BOARD_THEME_STORAGE_KEY = 'overboard_board_theme_v1';
+
+function loadSavedBoardTheme(): BoardTheme {
+  if (typeof window === 'undefined') return 'green';
+  try {
+    const raw = window.localStorage?.getItem(BOARD_THEME_STORAGE_KEY);
+    if (raw === 'green' || raw === 'walnut' || raw === 'slate') {
+      return raw;
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+  return 'green';
+}
 
 export function App() {
   const controller = useOtbGameController();
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
   const [showCvLab, setShowCvLab] = useState<boolean>(false);
   const [showMaiaEval, setShowMaiaEval] = useState<boolean>(false);
+  const [boardTheme, setBoardThemeState] = useState<BoardTheme>(() => loadSavedBoardTheme());
+
+  const handleSelectBoardTheme = useCallback((next: BoardTheme) => {
+    setBoardThemeState(next);
+    if (typeof window === 'undefined') return;
+    try {
+      window.localStorage?.setItem(BOARD_THEME_STORAGE_KEY, next);
+    } catch {
+      // Ignore storage quota or private-mode errors
+    }
+  }, []);
 
   const backNavRef = useRef<BackNavigationController | null>(null);
   const playLayersRef = useRef<readonly BackLayer[]>([]);
@@ -64,32 +90,28 @@ export function App() {
     [syncAllBackLayers]
   );
 
-  const phaseInfo = getPhaseDisplay(controller.snapshot.phase);
-
   const handleAudioTopButton = () => {
     if (!controller.audioUnlocked) {
       void controller.unlockAudio();
-      if (controller.audioSettings.muted) {
-        controller.updateAudioSettings({ muted: false });
-      }
-      return;
     }
     controller.updateAudioSettings({ muted: !controller.audioSettings.muted });
   };
 
-  const statusSubtext =
-    controller.snapshot.phase !== 'IDLE'
-      ? phaseInfo.label
-      : controller.engineId === 'simulated'
-        ? 'Simulator Mode'
-        : controller.isBoardCalibrated
-          ? 'Board Aligned'
-          : controller.cameraActive
-            ? 'Camera Ready'
-            : 'Over-the-Board Companion';
+  const isInGame = controller.snapshot.phase !== 'IDLE';
+  const statusSubtext = isInGame
+    ? controller.snapshot.opponentName
+      ? `vs ${controller.snapshot.opponentName}`
+      : 'Live Match'
+    : controller.engineId === 'simulated'
+      ? 'Simulator Mode'
+      : controller.isBoardCalibrated
+        ? 'Board Locked'
+        : controller.cameraActive
+          ? 'Camera Ready'
+          : 'Over-the-Board Chess';
 
   return (
-    <div className="app-shell app-shell-clean">
+    <div className={`app-shell app-shell-clean theme-${boardTheme}`}>
       {/* ==================== STREAMLINED TOP BAR ==================== */}
       <header className="top-bar">
         <div className="brand-group">
@@ -97,36 +119,19 @@ export function App() {
             ♞
           </span>
           <div className="brand-copy">
-            <h1>OTB Chess Cam</h1>
+            <h1>Overboard</h1>
             <span className="brand-sub">{statusSubtext}</span>
           </div>
         </div>
 
         <div className="top-controls">
-          {controller.snapshot.phase !== 'IDLE' && (
-            <span className={`phase-badge tone-${phaseInfo.tone}`} title={phaseInfo.label}>
-              <span className="phase-dot" />
-              {phaseInfo.shortLabel}
-            </span>
-          )}
-
           <button
             type="button"
-            className={`top-pill-btn ${
-              controller.audioSettings.muted
-                ? 'is-muted'
-                : controller.audioUnlocked
-                  ? 'is-on'
-                  : 'is-prompt'
-            }`}
+            className={`top-pill-btn ${controller.audioSettings.muted ? 'is-muted' : 'is-on'}`}
             onClick={handleAudioTopButton}
-            title={
-              !controller.audioUnlocked
-                ? 'Enable Voice & Chimes'
-                : controller.audioSettings.muted
-                  ? 'Unmute Audio'
-                  : 'Mute Audio'
-            }
+            aria-label={controller.audioSettings.muted ? 'Unmute audio' : 'Mute audio'}
+            aria-pressed={!controller.audioSettings.muted}
+            title={controller.audioSettings.muted ? 'Unmute Audio' : 'Mute Audio'}
           >
             {controller.audioSettings.muted ? <VolumeX size={16} /> : <Volume2 size={16} />}
             <span className="hide-xs">
@@ -167,6 +172,7 @@ export function App() {
           <PlayView
             controller={controller}
             showMaiaEval={showMaiaEval}
+            boardTheme={boardTheme}
             onBackLayersChange={registerPlayBackLayers}
           />
         )}
@@ -177,6 +183,8 @@ export function App() {
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}
         controller={controller}
+        boardTheme={boardTheme}
+        onSelectBoardTheme={handleSelectBoardTheme}
         showMaiaEval={showMaiaEval}
         onToggleMaiaEval={setShowMaiaEval}
         onOpenCvLab={() => setShowCvLab(true)}
