@@ -72,6 +72,7 @@ import {
   shouldSpeakDisambiguateMismatch,
   shouldTriggerPeriodicVlmSync,
   summarizeShadowComparisons,
+  verifyBoardSetupLocally,
   verifyVlmMoveAgainstLocalDiff,
   type AiVisionSettings,
   type LightingDiagnostics,
@@ -153,6 +154,18 @@ export interface BoardSetupCheckState {
   hint: string | null;
   discrepancies: VlmDiscrepancy[];
   checkedAtMs: number;
+  source?: 'local_neural' | 'cached_precheck' | 'cloud_vlm' | null;
+}
+
+export interface VisionInvocationLogEntry {
+  timestamp: number;
+  source: 'local_neural' | 'cached_precheck' | 'cloud_vlm';
+  mode: VlmMode | 'setup_check';
+  triggerReason: string;
+  latencyMs: number;
+  outcome: 'ok' | 'mismatch' | 'skipped' | 'error';
+  model?: string;
+  details?: string;
 }
 
 const DEFAULT_BOARD_SETUP_CHECK: BoardSetupCheckState = {
@@ -161,11 +174,14 @@ const DEFAULT_BOARD_SETUP_CHECK: BoardSetupCheckState = {
   hint: null,
   discrepancies: [],
   checkedAtMs: 0,
+  source: null,
 };
 
 const AI_VISION_SETTINGS_STORAGE_KEY = 'otb_ai_vision_settings_v2';
 const AI_SHADOW_LOG_STORAGE_KEY = 'otb_ai_shadow_log_v1';
+const AI_INVOCATION_LOG_STORAGE_KEY = 'otb_vision_invocation_log_v1';
 const MAX_SHADOW_LOG_ENTRIES = 50;
+const MAX_INVOCATION_LOG_ENTRIES = 60;
 
 function loadSavedAiVisionSettings(): AiVisionSettings {
   if (typeof window === 'undefined') {
@@ -222,6 +238,20 @@ function loadSavedShadowLog(): ShadowComparisonLogEntry[] {
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? (parsed as ShadowComparisonLogEntry[]).slice(-MAX_SHADOW_LOG_ENTRIES) : [];
+  } catch {
+    return [];
+  }
+}
+
+function loadSavedInvocationLog(): VisionInvocationLogEntry[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage?.getItem(AI_INVOCATION_LOG_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? (parsed as VisionInvocationLogEntry[]).slice(-MAX_INVOCATION_LOG_ENTRIES)
+      : [];
   } catch {
     return [];
   }
@@ -378,8 +408,12 @@ export interface OtbGameController {
   aiCalibrateBoard: () => Promise<void>;
   aiResyncBoard: (opts?: { alsoRecalibrate?: boolean }) => Promise<void>;
   boardSetupCheck: BoardSetupCheckState;
+  pendingStartGameConfig: StartGameConfig | null;
+  cancelPendingStartGame: () => void;
   recheckBoardSetup: () => Promise<void>;
   dismissBoardSetupCheck: () => void;
+  visionInvocationLog: VisionInvocationLogEntry[];
+  clearVisionInvocationLog: () => void;
 
   // Simulated Camera Dry-Run Dock controls
   simPhysicalFen: string;
@@ -537,9 +571,24 @@ export function useOtbGameController(): OtbGameController {
   const cornersRef = useRef<BoardCorners>(DEFAULT_BOARD_CORNERS);
   const [isBoardCalibrated, setIsBoardCalibratedState] = useState<boolean>(false);
   const isBoardCalibratedRef = useRef<boolean>(false);
+  const resetPreGameSetupStateRef = useRef<(() => void) | null>(null);
   const setIsBoardCalibrated = useCallback((next: boolean) => {
+    const wasCalibrated = isBoardCalibratedRef.current;
     isBoardCalibratedRef.current = next;
     setIsBoardCalibratedState(next);
+    verifiedSetupFingerprintRef.current = null;
+    verifiedSetupFrameRef.current = null;
+    if (!next) {
+      proactivePreGameCheckPendingRef.current = false;
+      setupMismatchFingerprintRef.current = null;
+      setupRecheckChangedSinceMsRef.current = null;
+      resetPreGameSetupStateRef.current?.();
+    } else if (!wasCalibrated) {
+      const snap = stateMachineRef.current?.getSnapshot();
+      if (!snap || snap.phase === 'IDLE') {
+        proactivePreGameCheckPendingRef.current = true;
+      }
+    }
   }, []);
   const [boardOrientation, setBoardOrientation] = useState<BoardOrientation>('white');
   const orientationRef = useRef<BoardOrientation>('white');
@@ -594,13 +643,61 @@ export function useOtbGameController(): OtbGameController {
     boardSetupCheckRef.current = next;
     setBoardSetupCheckState(next);
   }, []);
+  resetPreGameSetupStateRef.current = () => {
+    if (boardSetupCheckRef.current.gameId === null) {
+      setBoardSetupCheck(DEFAULT_BOARD_SETUP_CHECK);
+    }
+  };
   const pendingStartSetupCheckGameIdRef = useRef<string | null>(null);
   const setupMismatchFingerprintRef = useRef<Float32Array | null>(null);
   const setupRecheckChangedSinceMsRef = useRef<number | null>(null);
   const lastSetupCheckAtRef = useRef<number>(0);
+  const verifiedSetupFingerprintRef = useRef<Float32Array | null>(null);
+  const verifiedSetupFrameRef = useRef<ImageData | null>(null);
+  const proactivePreGameCheckPendingRef = useRef<boolean>(false);
+  const [pendingStartGameConfig, setPendingStartGameConfigState] =
+    useState<StartGameConfig | null>(null);
+  const pendingStartGameConfigRef = useRef<StartGameConfig | null>(null);
+  const setPendingStartGameConfig = useCallback((next: StartGameConfig | null) => {
+    pendingStartGameConfigRef.current = next;
+    setPendingStartGameConfigState(next);
+  }, []);
+  const launchPlatformGameRef = useRef<((config: StartGameConfig) => Promise<void>) | null>(null);
   const runStartSetupCheckRef = useRef<
-    ((img: ImageData, isRecheck: boolean) => Promise<void>) | null
+    ((
+      img: ImageData,
+      isRecheck: boolean,
+      opts?: { reason?: string; obs?: BoardObservation | null }
+    ) => Promise<void>) | null
   >(null);
+
+  const [visionInvocationLog, setVisionInvocationLog] = useState<VisionInvocationLogEntry[]>(() =>
+    loadSavedInvocationLog()
+  );
+  const recordVisionInvocation = useCallback((entry: VisionInvocationLogEntry) => {
+    if (typeof console !== 'undefined' && typeof console.info === 'function') {
+      console.info(
+        `[OTB Vision] source=${entry.source} mode=${entry.mode} reason=${entry.triggerReason} outcome=${entry.outcome} latencyMs=${entry.latencyMs}${entry.model ? ` model=${entry.model}` : ''}${entry.details ? ` details=${entry.details}` : ''}`
+      );
+    }
+    setVisionInvocationLog((prev) => {
+      const next = [...prev, entry].slice(-MAX_INVOCATION_LOG_ENTRIES);
+      try {
+        window.localStorage?.setItem(AI_INVOCATION_LOG_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // Ignore storage quota errors
+      }
+      return next;
+    });
+  }, []);
+  const clearVisionInvocationLog = useCallback(() => {
+    setVisionInvocationLog([]);
+    try {
+      window.localStorage?.removeItem(AI_INVOCATION_LOG_STORAGE_KEY);
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
 
   // Simulator state
   const [simPhysicalFen, setSimPhysicalFen] = useState<string>(STARTING_FEN);
@@ -1041,9 +1138,35 @@ export function useOtbGameController(): OtbGameController {
           }
           setupMismatchFingerprintRef.current = null;
           setupRecheckChangedSinceMsRef.current = null;
-          if (
+          const isStandardStart =
+            event.moves.length === 0 &&
+            (!event.initialFen || event.initialFen === 'startpos' || event.initialFen === STARTING_FEN);
+          const alreadyVerifiedPreGame =
+            isStandardStart &&
+            Boolean(verifiedSetupFingerprintRef.current) &&
+            boardSetupCheckRef.current.status === 'ok';
+          if (alreadyVerifiedPreGame) {
+            pendingStartSetupCheckGameIdRef.current = null;
+            if (verifiedSetupFrameRef.current) {
+              if (eng && 'setReferenceFrame' in eng && typeof eng.setReferenceFrame === 'function') {
+                eng.setReferenceFrame(verifiedSetupFrameRef.current, STARTING_FEN);
+              }
+              referenceFrameImageDataRef.current = verifiedSetupFrameRef.current;
+              referenceFrameFenRef.current = STARTING_FEN;
+              captureRefNextFrameRef.current = false;
+            }
+            setBoardSetupCheck({
+              status: 'ok',
+              gameId: event.gameId,
+              hint: boardSetupCheckRef.current.hint ?? 'Board setup verified.',
+              discrepancies: [],
+              checkedAtMs: boardSetupCheckRef.current.checkedAtMs || Date.now(),
+              source: boardSetupCheckRef.current.source ?? 'cached_precheck',
+            });
+          } else if (
             isBoardCalibratedRef.current &&
-            aiVisionSettingsRef.current.autoEscalateOnUncertain
+            aiVisionSettingsRef.current.autoEscalateOnUncertain &&
+            !alreadyVerifiedPreGame
           ) {
             pendingStartSetupCheckGameIdRef.current = event.gameId;
             setBoardSetupCheck({
@@ -1052,6 +1175,7 @@ export function useOtbGameController(): OtbGameController {
               hint: null,
               discrepancies: [],
               checkedAtMs: 0,
+              source: null,
             });
           } else {
             pendingStartSetupCheckGameIdRef.current = null;
@@ -1406,6 +1530,50 @@ export function useOtbGameController(): OtbGameController {
             audioManagerRef.current?.cancelSpeechForTypes(['REPEAT_OPPONENT_MOVE']);
           }
 
+          // Pre-game (IDLE) proactive post-calibration verification & auto-recheck after fixing pieces
+          if (currentSnap.phase === 'IDLE' && isBoardCalibratedRef.current) {
+            if (
+              boardSetupCheckRef.current.status === 'mismatch' &&
+              boardSetupCheckRef.current.gameId === null
+            ) {
+              if (isStillCleanFrame && !aiVisionBusyRef.current) {
+                const boardFp = computeBoardFingerprint(imageData, cornersRef.current);
+                const fpDiff = computeFingerprintDiff(setupMismatchFingerprintRef.current, boardFp);
+                const nowMs = Date.now();
+                if (fpDiff >= 0.02) {
+                  if (setupRecheckChangedSinceMsRef.current === null) {
+                    setupRecheckChangedSinceMsRef.current = nowMs;
+                  }
+                  if (
+                    nowMs - setupRecheckChangedSinceMsRef.current >= 1000 &&
+                    nowMs - lastSetupCheckAtRef.current >= 4000
+                  ) {
+                    setupRecheckChangedSinceMsRef.current = null;
+                    void runStartSetupCheckRef.current?.(imageData, true, {
+                      reason: 'pre_game_recheck_auto',
+                      obs,
+                    });
+                  }
+                } else {
+                  setupRecheckChangedSinceMsRef.current = null;
+                }
+              } else {
+                setupRecheckChangedSinceMsRef.current = null;
+              }
+            } else if (
+              proactivePreGameCheckPendingRef.current &&
+              isStillCleanFrame &&
+              !aiVisionBusyRef.current &&
+              aiVisionSettingsRef.current.autoEscalateOnUncertain
+            ) {
+              proactivePreGameCheckPendingRef.current = false;
+              void runStartSetupCheckRef.current?.(imageData, false, {
+                reason: 'pre_game_post_calibration',
+                obs,
+              });
+            }
+          }
+
           // While a game-start board setup mismatch is active, pause move tracking so resetting
           // misplaced pieces never submits a phantom move, and automatically re-verify once settled.
           if (
@@ -1432,7 +1600,10 @@ export function useOtbGameController(): OtbGameController {
                   nowMs - lastSetupCheckAtRef.current >= 4000
                 ) {
                   setupRecheckChangedSinceMsRef.current = null;
-                  void runStartSetupCheckRef.current?.(imageData, true);
+                  void runStartSetupCheckRef.current?.(imageData, true, {
+                    reason: 'in_game_recheck_auto',
+                    obs,
+                  });
                 }
               } else {
                 setupRecheckChangedSinceMsRef.current = null;
@@ -1451,6 +1622,7 @@ export function useOtbGameController(): OtbGameController {
           setSnapshot(nextSnap);
 
           // Kick off one-shot automatic board setup verification on the first clean frame of a new game
+          // (fallback for resumed games or when game started bypassing pre-game check)
           if (
             pendingStartSetupCheckGameIdRef.current &&
             pendingStartSetupCheckGameIdRef.current === nextSnap.gameId &&
@@ -1464,7 +1636,10 @@ export function useOtbGameController(): OtbGameController {
               nextSnap.phase !== 'IDLE' &&
               nextSnap.phase !== 'TIME_SCRAMBLE'
             ) {
-              void runStartSetupCheckRef.current?.(imageData, false);
+              void runStartSetupCheckRef.current?.(imageData, false, {
+                reason: 'in_game_start_check',
+                obs,
+              });
             } else {
               setBoardSetupCheck(DEFAULT_BOARD_SETUP_CHECK);
             }
@@ -2202,10 +2377,21 @@ export function useOtbGameController(): OtbGameController {
             shadowModel: activeShadowModel,
             expectedOrientation: orientationRef.current,
             hintCorners: hasCalibratedWithAiRef.current ? cornersRef.current : undefined,
+            triggerReason: `${trigger}_${mode}`,
           });
           setAiVisionCallCount((c) => c + 1);
           totalLatencyMs += calResp.latencyMs;
           recordShadow(calResp);
+          recordVisionInvocation({
+            timestamp: Date.now(),
+            source: 'cloud_vlm',
+            mode: 'calibrate',
+            triggerReason: `${trigger}_${mode}`,
+            latencyMs: calResp.latencyMs,
+            outcome: calResp.boardVisible && calResp.corners ? 'ok' : 'skipped',
+            model: calResp.model,
+            details: `conf=${calResp.confidence.toFixed(2)}`,
+          });
           resp = calResp;
 
           if (isCameraOrEngineStale()) {
@@ -2307,10 +2493,21 @@ export function useOtbGameController(): OtbGameController {
               shadowModel: activeShadowModel,
               expectedFen: expectedFenForLog,
               expectedOrientation: syncExpectedOrientation,
+              triggerReason: `${trigger}_calibrate_and_sync_step2`,
             });
             setAiVisionCallCount((c) => c + 1);
             totalLatencyMs += syncResp.latencyMs;
             recordShadow(syncResp);
+            recordVisionInvocation({
+              timestamp: Date.now(),
+              source: 'cloud_vlm',
+              mode: 'resync',
+              triggerReason: `${trigger}_calibrate_and_sync_step2`,
+              latencyMs: syncResp.latencyMs,
+              outcome: syncResp.boardVisible && syncResp.fenPlacement ? 'ok' : 'skipped',
+              model: syncResp.model,
+              details: `conf=${syncResp.confidence.toFixed(2)}`,
+            });
             resp = syncResp;
             if (isCameraOrEngineStale()) {
               return;
@@ -2342,10 +2539,21 @@ export function useOtbGameController(): OtbGameController {
             shadowModel: activeShadowModel,
             expectedFen: expectedFenForLog,
             expectedOrientation: syncExpectedOrientation,
+            triggerReason: `${trigger}_resync`,
           });
           setAiVisionCallCount((c) => c + 1);
           totalLatencyMs += resp.latencyMs;
           recordShadow(resp);
+          recordVisionInvocation({
+            timestamp: Date.now(),
+            source: 'cloud_vlm',
+            mode: 'resync',
+            triggerReason: `${trigger}_resync`,
+            latencyMs: resp.latencyMs,
+            outcome: resp.boardVisible && resp.fenPlacement ? 'ok' : 'skipped',
+            model: resp.model,
+            details: `conf=${resp.confidence.toFixed(2)}`,
+          });
           if (isCameraOrEngineStale()) {
             return;
           }
@@ -2497,39 +2705,153 @@ export function useOtbGameController(): OtbGameController {
     [runAiVisionTask]
   );
 
-  // Automatic one-shot board setup verification at game start (and auto-recheck after user fixes pieces):
-  // runs a 100% blind `resync` inventory and compares against starting/resumed FEN.
+  // Pre-game (IDLE) and game-start board setup verification:
+  // 1) Instant 0ms pass if board fingerprint already verified post-calibration,
+  // 2) Instant ~0ms local MobileNetV4 64-square fast-path when loaded and confident,
+  // 3) Fast cloud VLM `resync` (low reasoning) with full triggerReason logging if neural is unavailable or flags a square.
   const runStartSetupCheck = useCallback(
-    async (frameImg: ImageData, isRecheck: boolean) => {
+    async (
+      frameImg: ImageData,
+      isRecheck: boolean,
+      opts?: { reason?: string; obs?: BoardObservation | null }
+    ) => {
       if (aiVisionBusyRef.current) return;
 
       const sm = stateMachineRef.current!;
       const snap = sm.getSnapshot();
+      const isPreGame = snap.phase === 'IDLE';
       if (
-        !snap.gameId ||
-        snap.phase === 'IDLE' ||
-        snap.phase === 'GAME_OVER' ||
-        snap.phase === 'TIME_SCRAMBLE'
+        !isPreGame &&
+        (!snap.gameId || snap.phase === 'GAME_OVER' || snap.phase === 'TIME_SCRAMBLE')
       ) {
         setBoardSetupCheck(DEFAULT_BOARD_SETUP_CHECK);
         return;
       }
 
+      const targetGameId = isPreGame ? null : snap.gameId;
+      const expectedFen = isPreGame ? STARTING_FEN : snap.currentFen;
+      const baseReason =
+        opts?.reason ??
+        (isPreGame
+          ? isRecheck
+            ? 'pre_game_recheck'
+            : 'pre_game_start_check'
+          : isRecheck
+            ? 'in_game_recheck'
+            : 'in_game_start_check');
+
+      const activeCorners = cornersRef.current;
+      const hasValidCorners = isConvexQuad(activeCorners, 0.01);
+      const boardFp = computeBoardFingerprint(frameImg, hasValidCorners ? activeCorners : null);
+
+      const maybeAutoLaunchPending = () => {
+        if (!isPreGame) return;
+        const queued = pendingStartGameConfigRef.current;
+        if (queued) {
+          setPendingStartGameConfig(null);
+          void launchPlatformGameRef.current?.(queued);
+        }
+      };
+
+      // 1) Cached post-calibration fingerprint fast-path (0ms, $0)
+      if (
+        isPreGame &&
+        !isRecheck &&
+        verifiedSetupFingerprintRef.current &&
+        computeFingerprintDiff(verifiedSetupFingerprintRef.current, boardFp) < 0.025
+      ) {
+        recordVisionInvocation({
+          timestamp: Date.now(),
+          source: 'cached_precheck',
+          mode: 'setup_check',
+          triggerReason: `${baseReason}:cached_fingerprint`,
+          latencyMs: 0,
+          outcome: 'ok',
+        });
+        setBoardSetupCheck({
+          status: 'ok',
+          gameId: null,
+          hint: 'Board setup verified.',
+          discrepancies: [],
+          checkedAtMs: Date.now(),
+          source: 'cached_precheck',
+        });
+        maybeAutoLaunchPending();
+        return;
+      }
+
+      // 2) On-device MobileNetV4 64-square fast-path (~0ms, $0)
+      const activeObs = opts?.obs ?? lastObservationRef.current;
+      const obsFreshAndClean =
+        Boolean(activeObs?.probs) &&
+        !activeObs!.isHandPresent &&
+        Date.now() - activeObs!.timestamp < 2500;
+      const localCheck = verifyBoardSetupLocally(
+        obsFreshAndClean ? activeObs!.probs : null,
+        expectedFen
+      );
+
+      if (localCheck.passed) {
+        setupMismatchFingerprintRef.current = null;
+        setupRecheckChangedSinceMsRef.current = null;
+        if (isPreGame) {
+          verifiedSetupFingerprintRef.current = boardFp;
+          verifiedSetupFrameRef.current = frameImg;
+        } else {
+          const eng = visionEngineRef.current;
+          eng?.setReferenceFrame?.(frameImg, expectedFen);
+          referenceFrameImageDataRef.current = frameImg;
+          referenceFrameFenRef.current = expectedFen;
+          sm.acknowledgeReferenceFrame();
+          captureRefNextFrameRef.current = false;
+        }
+        recordVisionInvocation({
+          timestamp: Date.now(),
+          source: 'local_neural',
+          mode: 'setup_check',
+          triggerReason: `${baseReason}:${localCheck.reason}`,
+          latencyMs: 0,
+          outcome: 'ok',
+          details: `mean=${localCheck.meanConfidence.toFixed(2)}`,
+        });
+        setBoardSetupCheck({
+          status: 'ok',
+          gameId: targetGameId,
+          hint: 'Board setup verified.',
+          discrepancies: [],
+          checkedAtMs: Date.now(),
+          source: 'local_neural',
+        });
+        if (isRecheck) {
+          audioManagerRef.current?.playBoardLockedChime();
+          audioManagerRef.current?.playCue({
+            type: 'GAME_EVENT',
+            text: 'Board setup verified.',
+            priority: 'normal',
+            timestamp: Date.now(),
+          });
+        }
+        maybeAutoLaunchPending();
+        return;
+      }
+
+      // 3) Cloud VLM escalation (low reasoning effort -> ~3-5s)
+      const triggerReason = `${baseReason}:${localCheck.reason}`;
       aiVisionBusyRef.current = true;
       lastSetupCheckAtRef.current = Date.now();
       setAiVisionBusy('resync');
       setBoardSetupCheck({
         status: 'checking',
-        gameId: snap.gameId,
+        gameId: targetGameId,
         hint: isRecheck ? 'Re-checking board setup...' : null,
         discrepancies: boardSetupCheckRef.current.discrepancies,
         checkedAtMs: boardSetupCheckRef.current.checkedAtMs,
+        source: null,
       });
 
       const settings = aiVisionSettingsRef.current;
+      const cloudStartMs = Date.now();
       try {
-        const activeCorners = cornersRef.current;
-        const hasValidCorners = isConvexQuad(activeCorners, 0.01);
         const imageBase64 = hasValidCorners
           ? encodeBoardComparisonForVlm(null, frameImg, activeCorners, {
               maxPanelDim: 768,
@@ -2551,14 +2873,20 @@ export function useOtbGameController(): OtbGameController {
           imageBase64,
           hasGridOverlay: hasValidCorners,
           model: settings.model,
-          expectedFen: snap.currentFen,
+          expectedFen,
           expectedOrientation,
+          triggerReason,
         });
 
         setAiVisionCallCount((c) => c + 1);
+        const cloudLatencyMs = resp.latencyMs || Date.now() - cloudStartMs;
 
         const latestSnap = sm.getSnapshot();
-        if (
+        if (isPreGame) {
+          if (latestSnap.phase !== 'IDLE') {
+            return;
+          }
+        } else if (
           latestSnap.gameId !== snap.gameId ||
           latestSnap.currentFen !== snap.currentFen ||
           latestSnap.phase === 'IDLE' ||
@@ -2570,9 +2898,26 @@ export function useOtbGameController(): OtbGameController {
         }
 
         if (!resp.boardVisible || resp.handPresent || resp.confidence < 0.7 || !resp.fenPlacement) {
-          // If a hand passed through during initial scan, re-arm once cleanly; otherwise don't block play
+          recordVisionInvocation({
+            timestamp: Date.now(),
+            source: 'cloud_vlm',
+            mode: 'resync',
+            triggerReason,
+            latencyMs: cloudLatencyMs,
+            outcome: 'skipped',
+            model: resp.model,
+            details: resp.handPresent
+              ? 'hand_present'
+              : !resp.boardVisible
+                ? 'board_not_visible'
+                : `low_conf(${resp.confidence.toFixed(2)})`,
+          });
           if (!isRecheck && resp.handPresent) {
-            pendingStartSetupCheckGameIdRef.current = latestSnap.gameId;
+            if (isPreGame) {
+              proactivePreGameCheckPendingRef.current = true;
+            } else {
+              pendingStartSetupCheckGameIdRef.current = latestSnap.gameId;
+            }
           } else {
             setBoardSetupCheck(
               isRecheck
@@ -2583,32 +2928,50 @@ export function useOtbGameController(): OtbGameController {
                   }
                 : DEFAULT_BOARD_SETUP_CHECK
             );
+            if (!isRecheck && isPreGame && pendingStartGameConfigRef.current) {
+              maybeAutoLaunchPending();
+            }
           }
           return;
         }
 
         const evalRes = evaluateStartBoardSetup(
           resp.fenPlacement,
-          snap.currentFen,
-          latestSnap.pendingOpponent?.move ?? null
+          expectedFen,
+          isPreGame ? null : (latestSnap.pendingOpponent?.move ?? null)
         );
 
         if (evalRes.status === 'ok') {
           setupMismatchFingerprintRef.current = null;
           setupRecheckChangedSinceMsRef.current = null;
-          if (!evalRes.alreadyMoved) {
+          if (isPreGame) {
+            verifiedSetupFingerprintRef.current = boardFp;
+            verifiedSetupFrameRef.current = frameImg;
+          } else if (!evalRes.alreadyMoved) {
             const eng = visionEngineRef.current;
             eng?.setReferenceFrame?.(frameImg, latestSnap.currentFen);
             referenceFrameImageDataRef.current = frameImg;
+            referenceFrameFenRef.current = latestSnap.currentFen;
             sm.acknowledgeReferenceFrame();
             captureRefNextFrameRef.current = false;
           }
+          recordVisionInvocation({
+            timestamp: Date.now(),
+            source: 'cloud_vlm',
+            mode: 'resync',
+            triggerReason,
+            latencyMs: cloudLatencyMs,
+            outcome: 'ok',
+            model: resp.model,
+            details: `conf=${resp.confidence.toFixed(2)}`,
+          });
           setBoardSetupCheck({
             status: 'ok',
-            gameId: latestSnap.gameId,
+            gameId: targetGameId,
             hint: evalRes.hint,
             discrepancies: [],
             checkedAtMs: Date.now(),
+            source: 'cloud_vlm',
           });
           if (isRecheck) {
             audioManagerRef.current?.playBoardLockedChime();
@@ -2619,18 +2982,32 @@ export function useOtbGameController(): OtbGameController {
               timestamp: Date.now(),
             });
           }
+          maybeAutoLaunchPending();
         } else if (evalRes.status === 'mismatch') {
-          const boardFp = computeBoardFingerprint(frameImg, cornersRef.current);
+          verifiedSetupFingerprintRef.current = null;
+          verifiedSetupFrameRef.current = null;
           setupMismatchFingerprintRef.current = boardFp;
           setupRecheckChangedSinceMsRef.current = null;
+          recordVisionInvocation({
+            timestamp: Date.now(),
+            source: 'cloud_vlm',
+            mode: 'resync',
+            triggerReason,
+            latencyMs: cloudLatencyMs,
+            outcome: 'mismatch',
+            model: resp.model,
+            details: `${evalRes.discrepancies.length}_discrepancies`,
+          });
           setBoardSetupCheck({
             status: 'mismatch',
-            gameId: latestSnap.gameId,
+            gameId: targetGameId,
             hint: evalRes.hint,
             discrepancies: evalRes.discrepancies,
             checkedAtMs: Date.now(),
+            source: 'cloud_vlm',
           });
-          if (evalRes.hint) {
+          const shouldSpeak = !isPreGame || isRecheck || Boolean(pendingStartGameConfigRef.current);
+          if (evalRes.hint && shouldSpeak) {
             audioManagerRef.current?.playCue({
               type: 'MISMATCH_WARNING',
               text: evalRes.hint,
@@ -2640,17 +3017,29 @@ export function useOtbGameController(): OtbGameController {
           }
         } else {
           setBoardSetupCheck(DEFAULT_BOARD_SETUP_CHECK);
+          maybeAutoLaunchPending();
         }
-      } catch {
+      } catch (err) {
+        recordVisionInvocation({
+          timestamp: Date.now(),
+          source: 'cloud_vlm',
+          mode: 'resync',
+          triggerReason,
+          latencyMs: Date.now() - cloudStartMs,
+          outcome: 'error',
+          model: settings.model,
+          details: err instanceof Error ? err.message.slice(0, 80) : 'proxy_error',
+        });
         // Network/proxy failure must never lock the user out of playing
         setBoardSetupCheck(DEFAULT_BOARD_SETUP_CHECK);
+        maybeAutoLaunchPending();
       } finally {
         lastSetupCheckAtRef.current = Date.now();
         aiVisionBusyRef.current = false;
         setAiVisionBusy(null);
       }
     },
-    [setBoardSetupCheck]
+    [recordVisionInvocation, setBoardSetupCheck, setPendingStartGameConfig]
   );
 
   runStartSetupCheckRef.current = runStartSetupCheck;
@@ -2658,30 +3047,55 @@ export function useOtbGameController(): OtbGameController {
   const recheckBoardSetup = useCallback(async () => {
     const img = captureCurrentFrameImageData();
     if (!img) return;
-    await runStartSetupCheck(img, true);
+    const isPreGame = stateMachineRef.current?.getSnapshot().phase === 'IDLE';
+    await runStartSetupCheck(img, true, {
+      reason: isPreGame ? 'pre_game_recheck_manual' : 'in_game_recheck_manual',
+      obs: lastObservationRef.current,
+    });
   }, [captureCurrentFrameImageData, runStartSetupCheck]);
+
+  const cancelPendingStartGame = useCallback(() => {
+    setPendingStartGameConfig(null);
+  }, [setPendingStartGameConfig]);
 
   const dismissBoardSetupCheck = useCallback(() => {
     const sm = stateMachineRef.current!;
     const snap = sm.getSnapshot();
+    const isPreGame = snap.phase === 'IDLE';
     pendingStartSetupCheckGameIdRef.current = null;
+    proactivePreGameCheckPendingRef.current = false;
     setupMismatchFingerprintRef.current = null;
     setupRecheckChangedSinceMsRef.current = null;
+    const img = captureCurrentFrameImageData();
+    if (img) {
+      if (isPreGame) {
+        verifiedSetupFingerprintRef.current = computeBoardFingerprint(
+          img,
+          isBoardCalibratedRef.current ? cornersRef.current : null
+        );
+        verifiedSetupFrameRef.current = img;
+      } else {
+        visionEngineRef.current?.setReferenceFrame?.(img, snap.currentFen);
+        referenceFrameImageDataRef.current = img;
+        referenceFrameFenRef.current = snap.currentFen;
+        sm.acknowledgeReferenceFrame();
+        captureRefNextFrameRef.current = false;
+      }
+    }
     setBoardSetupCheck({
       status: 'ok',
-      gameId: snap.gameId,
+      gameId: isPreGame ? null : snap.gameId,
       hint: null,
       discrepancies: [],
       checkedAtMs: Date.now(),
+      source: null,
     });
-    const img = captureCurrentFrameImageData();
-    if (img) {
-      visionEngineRef.current?.setReferenceFrame?.(img, snap.currentFen);
-      referenceFrameImageDataRef.current = img;
-      sm.acknowledgeReferenceFrame();
-      captureRefNextFrameRef.current = false;
+    if (isPreGame && pendingStartGameConfigRef.current) {
+      const queued = pendingStartGameConfigRef.current;
+      setPendingStartGameConfig(null);
+      void launchPlatformGameRef.current?.(queued);
     }
-  }, [captureCurrentFrameImageData, setBoardSetupCheck]);
+  }, [captureCurrentFrameImageData, setBoardSetupCheck, setPendingStartGameConfig]);
 
   // Event-driven Hydrogen disambiguation when local CV is stuck/uncertain:
   // sends tightly cropped BEFORE|AFTER board composite + exact legal move list (~2-4s).
@@ -2738,6 +3152,7 @@ export function useOtbGameController(): OtbGameController {
             )
           : orientationRef.current;
 
+        const disambiguateReason = `escalate_${pendingMove ? 'opponent' : 'player'}_${snap.phase.toLowerCase()}${changedSquaresHint.length > 0 ? `(${changedSquaresHint.slice(0, 3).join(',')})` : ''}`;
         const resp = await requestVisionProxy({
           mode: 'disambiguate',
           imageBase64: dataUrl,
@@ -2752,12 +3167,23 @@ export function useOtbGameController(): OtbGameController {
             : undefined,
           legalMoves: legalMovesList,
           changedSquaresHint,
+          triggerReason: disambiguateReason,
         });
 
         aiEscalationFailedRef.current = false;
         setAiVisionError(null);
         setAiVisionCallCount((c) => c + 1);
         lastAiFingerprintRef.current = fp;
+        recordVisionInvocation({
+          timestamp: Date.now(),
+          source: 'cloud_vlm',
+          mode: 'disambiguate',
+          triggerReason: disambiguateReason,
+          latencyMs: resp.latencyMs,
+          outcome: resp.verdict === 'mismatch' ? 'mismatch' : 'ok',
+          model: resp.model,
+          details: `verdict=${resp.verdict ?? 'none'}${resp.detectedUci ? ` uci=${resp.detectedUci}` : ''}`,
+        });
 
         const shadowEntry = buildShadowLogEntry(resp);
         if (shadowEntry) {
@@ -3239,11 +3665,12 @@ export function useOtbGameController(): OtbGameController {
     }
   }, []);
 
-  // Start / Control Game
-  const startGame = useCallback(
+  // Launch game directly on the active platform (Maia-3 or Lichess)
+  const launchPlatformGame = useCallback(
     async (config: StartGameConfig) => {
       void unlockAudio();
       setPlatformError(null);
+      setPendingStartGameConfig(null);
       const adapter = getActivePlatform();
 
       if (platformIdRef.current === 'lichess' && config.mode === 'seek') {
@@ -3283,7 +3710,136 @@ export function useOtbGameController(): OtbGameController {
         speakSystemError(`Could not start game. ${msg}`);
       }
     },
-    [getActivePlatform, maiaSettings, speakSystemError, unlockAudio]
+    [getActivePlatform, maiaSettings, setPendingStartGameConfig, speakSystemError, unlockAudio]
+  );
+
+  launchPlatformGameRef.current = launchPlatformGame;
+
+  // Start / Control Game — gates live game & clock start behind fast pre-game board verification
+  const startGame = useCallback(
+    async (config: StartGameConfig) => {
+      void unlockAudio();
+      setPlatformError(null);
+
+      const eng = visionEngineRef.current;
+      const isStandardStart =
+        !config.initialFen ||
+        config.initialFen === 'startpos' ||
+        config.initialFen === STARTING_FEN;
+      const shouldVerifyPreGame =
+        !(eng instanceof SimulatedCameraEngine) &&
+        isBoardCalibratedRef.current &&
+        aiVisionSettingsRef.current.autoEscalateOnUncertain &&
+        isStandardStart &&
+        stateMachineRef.current?.getSnapshot().phase === 'IDLE';
+
+      if (!shouldVerifyPreGame) {
+        await launchPlatformGame(config);
+        return;
+      }
+
+      const frameImg = captureCurrentFrameImageData() ?? lastCleanFrameRef.current?.imageData ?? null;
+      if (!frameImg) {
+        await launchPlatformGame(config);
+        return;
+      }
+
+      const activeCorners = cornersRef.current;
+      const hasValidCorners = isConvexQuad(activeCorners, 0.01);
+      const boardFp = computeBoardFingerprint(frameImg, hasValidCorners ? activeCorners : null);
+
+      // Fast-path 1: already verified post-calibration and board hasn't changed -> 0ms launch
+      if (
+        verifiedSetupFingerprintRef.current &&
+        boardSetupCheckRef.current.status === 'ok' &&
+        computeFingerprintDiff(verifiedSetupFingerprintRef.current, boardFp) < 0.025
+      ) {
+        recordVisionInvocation({
+          timestamp: Date.now(),
+          source: 'cached_precheck',
+          mode: 'setup_check',
+          triggerReason: 'pre_game_start_check:cached_fingerprint',
+          latencyMs: 0,
+          outcome: 'ok',
+        });
+        verifiedSetupFrameRef.current = frameImg;
+        await launchPlatformGame(config);
+        return;
+      }
+
+      // Fast-path 2: on-device MobileNetV4 confirms all 64 starting squares -> ~0ms launch
+      const activeObs = lastObservationRef.current;
+      const obsFreshAndClean =
+        Boolean(activeObs?.probs) &&
+        !activeObs!.isHandPresent &&
+        Date.now() - activeObs!.timestamp < 2500;
+      if (obsFreshAndClean) {
+        const localCheck = verifyBoardSetupLocally(activeObs!.probs, STARTING_FEN);
+        if (localCheck.passed) {
+          verifiedSetupFingerprintRef.current = boardFp;
+          verifiedSetupFrameRef.current = frameImg;
+          recordVisionInvocation({
+            timestamp: Date.now(),
+            source: 'local_neural',
+            mode: 'setup_check',
+            triggerReason: `pre_game_start_check:${localCheck.reason}`,
+            latencyMs: 0,
+            outcome: 'ok',
+            details: `mean=${localCheck.meanConfidence.toFixed(2)}`,
+          });
+          setBoardSetupCheck({
+            status: 'ok',
+            gameId: null,
+            hint: 'Board setup verified.',
+            discrepancies: [],
+            checkedAtMs: Date.now(),
+            source: 'local_neural',
+          });
+          await launchPlatformGame(config);
+          return;
+        }
+      }
+
+      // Otherwise, hold game & clock start while verification runs (or while user fixes mismatch)
+      setPendingStartGameConfig(config);
+
+      // If a proactive check is already in-flight, just wait for it to finish and auto-launch
+      if (aiVisionBusyRef.current && boardSetupCheckRef.current.status === 'checking') {
+        return;
+      }
+
+      // If a pre-game mismatch is already known for this unchanged board, speak it right away
+      if (
+        boardSetupCheckRef.current.status === 'mismatch' &&
+        boardSetupCheckRef.current.gameId === null &&
+        setupMismatchFingerprintRef.current &&
+        computeFingerprintDiff(setupMismatchFingerprintRef.current, boardFp) < 0.02
+      ) {
+        if (boardSetupCheckRef.current.hint) {
+          audioManagerRef.current?.playCue({
+            type: 'MISMATCH_WARNING',
+            text: boardSetupCheckRef.current.hint,
+            priority: 'high',
+            timestamp: Date.now(),
+          });
+        }
+        return;
+      }
+
+      await runStartSetupCheck(frameImg, false, {
+        reason: 'pre_game_start_check',
+        obs: activeObs,
+      });
+    },
+    [
+      captureCurrentFrameImageData,
+      launchPlatformGame,
+      recordVisionInvocation,
+      runStartSetupCheck,
+      setBoardSetupCheck,
+      setPendingStartGameConfig,
+      unlockAudio,
+    ]
   );
 
   const resignGame = useCallback(async () => {
@@ -3355,6 +3911,10 @@ export function useOtbGameController(): OtbGameController {
     setupMismatchFingerprintRef.current = null;
     setupRecheckChangedSinceMsRef.current = null;
     lastSetupCheckAtRef.current = 0;
+    verifiedSetupFingerprintRef.current = null;
+    verifiedSetupFrameRef.current = null;
+    proactivePreGameCheckPendingRef.current = false;
+    setPendingStartGameConfig(null);
     setBoardSetupCheck(DEFAULT_BOARD_SETUP_CHECK);
     setAiVisionError(null);
     setAiVisionLastResult((prev) => (prev?.mode === 'calibrate' ? prev : null));
@@ -3364,7 +3924,7 @@ export function useOtbGameController(): OtbGameController {
       setSimPhysicalFen(STARTING_FEN);
       setSimHandPresent(false);
     }
-  }, [executeSyncActions, setBoardSetupCheck, syncSnapshot]);
+  }, [executeSyncActions, setBoardSetupCheck, setPendingStartGameConfig, syncSnapshot]);
 
   // Manual sync & voice controls
   const repeatOpponentAnnouncement = useCallback(() => {
@@ -3779,8 +4339,12 @@ export function useOtbGameController(): OtbGameController {
     aiCalibrateBoard,
     aiResyncBoard,
     boardSetupCheck,
+    pendingStartGameConfig,
+    cancelPendingStartGame,
     recheckBoardSetup,
     dismissBoardSetupCheck,
+    visionInvocationLog,
+    clearVisionInvocationLog,
 
     simPhysicalFen,
     simHandPresent,

@@ -604,9 +604,8 @@ export class Maia3PlatformAdapter implements PlatformAdapter {
       return { gameId };
     }
 
-    if (this.clock) {
-      this.startClockTicker();
-    }
+    // Standard chess / Lichess convention: do not tick clocks until Move 1 is played.
+    // The clock ticker starts automatically once the first move is committed.
 
     // If it is Maia's turn immediately (e.g. player chose Black), schedule Maia's first move
     if ((chess.turn() as PlayerColor) !== this.playerColor) {
@@ -675,8 +674,11 @@ export class Maia3PlatformAdapter implements PlatformAdapter {
       return;
     }
 
-    // Award increment to the player who just moved
-    this.applyIncrement(currentTurn);
+    // Award increment only once the clock has started (Move 2+), and start ticker after Move 1
+    const wasFirstMove = this.moves.length === 0;
+    if (!wasFirstMove) {
+      this.applyIncrement(currentTurn);
+    }
     const canonicalUci = `${applied.from}${applied.to}${applied.promotion ?? ''}`;
     this.moves.push(canonicalUci);
 
@@ -684,6 +686,10 @@ export class Maia3PlatformAdapter implements PlatformAdapter {
     if (terminal) {
       this.finishGame(terminal.status, terminal.winner, terminal.reason);
       return;
+    }
+
+    if (wasFirstMove && this.clock) {
+      this.startClockTicker();
     }
 
     this.emitGameState();
@@ -899,7 +905,10 @@ export class Maia3PlatformAdapter implements PlatformAdapter {
       return;
     }
 
-    this.applyIncrement(maiaColor);
+    const wasFirstMove = this.moves.length === 0;
+    if (!wasFirstMove) {
+      this.applyIncrement(maiaColor);
+    }
     const canonicalUci = `${applied.from}${applied.to}${applied.promotion ?? ''}`;
     this.moves.push(canonicalUci);
 
@@ -907,6 +916,10 @@ export class Maia3PlatformAdapter implements PlatformAdapter {
     if (terminal) {
       this.finishGame(terminal.status, terminal.winner, terminal.reason);
       return;
+    }
+
+    if (wasFirstMove && this.clock) {
+      this.startClockTicker();
     }
 
     this.emitGameState();
@@ -1025,7 +1038,7 @@ export class Maia3PlatformAdapter implements PlatformAdapter {
    * Returns `true` if a timeout/flag occurred and ended the game.
    */
   private syncClock(emitTickEvent: boolean): boolean {
-    if (!this.clock || !this.chess || this.status !== 'started') {
+    if (!this.clock || !this.chess || this.status !== 'started' || this.moves.length === 0) {
       return false;
     }
 

@@ -530,15 +530,15 @@ describe('Maia3PlatformAdapter lifecycle', () => {
       expect(startEvt.clock?.wtimeMs).toBe(300_000);
     }
 
-    // Player plays 1. e2e4 after 2 seconds
+    // Player plays 1. e2e4 after 2 seconds (clocks do not tick before Move 1)
     vi.advanceTimersByTime(2000);
     await adapter.submitMove('e2e4');
 
     // Immediately after submitMove: player's move is recorded, Maia is still thinking (900ms delay)
     const afterPlayerState = events.filter((e) => e.type === 'gameState').at(-1);
     expect(afterPlayerState?.type === 'gameState' && afterPlayerState.moves).toEqual(['e2e4']);
-    // Player clock: 300_000 - 2000 + 5000 increment = 303_000
-    expect(afterPlayerState?.type === 'gameState' && afterPlayerState.clock?.wtimeMs).toBe(303_000);
+    // Move 1 starts the clock without deducting pre-move-1 time
+    expect(afterPlayerState?.type === 'gameState' && afterPlayerState.clock?.wtimeMs).toBe(300_000);
 
     // Worker received predict request with exact Elo conditioning
     await flushMicrotasks();
@@ -592,7 +592,7 @@ describe('Maia3PlatformAdapter lifecycle', () => {
     await adapter.disconnect();
   });
 
-  it('ticks local chess clock and ends game with outoftime when player flags', async () => {
+  it('waits until Move 1 before ticking local chess clock and flags when player runs out of time', async () => {
     vi.useFakeTimers();
     const worker = new MockMaia3Worker();
     const events: PlatformEvent[] = [];
@@ -610,9 +610,18 @@ describe('Maia3PlatformAdapter lifecycle', () => {
       timeControl: { initialSeconds: 2, incrementSeconds: 0 },
     });
 
-    await vi.advanceTimersByTimeAsync(1000);
-    expect(adapter.getClock()?.wtimeMs).toBeLessThanOrEqual(1000);
+    // Clock stays parked at full initial time before Move 1
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(adapter.getClock()?.wtimeMs).toBe(2000);
     expect(adapter.getClock()?.btimeMs).toBe(2000);
+
+    // Player plays 1. e2e4 -> Maia replies immediately (0ms delay) -> White's clock starts ticking
+    await adapter.submitMove('e2e4');
+    await flushMicrotasks();
+    await vi.advanceTimersByTimeAsync(50);
+
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(adapter.getClock()?.wtimeMs).toBeLessThanOrEqual(1050);
 
     await vi.advanceTimersByTimeAsync(1250);
     const overEvt = events.find((e) => e.type === 'gameOver');

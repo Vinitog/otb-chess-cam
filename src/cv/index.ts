@@ -120,6 +120,7 @@ export {
   compareVlmPlacementWithGame,
   formatBoardSetupMismatchHint,
   evaluateStartBoardSetup,
+  verifyBoardSetupLocally,
   shouldTriggerPeriodicVlmSync,
   estimateUsageCostUsd,
   buildShadowLogEntry,
@@ -151,6 +152,7 @@ export {
   type VlmSyncMatchKind,
   type VlmSyncComparison,
   type StartBoardSetupEvaluation,
+  type LocalBoardSetupCheckResult,
   type PeriodicVlmGateInput,
 } from './vlmCalibration.ts';
 export {

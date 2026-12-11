@@ -39,6 +39,7 @@ export interface ValidatedVisionRequest {
   changedSquaresHint?: string[];
   hasBeforeAfterSplit?: boolean;
   hasGridOverlay?: boolean;
+  triggerReason?: string;
 }
 
 export interface VisionDiscrepancy {
@@ -514,6 +515,15 @@ export function validateVisionRequest(
 
   const hasBeforeAfterSplit = Boolean(rec.hasBeforeAfterSplit);
   const hasGridOverlay = Boolean(rec.hasGridOverlay);
+  let triggerReason: string | undefined;
+  if (typeof rec.triggerReason === 'string') {
+    const cleanedReason = rec.triggerReason
+      .replace(/[\r\n\t\x00-\x1f\x7f]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 120);
+    if (cleanedReason) triggerReason = cleanedReason;
+  }
 
   return {
     ok: true,
@@ -530,6 +540,7 @@ export function validateVisionRequest(
       changedSquaresHint,
       hasBeforeAfterSplit,
       hasGridOverlay,
+      triggerReason,
     },
   };
 }

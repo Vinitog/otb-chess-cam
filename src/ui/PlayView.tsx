@@ -728,6 +728,93 @@ export function PlayView({
           }
         />
 
+        {/* Pre-game starting board verification banner (runs before clock/game starts) */}
+        {controller.isBoardCalibrated &&
+          controller.boardSetupCheck.gameId === null &&
+          controller.boardSetupCheck.status === 'checking' && (
+            <div className="state-banner banner-indigo banner-enter" role="status">
+              <div className="banner-eyebrow">
+                <span>
+                  <Sparkles size={14} />{' '}
+                  {controller.pendingStartGameConfig
+                    ? 'VERIFYING BOARD BEFORE STARTING CLOCK'
+                    : 'PRE-CHECKING STARTING BOARD'}
+                </span>
+              </div>
+              <div className="banner-headline">
+                {controller.boardSetupCheck.hint ||
+                  'Verifying all pieces are on their starting squares...'}
+              </div>
+              {controller.pendingStartGameConfig && (
+                <div className="banner-actions">
+                  <button
+                    type="button"
+                    className="btn btn-outline-light"
+                    onClick={controller.dismissBoardSetupCheck}
+                  >
+                    <CheckCircle2 size={15} /> Start Anyway
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-outline-light"
+                    onClick={controller.cancelPendingStartGame}
+                  >
+                    <X size={15} /> Cancel
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+        {controller.isBoardCalibrated &&
+          controller.boardSetupCheck.gameId === null &&
+          controller.boardSetupCheck.status === 'mismatch' && (
+            <div className="state-banner banner-rose banner-enter" role="alert">
+              <div className="banner-eyebrow">
+                <span>
+                  <AlertTriangle size={14} /> CHECK STARTING BOARD SETUP
+                </span>
+                <span className="banner-timer">
+                  {controller.pendingStartGameConfig
+                    ? 'Clock paused · Auto-starts when fixed'
+                    : 'Auto-checks when fixed'}
+                </span>
+              </div>
+              <div className="banner-headline">
+                {controller.boardSetupCheck.hint ||
+                  'Physical board does not match the starting position.'}
+              </div>
+              <div className="banner-actions">
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={controller.aiVisionBusy !== null}
+                  onClick={() => void controller.recheckBoardSetup()}
+                >
+                  <RefreshCw size={15} />{' '}
+                  {controller.aiVisionBusy ? 'Checking…' : 'Re-check Setup'}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-outline-light"
+                  onClick={controller.dismissBoardSetupCheck}
+                >
+                  <CheckCircle2 size={15} />{' '}
+                  {controller.pendingStartGameConfig ? 'Start Anyway' : 'Looks Good'}
+                </button>
+                {controller.pendingStartGameConfig && (
+                  <button
+                    type="button"
+                    className="btn btn-outline-light"
+                    onClick={controller.cancelPendingStartGame}
+                  >
+                    <X size={15} /> Cancel
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
         {/* Step 2: Pick Opponent & Start */}
         <section
           className={`panel flow-card stack-md ${step2Highlight ? 'step-highlight-pulse' : ''}`}

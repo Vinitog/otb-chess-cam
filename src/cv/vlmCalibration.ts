@@ -257,6 +257,7 @@ export interface VlmVisionRequestPayload {
   changedSquaresHint?: string[];
   hasBeforeAfterSplit?: boolean;
   hasGridOverlay?: boolean;
+  triggerReason?: string;
 }
 
 export interface CornerRefinementOptions {
@@ -1927,6 +1928,145 @@ export function evaluateStartBoardSetup(
   };
 }
 
+export interface LocalBoardSetupCheckResult {
+  passed: boolean;
+  /** Short machine-readable reason why local check passed or escalated to cloud. */
+  reason: string;
+  flaggedSquares: string[];
+  meanConfidence: number;
+  minEmptyProb: number;
+  minOccupiedProb: number;
+}
+
+/**
+ * Fast on-device (~0ms) starting-board verification using MobileNetV4's 64x13 square probabilities.
+ * Passes ONLY when every single empty square and occupied square matches `expectedFen` with high
+ * confidence — otherwise returns a concise diagnostic reason for escalating to the cloud VLM.
+ */
+export function verifyBoardSetupLocally(
+  probs: readonly (readonly number[] | Float32Array)[] | Float32Array | readonly number[] | null | undefined,
+  expectedFen: string,
+  options?: {
+    minEmptyProb?: number;
+    minOccupiedProb?: number;
+    minMeanProb?: number;
+  }
+): LocalBoardSetupCheckResult {
+  const numClasses = PIECE_CLASSES.length;
+  const is2D =
+    Array.isArray(probs) &&
+    probs.length === 64 &&
+    probs[0] !== undefined &&
+    typeof probs[0] !== 'number' &&
+    probs[0].length === numClasses;
+  const isFlat =
+    !is2D &&
+    Boolean(probs) &&
+    probs!.length === 64 * numClasses &&
+    typeof (probs as readonly number[])[0] === 'number';
+
+  if (!probs || (!is2D && !isFlat)) {
+    return {
+      passed: false,
+      reason: 'neural_not_ready',
+      flaggedSquares: [],
+      meanConfidence: 0,
+      minEmptyProb: 0,
+      minOccupiedProb: 0,
+    };
+  }
+
+  const getProb = (sq: number, cls: number): number => {
+    if (is2D) {
+      const row = (probs as readonly (readonly number[] | Float32Array)[])[sq];
+      return row?.[cls] ?? 0;
+    }
+    return (probs as Float32Array | readonly number[])[sq * numClasses + cls] ?? 0;
+  };
+
+  const minEmptyThreshold = options?.minEmptyProb ?? 0.72;
+  const minOccupiedThreshold = options?.minOccupiedProb ?? 0.52;
+  const minMeanThreshold = options?.minMeanProb ?? 0.8;
+
+  const expectedClasses = fenToBoardClasses(expectedFen);
+  const flaggedSquares: string[] = [];
+  let sumExpectedProb = 0;
+  let minEmptyProb = 1;
+  let minOccupiedProb = 1;
+  let worstLowConfSquare: string | null = null;
+  let worstLowConfProb = 1;
+
+  for (let sq = 0; sq < 64; sq++) {
+    const expectedIdx = expectedClasses[sq];
+    if (expectedIdx === undefined || expectedIdx < 0 || expectedIdx >= numClasses) continue;
+
+    let topIdx = 0;
+    let topProb = -1;
+    for (let c = 0; c < numClasses; c++) {
+      const p = getProb(sq, c);
+      if (p > topProb) {
+        topProb = p;
+        topIdx = c;
+      }
+    }
+
+    const expectedProb = getProb(sq, expectedIdx);
+    sumExpectedProb += expectedProb;
+
+    const isEmpty = expectedIdx === 0;
+    if (isEmpty) {
+      if (expectedProb < minEmptyProb) minEmptyProb = expectedProb;
+    } else if (expectedProb < minOccupiedProb) {
+      minOccupiedProb = expectedProb;
+    }
+
+    const threshold = isEmpty ? minEmptyThreshold : minOccupiedThreshold;
+    if (topIdx !== expectedIdx || expectedProb < threshold) {
+      const sqName = indexToSquare(sq);
+      flaggedSquares.push(sqName);
+      if (expectedProb < worstLowConfProb) {
+        worstLowConfProb = expectedProb;
+        worstLowConfSquare = sqName;
+      }
+    }
+  }
+
+  const meanConfidence = sumExpectedProb / 64;
+
+  if (flaggedSquares.length === 0 && meanConfidence >= minMeanThreshold) {
+    return {
+      passed: true,
+      reason: `local_neural_verified(mean=${meanConfidence.toFixed(2)})`,
+      flaggedSquares: [],
+      meanConfidence,
+      minEmptyProb,
+      minOccupiedProb,
+    };
+  }
+
+  if (flaggedSquares.length > 0) {
+    const preview = flaggedSquares.slice(0, 4).join(',');
+    const suffix = flaggedSquares.length > 4 ? `,+${flaggedSquares.length - 4}` : '';
+    return {
+      passed: false,
+      reason: `neural_flagged_${flaggedSquares.length}_sq(${preview}${suffix})`,
+      flaggedSquares,
+      meanConfidence,
+      minEmptyProb,
+      minOccupiedProb,
+    };
+  }
+
+  return {
+    passed: false,
+    reason: `neural_low_mean_conf(${meanConfidence.toFixed(2)}${worstLowConfSquare ? `,min=${worstLowConfSquare}:${worstLowConfProb.toFixed(2)}` : ''})`,
+    flaggedSquares,
+    meanConfidence,
+    minEmptyProb,
+    minOccupiedProb,
+  };
+}
+
 /* ============================================================================
  * Smart Periodic Auto-Calibrate & Sync Gating
  * ========================================================================== */
@@ -2296,6 +2436,7 @@ export async function requestVisionProxy(
         changedSquaresHint: payload.changedSquaresHint,
         hasBeforeAfterSplit: payload.hasBeforeAfterSplit,
         hasGridOverlay: payload.hasGridOverlay,
+        triggerReason: payload.triggerReason,
       }),
     });
 

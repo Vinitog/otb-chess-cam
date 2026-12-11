@@ -24,6 +24,7 @@ import {
   shouldSpeakDisambiguateMismatch,
   shouldTriggerPeriodicVlmSync,
   summarizeShadowComparisons,
+  verifyBoardSetupLocally,
   verifyVlmMoveAgainstLocalDiff,
 } from '../vlmCalibration.ts';
 import { fenToSyntheticProbs } from '../simulatedEngine.ts';
@@ -808,6 +809,29 @@ describe('VLM Calibration & Sync Client', () => {
     const resMoved = evaluateStartBoardSetup(afterE4, STARTING_FEN, null);
     expect(resMoved.status).toBe('ok');
     expect(resMoved.alreadyMoved).toBe(true);
+  });
+
+  it('verifies starting board setup locally with MobileNetV4 probs and escalates with diagnostic reason on mismatch or missing model', () => {
+    // Missing probs -> neural_not_ready
+    const notReady = verifyBoardSetupLocally(null, STARTING_FEN);
+    expect(notReady.passed).toBe(false);
+    expect(notReady.reason).toBe('neural_not_ready');
+
+    // Clean starting position probs (noiseLevel=0.06 -> 0.94 trueProb) -> passes immediately
+    const startProbs = fenToSyntheticProbs(STARTING_FEN, 0.06);
+    const ok = verifyBoardSetupLocally(startProbs, STARTING_FEN);
+    expect(ok.passed).toBe(true);
+    expect(ok.flaggedSquares).toEqual([]);
+    expect(ok.meanConfidence).toBeGreaterThan(0.9);
+
+    // Misplaced pawn (e2 -> e4) -> fails and names the flagged squares
+    const e4Fen = resolveUciMove(STARTING_FEN, 'e2e4')!.fenAfter;
+    const e4Probs = fenToSyntheticProbs(e4Fen, 0.06);
+    const mismatch = verifyBoardSetupLocally(e4Probs, STARTING_FEN);
+    expect(mismatch.passed).toBe(false);
+    expect(mismatch.flaggedSquares).toContain('e2');
+    expect(mismatch.flaggedSquares).toContain('e4');
+    expect(mismatch.reason).toMatch(/neural_flagged_2_sq/);
   });
 
   it('breaks same_frame on a localized 2-square piece move (C8) and scopes to board corners when provided', () => {

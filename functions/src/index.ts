@@ -151,6 +151,10 @@ interface OpenRouterCallOutput {
   finishReason: string | null;
   nativeFinishReason: string | null;
   rawContent: string;
+  retried?: boolean;
+  retryReason?: string | null;
+  initialReasoningEffort?: 'minimal' | 'low' | 'medium';
+  finalReasoningEffort?: 'minimal' | 'low' | 'medium';
 }
 
 class UpstreamHttpError extends Error {
@@ -409,8 +413,16 @@ async function callOpenRouterOnce(params: OpenRouterCallParams): Promise<OpenRou
 }
 
 async function callOpenRouterWithRetry(params: OpenRouterCallParams): Promise<OpenRouterCallOutput> {
+  const outerStartMs = Date.now();
   try {
-    return await callOpenRouterOnce(params);
+    const out = await callOpenRouterOnce(params);
+    return {
+      ...out,
+      retried: false,
+      retryReason: null,
+      initialReasoningEffort: params.reasoningEffort,
+      finalReasoningEffort: params.reasoningEffort,
+    };
   } catch (err) {
     // Retry once with minimal reasoning if the first attempt returned empty / truncated output
     const isRetryableError =
@@ -439,6 +451,7 @@ async function callOpenRouterWithRetry(params: OpenRouterCallParams): Promise<Op
       requestId: params.requestId,
       mode: params.mode,
       model: params.model,
+      initialReasoningEffort: params.reasoningEffort,
       reason: err.message,
       finishReason: err.finishReason,
       usage: err.usage,
@@ -453,7 +466,17 @@ async function callOpenRouterWithRetry(params: OpenRouterCallParams): Promise<Op
         timeoutMs: Math.min(25_000, remainingMs),
       });
       retryOutput.result.usage = mergeUsageMetrics(err.usage, retryOutput.result.usage);
-      return retryOutput;
+      retryOutput.result.latencyMs = Math.max(
+        retryOutput.result.latencyMs,
+        Date.now() - outerStartMs
+      );
+      return {
+        ...retryOutput,
+        retried: true,
+        retryReason: err.finishReason === 'length' ? 'length_truncated' : 'empty_response',
+        initialReasoningEffort: params.reasoningEffort,
+        finalReasoningEffort: 'minimal',
+      };
     } catch (retryErr) {
       if (retryErr instanceof UpstreamHttpError) {
         throw new UpstreamHttpError(retryErr.status, retryErr.message, retryErr.publicMessage, {
@@ -673,6 +696,7 @@ export function createVisionProxyHandler(deps: VisionProxyHandlerDeps = {}) {
           changedSquaresHint: bodyObj.changedSquaresHint,
           hasBeforeAfterSplit: bodyObj.hasBeforeAfterSplit,
           hasGridOverlay: bodyObj.hasGridOverlay,
+          triggerReason: bodyObj.triggerReason,
         }
       : req.body;
 
@@ -700,14 +724,10 @@ export function createVisionProxyHandler(deps: VisionProxyHandlerDeps = {}) {
       hasGridOverlay: payload.hasGridOverlay,
     });
     const fallbackOrientation = payload.expectedOrientation ?? 'white';
-    // Use minimal effort for calibration, low for fast Before/After disambiguation,
-    // and medium for full 64-square board resync audits so oblique coordinates are verified accurately.
+    // Use minimal effort for calibration, and low effort for disambiguate/resync/calibrate_and_sync
+    // (medium caused Hydrogen to burn >4096 thinking tokens on resync and retry from scratch, taking 25-45s).
     const reasoningEffort: 'minimal' | 'low' | 'medium' =
-      payload.mode === 'calibrate'
-        ? 'minimal'
-        : payload.mode === 'disambiguate'
-          ? 'low'
-          : 'medium';
+      payload.mode === 'calibrate' ? 'minimal' : 'low';
 
     const deadlineMs = Date.now() + requestDeadlineBudgetMs;
     const remainingMs = () => Math.max(0, deadlineMs - Date.now());
@@ -793,7 +813,16 @@ export function createVisionProxyHandler(deps: VisionProxyHandlerDeps = {}) {
     );
 
     if (primarySettled.ok) {
-      const { result: primary, finishReason, nativeFinishReason, rawContent } = primarySettled.value;
+      const {
+        result: primary,
+        finishReason,
+        nativeFinishReason,
+        rawContent,
+        retried,
+        retryReason,
+        initialReasoningEffort,
+        finalReasoningEffort,
+      } = primarySettled.value;
 
       // Never let an optional shadow run block a successful primary response past the grace window
       const shadowOutcome = shadowPromise
@@ -813,8 +842,13 @@ export function createVisionProxyHandler(deps: VisionProxyHandlerDeps = {}) {
       const logRecord = {
         requestId,
         mode: payload.mode,
+        triggerReason: payload.triggerReason ?? null,
         model: primary.model,
         latencyMs: primary.latencyMs,
+        initialReasoningEffort: initialReasoningEffort ?? reasoningEffort,
+        finalReasoningEffort: finalReasoningEffort ?? reasoningEffort,
+        retried: Boolean(retried),
+        retryReason: retryReason ?? null,
         finishReason,
         nativeFinishReason,
         fallbackUsed: false,
@@ -884,7 +918,9 @@ export function createVisionProxyHandler(deps: VisionProxyHandlerDeps = {}) {
     const primaryErrorDiagnostics = {
       requestId,
       mode: payload.mode,
+      triggerReason: payload.triggerReason ?? null,
       model: payload.model,
+      reasoningEffort,
       status,
       error: internalMsg,
       expectedFen: payload.expectedFen ?? null,
@@ -919,8 +955,10 @@ export function createVisionProxyHandler(deps: VisionProxyHandlerDeps = {}) {
       const promotedRecord = {
         requestId,
         mode: payload.mode,
+        triggerReason: payload.triggerReason ?? null,
         model: promoted.model,
         latencyMs: promoted.latencyMs,
+        reasoningEffort,
         finishReason: shadowOutcome.finishReason,
         fallbackUsed: true,
         fallbackFromModel: payload.model,
