@@ -1,6 +1,6 @@
 import { getApp, getApps, initializeApp, type FirebaseOptions } from 'firebase/app';
 import {
-  ReCaptchaV3Provider,
+  ReCaptchaEnterpriseProvider,
   getToken,
   initializeAppCheck,
   type AppCheck,
@@ -75,7 +75,7 @@ function ensureAppCheckInitialized(): AppCheck | null {
 
     const app = getApps().length > 0 ? getApp() : initializeApp(envConfig.firebaseOptions);
     cachedAppCheck = initializeAppCheck(app, {
-      provider: new ReCaptchaV3Provider(envConfig.recaptchaKey),
+      provider: new ReCaptchaEnterpriseProvider(envConfig.recaptchaKey),
       isTokenAutoRefreshEnabled: true,
     });
     return cachedAppCheck;
