@@ -1116,6 +1116,7 @@ export interface AutoEscalationGateInput {
   lastEscalatedAtMs: number;
   frameDiffSinceLastEscalation: number;
   cooldownMs?: number;
+  minFrameDiff?: number;
 }
 
 /**
@@ -1155,7 +1156,8 @@ export function shouldAutoEscalateToVlm(input: AutoEscalationGateInput): {
   }
 
   // Never re-escalate on the exact same unchanged physical board image
-  if (input.lastEscalatedAtMs > 0 && input.frameDiffSinceLastEscalation < 0.015) {
+  const minFrameDiff = input.minFrameDiff ?? 0.015;
+  if (input.lastEscalatedAtMs > 0 && input.frameDiffSinceLastEscalation < minFrameDiff) {
     return { shouldRun: false, reason: 'same_frame' };
   }
 
@@ -1561,9 +1563,109 @@ function scoreCheckerboardAlignment(
   return checkerboardScore + 0.18 * borderScore - priorPenalty;
 }
 
+const REFINEMENT_DIRS: ReadonlyArray<[number, number]> = [
+  [1, 0],
+  [-1, 0],
+  [0, 1],
+  [0, -1],
+  [0.707, 0.707],
+  [-0.707, 0.707],
+  [0.707, -0.707],
+  [-0.707, -0.707],
+];
+
+function runLocalCoordinateDescent(
+  gray: Float32Array,
+  width: number,
+  height: number,
+  seedCorners: BoardCorners,
+  anchorCorners: BoardCorners,
+  maxShift: number,
+  priorWeight: number
+): { corners: BoardCorners; score: number } {
+  let best: BoardCorners = [
+    [seedCorners[0][0], seedCorners[0][1]],
+    [seedCorners[1][0], seedCorners[1][1]],
+    [seedCorners[2][0], seedCorners[2][1]],
+    [seedCorners[3][0], seedCorners[3][1]],
+  ];
+
+  let bestScore = scoreCheckerboardAlignment(gray, width, height, best, anchorCorners, priorWeight);
+  const stepSizes = [maxShift * 0.48, maxShift * 0.22, maxShift * 0.09];
+
+  for (const step of stepSizes) {
+    if (step < 1e-4) continue;
+    // 2 sweeps per scale so coupled corner adjustments settle cleanly
+    for (let sweep = 0; sweep < 2; sweep++) {
+      let sweepImproved = false;
+
+      // Global translation sweep first (handles uniform VLM offset)
+      for (const [dx, dy] of REFINEMENT_DIRS.slice(0, 4)) {
+        const candidate: BoardCorners = best.map(([x, y], i) => {
+          const nx = clamp01(x + dx * step);
+          const ny = clamp01(y + dy * step);
+          const distFromAnchor = Math.hypot(nx - anchorCorners[i][0], ny - anchorCorners[i][1]);
+          if (distFromAnchor > maxShift) return [x, y] as NormalizedPoint;
+          return [nx, ny] as NormalizedPoint;
+        }) as BoardCorners;
+        const sc = scoreCheckerboardAlignment(
+          gray,
+          width,
+          height,
+          candidate,
+          anchorCorners,
+          priorWeight
+        );
+        if (sc > bestScore + 1e-4) {
+          bestScore = sc;
+          best = candidate;
+          sweepImproved = true;
+        }
+      }
+
+      // Per-corner refinement
+      for (let cornerIdx = 0; cornerIdx < 4; cornerIdx++) {
+        let localBestPt = best[cornerIdx];
+        for (const [dx, dy] of REFINEMENT_DIRS) {
+          const nx = clamp01(best[cornerIdx][0] + dx * step);
+          const ny = clamp01(best[cornerIdx][1] + dy * step);
+          if (
+            Math.hypot(nx - anchorCorners[cornerIdx][0], ny - anchorCorners[cornerIdx][1]) >
+            maxShift
+          ) {
+            continue;
+          }
+          const candidate: BoardCorners = [best[0], best[1], best[2], best[3]];
+          candidate[cornerIdx] = [nx, ny];
+          const sc = scoreCheckerboardAlignment(
+            gray,
+            width,
+            height,
+            candidate,
+            anchorCorners,
+            priorWeight
+          );
+          if (sc > bestScore + 1e-4) {
+            bestScore = sc;
+            localBestPt = [nx, ny];
+            sweepImproved = true;
+          }
+        }
+        best[cornerIdx] = localBestPt;
+      }
+
+      if (!sweepImproved) break;
+    }
+  }
+
+  return { corners: best, score: bestScore };
+}
+
 /**
  * Coarse-to-fine projective corner refinement that snaps slightly noisy VLM corners
- * (~1-3% jitter) cleanly onto the exact 8x8 checkerboard playing-grid seams.
+ * (~1-3% jitter) cleanly onto the exact 8x8 checkerboard playing-grid seams, and
+ * automatically runs a projective edge-vector rescue sweep if one occluded far corner
+ * was missed by 1-2 squares (causing poor checkerboard seam alignment < 0.50).
  */
 export function refineBoardCornersLocally(
   imageData: ImageDataLike,
@@ -1599,101 +1701,101 @@ export function refineBoardCornersLocally(
   const gray = buildGrayscaleBuffer(imageData);
   const { width, height } = imageData;
 
-  let best: BoardCorners = [
-    [rawCorners[0][0], rawCorners[0][1]],
-    [rawCorners[1][0], rawCorners[1][1]],
-    [rawCorners[2][0], rawCorners[2][1]],
-    [rawCorners[3][0], rawCorners[3][1]],
-  ];
-
   const initialScore = scoreCheckerboardAlignment(
     gray,
     width,
     height,
-    best,
+    rawCorners,
     rawCorners,
     priorWeight
   );
-  let bestScore = initialScore;
 
-  // Coarse-to-fine coordinate descent across 3 decreasing step sizes
-  const stepSizes = [maxShift * 0.48, maxShift * 0.22, maxShift * 0.09];
-  const dirs: ReadonlyArray<[number, number]> = [
-    [1, 0],
-    [-1, 0],
-    [0, 1],
-    [0, -1],
-    [0.707, 0.707],
-    [-0.707, 0.707],
-    [0.707, -0.707],
-    [-0.707, -0.707],
-  ];
+  let { corners: best, score: bestScore } = runLocalCoordinateDescent(
+    gray,
+    width,
+    height,
+    rawCorners,
+    rawCorners,
+    maxShift,
+    priorWeight
+  );
 
-  for (const step of stepSizes) {
-    // 2 sweeps per scale so coupled corner adjustments settle cleanly
-    for (let sweep = 0; sweep < 2; sweep++) {
-      let sweepImproved = false;
+  // Projective edge-vector rescue sweep: if the raw VLM corners start badly misaligned (< 0.45)
+  // or local refinement still leaves sub-par alignment (< 0.65), one far corner (e.g. occluded
+  // a8/a1 behind tall pieces) was likely placed 1-2 squares inside the board. Probe shifts along
+  // each corner's two adjacent quad edge vectors in half-square increments to escape wrong
+  // periodic local minima (such as a 7x8 alias).
+  const initialRawScore = scoreCheckerboardAlignment(gray, width, height, rawCorners, rawCorners, 0);
+  const baselineRawScore = scoreCheckerboardAlignment(gray, width, height, best, best, 0);
+  if (initialRawScore < 0.45 || baselineRawScore < 0.65) {
+    const kSteps = [-1.5, -1, -0.5, 0, 0.5, 1, 1.5, 2, 2.5];
+    let bestRescueSeed: BoardCorners | null = null;
+    let bestRescueSeedScore = baselineRawScore;
 
-      // Global translation sweep first (handles uniform VLM offset)
-      for (const [dx, dy] of dirs.slice(0, 4)) {
-        const candidate: BoardCorners = best.map(([x, y], i) => {
-          const nx = clamp01(x + dx * step);
-          const ny = clamp01(y + dy * step);
-          const distFromRaw = Math.hypot(nx - rawCorners[i][0], ny - rawCorners[i][1]);
-          if (distFromRaw > maxShift) return [x, y] as NormalizedPoint;
-          return [nx, ny] as NormalizedPoint;
-        }) as BoardCorners;
-        const sc = scoreCheckerboardAlignment(
+    for (let i = 0; i < 4; i++) {
+      const prev = rawCorners[(i + 3) % 4];
+      const next = rawCorners[(i + 1) % 4];
+      const curr = rawCorners[i];
+      const e1x = curr[0] - prev[0];
+      const e1y = curr[1] - prev[1];
+      const e2x = curr[0] - next[0];
+      const e2y = curr[1] - next[1];
+
+      for (const k1 of kSteps) {
+        for (const k2 of kSteps) {
+          if (k1 === 0 && k2 === 0) continue;
+          if (Math.abs(k1) + Math.abs(k2) > 3) continue;
+          const nx = clamp01(curr[0] + (k1 / 8) * e1x + (k2 / 8) * e2x);
+          const ny = clamp01(curr[1] + (k1 / 8) * e1y + (k2 / 8) * e2y);
+          const candidate: BoardCorners = [
+            rawCorners[0],
+            rawCorners[1],
+            rawCorners[2],
+            rawCorners[3],
+          ];
+          candidate[i] = [nx, ny];
+          const sc = scoreCheckerboardAlignment(gray, width, height, candidate, rawCorners, 0.02);
+          if (sc > bestRescueSeedScore) {
+            bestRescueSeedScore = sc;
+            bestRescueSeed = candidate;
+          }
+        }
+      }
+    }
+
+    if (bestRescueSeed) {
+      const seedRawScore = scoreCheckerboardAlignment(
+        gray,
+        width,
+        height,
+        bestRescueSeed,
+        bestRescueSeed,
+        0
+      );
+      if (seedRawScore >= baselineRawScore + 0.15 && seedRawScore >= 0.45) {
+        const rescueMaxShift = Math.min(0.04, Math.max(0.012, minSpan * 0.16));
+        const rescued = runLocalCoordinateDescent(
           gray,
           width,
           height,
-          candidate,
-          rawCorners,
-          priorWeight
+          bestRescueSeed,
+          bestRescueSeed,
+          rescueMaxShift,
+          0.04
         );
-        if (sc > bestScore + 1e-4) {
-          bestScore = sc;
-          best = candidate;
-          sweepImproved = true;
+        const rescuedRawScore = scoreCheckerboardAlignment(
+          gray,
+          width,
+          height,
+          rescued.corners,
+          rescued.corners,
+          0
+        );
+        if (rescuedRawScore >= baselineRawScore + 0.2 && rescuedRawScore >= 0.55) {
+          best = rescued.corners;
+          bestScore = rescuedRawScore;
         }
       }
-
-      // Per-corner refinement
-      for (let cornerIdx = 0; cornerIdx < 4; cornerIdx++) {
-        let localBestPt = best[cornerIdx];
-        for (const [dx, dy] of dirs) {
-          const nx = clamp01(best[cornerIdx][0] + dx * step);
-          const ny = clamp01(best[cornerIdx][1] + dy * step);
-          if (
-            Math.hypot(nx - rawCorners[cornerIdx][0], ny - rawCorners[cornerIdx][1]) > maxShift
-          ) {
-            continue;
-          }
-          const candidate: BoardCorners = [
-            best[0],
-            best[1],
-            best[2],
-            best[3],
-          ];
-          candidate[cornerIdx] = [nx, ny];
-          const sc = scoreCheckerboardAlignment(
-            gray,
-            width,
-            height,
-            candidate,
-            rawCorners,
-            priorWeight
-          );
-          if (sc > bestScore + 1e-4) {
-            bestScore = sc;
-            localBestPt = [nx, ny];
-            sweepImproved = true;
-          }
-        }
-        best[cornerIdx] = localBestPt;
-      }
-
-      if (!sweepImproved) break;
     }
   }
 
@@ -1968,10 +2070,12 @@ export interface StartBoardSetupEvaluation {
   hint: string | null;
   discrepancies: VlmDiscrepancy[];
   alreadyMoved: boolean;
+  matchKind?: VlmSyncMatchKind;
+  matchedMove?: MoveDetail | null;
 }
 
 /**
- * Evaluate a blind VLM board inventory (`resync`) captured right after game start against
+ * Evaluate a VLM board inventory (`resync`) captured right after game start against
  * the starting/resumed position `expectedFen` (tolerating a player or opponent who already
  * executed a valid opening move while the scan was in flight).
  */
@@ -1986,6 +2090,8 @@ export function evaluateStartBoardSetup(
       hint: null,
       discrepancies: [],
       alreadyMoved: false,
+      matchKind: 'no_fen',
+      matchedMove: null,
     };
   }
 
@@ -1998,15 +2104,8 @@ export function evaluateStartBoardSetup(
       hint: 'Board setup verified.',
       discrepancies: [],
       alreadyMoved: false,
-    };
-  }
-
-  if (baseCmp.kind === 'matched_legal_move') {
-    return {
-      status: 'ok',
-      hint: null,
-      discrepancies: [],
-      alreadyMoved: true,
+      matchKind: 'matched_current',
+      matchedMove: null,
     };
   }
 
@@ -2026,8 +2125,19 @@ export function evaluateStartBoardSetup(
         hint: null,
         discrepancies: [],
         alreadyMoved: true,
+        matchKind: oppCmp.kind,
+        matchedMove: oppCmp.matchedLegalMove,
       };
     }
+  } else if (baseCmp.kind === 'matched_legal_move') {
+    return {
+      status: 'ok',
+      hint: null,
+      discrepancies: [],
+      alreadyMoved: true,
+      matchKind: 'matched_legal_move',
+      matchedMove: baseCmp.matchedLegalMove,
+    };
   }
 
   return {
@@ -2035,6 +2145,8 @@ export function evaluateStartBoardSetup(
     hint: formatBoardSetupMismatchHint(baseCmp.discrepancies, observedPlacement, expectedFen),
     discrepancies: baseCmp.discrepancies,
     alreadyMoved: false,
+    matchKind: 'mismatch',
+    matchedMove: null,
   };
 }
 

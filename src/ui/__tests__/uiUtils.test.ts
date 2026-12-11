@@ -9,6 +9,7 @@ import {
   buildZoomPresets,
   checkCameraPermissionGranted,
   computeContainedVideoRect,
+  computeExposureCompensatedFrameDelta,
   computeFrameStabilityDelta,
   drawPerspectiveGridOverlay,
   easeOutBack,
@@ -21,6 +22,7 @@ import {
   isFreshHandPresent,
   renderSyntheticChessboardFrame,
   resolveGameStartOrientationAndCorners,
+  stepAutoScanStillness,
   stopMediaStreamTracks,
   syncEngineOrientationAndCorners,
   transitionCanonicalCorners,
@@ -861,5 +863,117 @@ describe('UI & Camera Utilities', () => {
     await activatePromise;
     expect(store.has('otb-chess-cam-v9')).toBe(false);
     expect(store.has('otb-chess-cam-assets-v1')).toBe(true);
+  });
+
+  it('ignores uniform exposure flicker in computeExposureCompensatedFrameDelta while detecting structural camera motion', () => {
+    const base = new Uint8Array(64);
+    const brighter = new Uint8Array(64);
+    const shifted = new Uint8Array(64);
+    for (let i = 0; i < 64; i++) {
+      base[i] = i % 2 === 0 ? 60 : 180;
+      // Uniform +25 brightness shift (indoor auto-exposure / LED flicker)
+      brighter[i] = base[i] + 25;
+      // Structural scene shift (camera moved onto a different framing)
+      shifted[i] = i % 2 === 0 ? 180 : 60;
+    }
+
+    expect(computeFrameStabilityDelta(base, brighter)).toBeCloseTo(25 / 255, 4);
+    expect(computeExposureCompensatedFrameDelta(base, brighter)).toBeCloseTo(0, 6);
+    expect(computeExposureCompensatedFrameDelta(base, shifted)).toBeCloseTo(120 / 255, 4);
+  });
+
+  it('auto-rearms paused calibration on camera reposition, tolerates 1-tick autofocus jitter, and falls back after reposition timeout', () => {
+    // 1. Paused after earlier framing failures -> moving camera to new view automatically unpauses & re-arms
+    const pausedState = {
+      steadySinceMs: null,
+      jitterTicks: 0,
+      needsReposition: true,
+      autoScanPaused: true,
+      failedScanCount: 4,
+    };
+    const stillPaused = stepAutoScanStillness({
+      state: pausedState,
+      nowMs: 10_000,
+      frameDelta: 0.005,
+      refDelta: 0.01,
+      cooldownUntilMs: 0,
+      lastFailedAtMs: 5_000,
+      handPresent: false,
+    });
+    expect(stillPaused.nextState.autoScanPaused).toBe(true);
+    expect(stillPaused.shouldTriggerScan).toBe(false);
+
+    const movedView = stepAutoScanStillness({
+      state: pausedState,
+      nowMs: 11_000,
+      frameDelta: 0.08,
+      refDelta: 0.12,
+      cooldownUntilMs: 0,
+      lastFailedAtMs: 5_000,
+      handPresent: false,
+    });
+    expect(movedView.rearmedFromPause).toBe(true);
+    expect(movedView.nextState.autoScanPaused).toBe(false);
+    expect(movedView.nextState.needsReposition).toBe(false);
+    expect(movedView.nextState.failedScanCount).toBe(0);
+
+    // 2. Holding steady accumulates progress and tolerates 1 brief autofocus/AE jitter tick (0.035)
+    let st = movedView.nextState;
+    let res = stepAutoScanStillness({
+      state: st,
+      nowMs: 12_000,
+      frameDelta: 0.01,
+      refDelta: 0,
+      cooldownUntilMs: 0,
+      lastFailedAtMs: 0,
+      handPresent: false,
+    });
+    expect(res.nextState.steadySinceMs).toBe(12_000);
+
+    // Single jitter tick (0.035 <= 0.045) preserves steadySinceMs instead of wiping to 0%
+    res = stepAutoScanStillness({
+      state: res.nextState,
+      nowMs: 12_500,
+      frameDelta: 0.035,
+      refDelta: 0,
+      cooldownUntilMs: 0,
+      lastFailedAtMs: 0,
+      handPresent: false,
+    });
+    expect(res.nextState.steadySinceMs).toBe(12_000);
+    expect(res.progress).toBeCloseTo(0.5, 2);
+
+    // Next still tick reaches 1000ms hold and triggers auto-calibration
+    res = stepAutoScanStillness({
+      state: res.nextState,
+      nowMs: 13_050,
+      frameDelta: 0.008,
+      refDelta: 0,
+      cooldownUntilMs: 0,
+      lastFailedAtMs: 0,
+      handPresent: false,
+    });
+    expect(res.shouldTriggerScan).toBe(true);
+
+    // 3. Subtle camera tweak while needsReposition=true eventually auto-clears after maxRepositionWaitMs
+    st = {
+      steadySinceMs: null,
+      jitterTicks: 0,
+      needsReposition: true,
+      autoScanPaused: false,
+      failedScanCount: 1,
+    };
+    const timedOut = stepAutoScanStillness({
+      state: st,
+      nowMs: 25_000,
+      frameDelta: 0.01,
+      refDelta: 0.02,
+      cooldownUntilMs: 14_000,
+      lastFailedAtMs: 10_000,
+      handPresent: false,
+      maxRepositionWaitMs: 12_000,
+    });
+    expect(timedOut.nextState.needsReposition).toBe(false);
+    expect(timedOut.nextState.steadySinceMs).toBe(25_000);
   });
 });

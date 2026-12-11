@@ -25,12 +25,13 @@ import {
   checkCameraPermissionGranted,
   clampNormalized,
   computeContainedVideoRect,
-  computeFrameStabilityDelta,
+  computeExposureCompensatedFrameDelta,
   drawPerspectiveGridOverlay,
   extractGrayscaleLuma,
   findUltraWideCameraDevice,
   interpolateCorners,
   isFreshHandPresent,
+  stepAutoScanStillness,
 } from './cameraUtils.ts';
 import type { OtbGameController } from './useOtbGameController.ts';
 
@@ -69,12 +70,15 @@ const VIEWFINDER_QUAD: BoardCorners = [
 ];
 
 const STILLNESS_POLL_MS = 120;
-const STILLNESS_HOLD_MS = 900;
-const STILL_DELTA_THRESHOLD = 0.024;
-const REPOSITION_FRAME_DELTA = 0.055;
-const REPOSITION_REF_DELTA = 0.065;
-const RETRY_COOLDOWN_MS = 4000;
-const MAX_AUTO_SCAN_FAILURES = 3;
+const STILLNESS_HOLD_MS = 1000;
+const STILL_DELTA_THRESHOLD = 0.028;
+const JITTER_GRACE_DELTA_THRESHOLD = 0.045;
+const REPOSITION_FRAME_DELTA = 0.04;
+const REPOSITION_REF_DELTA = 0.045;
+const RETRY_COOLDOWN_MS = 3500;
+const HAND_RETRY_COOLDOWN_MS = 2500;
+const MAX_REPOSITION_WAIT_MS = 12_000;
+const MAX_AUTO_SCAN_FAILURES = 4;
 
 const LOCK_SPRING_MS = 420;
 const LOCK_CONFIRM_HOLD_MS = 900;
@@ -124,8 +128,11 @@ export function CameraAlignCard({
   const lastScanThumbRef = useRef<Uint8Array | null>(null);
   const failedThumbRef = useRef<Uint8Array | null>(null);
   const steadySinceRef = useRef<number | null>(null);
+  const jitterTicksRef = useRef<number>(0);
   const cooldownUntilRef = useRef<number>(0);
+  const lastFailedAtRef = useRef<number>(0);
   const needsRepositionRef = useRef<boolean>(false);
+  const autoScanPausedRef = useRef<boolean>(false);
   const failedScanCountRef = useRef<number>(0);
   const prevBusyRef = useRef<OtbGameController['aiVisionBusy']>(controller.aiVisionBusy);
   const calibrationStartedAtRef = useRef<number>(0);
@@ -179,14 +186,17 @@ export function CameraAlignCard({
   const resetAutoScanTracking = useCallback((clearFailures = false) => {
     prevGrayRef.current = null;
     steadySinceRef.current = null;
+    jitterTicksRef.current = 0;
     cooldownUntilRef.current = 0;
     needsRepositionRef.current = false;
     setNeedsReposition(false);
     setStillnessProgress(0);
     if (clearFailures) {
       failedThumbRef.current = null;
+      lastFailedAtRef.current = 0;
       failedScanCountRef.current = 0;
       setFailedScanCount(0);
+      autoScanPausedRef.current = false;
       setAutoScanPaused(false);
     }
   }, []);
@@ -372,6 +382,7 @@ export function CameraAlignCard({
   }, [controller.cameraActive, showCollapsedReadyBar, isSimulated]);
 
   // Automatic stillness-triggered board scan when uncalibrated & camera active
+  // (keeps polling even while autoScanPaused so repositioning the camera automatically re-arms)
   useEffect(() => {
     const canAutoScan =
       !showCollapsedReadyBar &&
@@ -380,11 +391,11 @@ export function CameraAlignCard({
       !controller.isBoardCalibrated &&
       !manualAdjust &&
       controller.aiVisionBusy === null &&
-      lockStage === 'idle' &&
-      !autoScanPaused;
+      lockStage === 'idle';
 
     if (!canAutoScan) {
       steadySinceRef.current = null;
+      jitterTicksRef.current = 0;
       setStillnessProgress(0);
       return;
     }
@@ -407,12 +418,6 @@ export function CameraAlignCard({
         return;
       }
 
-      if (isFreshHandPresent(controllerRef.current.lastObservation)) {
-        steadySinceRef.current = null;
-        setStillnessProgress(0);
-        return;
-      }
-
       const ctx = thumbCanvas.getContext('2d', { willReadFrequently: true });
       if (!ctx) return;
 
@@ -429,53 +434,68 @@ export function CameraAlignCard({
 
       const now = Date.now();
       const prevGray = prevGrayRef.current;
-      const frameDelta = prevGray ? computeFrameStabilityDelta(prevGray, gray) : 1;
+      const frameDelta = prevGray ? computeExposureCompensatedFrameDelta(prevGray, gray) : 1;
       prevGrayRef.current = gray;
 
-      // After a failed scan, require noticeable repositioning + cooldown before re-arming
-      if (needsRepositionRef.current) {
-        const refDelta = failedThumbRef.current
-          ? computeFrameStabilityDelta(failedThumbRef.current, gray)
-          : 0;
-        if (frameDelta >= REPOSITION_FRAME_DELTA || refDelta >= REPOSITION_REF_DELTA) {
-          needsRepositionRef.current = false;
-          setNeedsReposition(false);
-          steadySinceRef.current = null;
-        }
-        setStillnessProgress(0);
-        return;
+      const refDelta = failedThumbRef.current
+        ? computeExposureCompensatedFrameDelta(failedThumbRef.current, gray)
+        : 0;
+
+      const step = stepAutoScanStillness({
+        state: {
+          steadySinceMs: steadySinceRef.current,
+          jitterTicks: jitterTicksRef.current,
+          needsReposition: needsRepositionRef.current,
+          autoScanPaused: autoScanPausedRef.current,
+          failedScanCount: failedScanCountRef.current,
+        },
+        nowMs: now,
+        frameDelta,
+        refDelta,
+        cooldownUntilMs: cooldownUntilRef.current,
+        lastFailedAtMs: lastFailedAtRef.current,
+        handPresent: isFreshHandPresent(controllerRef.current.lastObservation),
+        stillDeltaThreshold: STILL_DELTA_THRESHOLD,
+        jitterGraceDeltaThreshold: JITTER_GRACE_DELTA_THRESHOLD,
+        stillnessHoldMs: STILLNESS_HOLD_MS,
+        repositionFrameDelta: REPOSITION_FRAME_DELTA,
+        repositionRefDelta: REPOSITION_REF_DELTA,
+        maxRepositionWaitMs: MAX_REPOSITION_WAIT_MS,
+      });
+
+      steadySinceRef.current = step.nextState.steadySinceMs;
+      jitterTicksRef.current = step.nextState.jitterTicks;
+
+      if (needsRepositionRef.current !== step.nextState.needsReposition) {
+        needsRepositionRef.current = step.nextState.needsReposition;
+        setNeedsReposition(step.nextState.needsReposition);
+      }
+      if (autoScanPausedRef.current !== step.nextState.autoScanPaused) {
+        autoScanPausedRef.current = step.nextState.autoScanPaused;
+        setAutoScanPaused(step.nextState.autoScanPaused);
+      }
+      if (failedScanCountRef.current !== step.nextState.failedScanCount) {
+        failedScanCountRef.current = step.nextState.failedScanCount;
+        setFailedScanCount(step.nextState.failedScanCount);
+      }
+      if (step.rearmedFromPause) {
+        failedThumbRef.current = null;
+        lastFailedAtRef.current = 0;
+        cooldownUntilRef.current = 0;
       }
 
-      if (now < cooldownUntilRef.current) {
-        steadySinceRef.current = null;
-        setStillnessProgress(0);
-        return;
-      }
+      setStillnessProgress(step.progress);
 
-      if (frameDelta <= STILL_DELTA_THRESHOLD) {
-        if (steadySinceRef.current === null) {
-          steadySinceRef.current = now;
-        }
-        const elapsed = now - steadySinceRef.current;
-        const progress = Math.min(1, elapsed / STILLNESS_HOLD_MS);
-        setStillnessProgress(progress);
-
-        if (elapsed >= STILLNESS_HOLD_MS) {
-          triggeredInEffect = true;
-          steadySinceRef.current = null;
-          setStillnessProgress(0);
-          lastScanThumbRef.current = gray;
-          controllerRef.current.clearAiVisionError();
-          void Promise.resolve(controllerRef.current.aiCalibrateBoard()).finally(() => {
-            if (!effectAlive) return;
-            // Recover cleanly if aiCalibrateBoard returned early without toggling aiVisionBusy
-            triggeredInEffect = false;
-            cooldownUntilRef.current = Math.max(cooldownUntilRef.current, Date.now() + 1000);
-          });
-        }
-      } else {
-        steadySinceRef.current = null;
-        setStillnessProgress(0);
+      if (step.shouldTriggerScan) {
+        triggeredInEffect = true;
+        lastScanThumbRef.current = gray;
+        controllerRef.current.clearAiVisionError();
+        void Promise.resolve(controllerRef.current.aiCalibrateBoard()).finally(() => {
+          if (!effectAlive) return;
+          // Recover cleanly if aiCalibrateBoard returned early without toggling aiVisionBusy
+          triggeredInEffect = false;
+          cooldownUntilRef.current = Math.max(cooldownUntilRef.current, Date.now() + 1000);
+        });
       }
     }, STILLNESS_POLL_MS);
 
@@ -484,7 +504,6 @@ export function CameraAlignCard({
       window.clearInterval(interval);
     };
   }, [
-    autoScanPaused,
     controller.aiVisionBusy,
     controller.cameraActive,
     controller.isBoardCalibrated,
@@ -506,26 +525,38 @@ export function CameraAlignCard({
 
     if (prevBusy === 'calibrate' && controller.aiVisionBusy === null) {
       const res = controller.aiVisionLastResult;
+      const isFreshResult = Boolean(res && res.timestamp >= calibrationStartedAtRef.current - 50);
       const succeeded = Boolean(
-        res &&
-          res.timestamp >= calibrationStartedAtRef.current - 50 &&
-          res.boardVisible &&
+        isFreshResult &&
+          res?.boardVisible &&
           !res.handPresent &&
           controller.isBoardCalibrated &&
           !controller.aiVisionError
       );
 
       if (!succeeded) {
+        const now = Date.now();
+        steadySinceRef.current = null;
+        jitterTicksRef.current = 0;
+        setStillnessProgress(0);
+
+        // If calibration failed only because a hand passed over the board while adjusting,
+        // wait briefly for the hand to clear without burning retries or requiring camera movement.
+        if (isFreshResult && res?.handPresent) {
+          cooldownUntilRef.current = now + HAND_RETRY_COOLDOWN_MS;
+          return;
+        }
+
         const nextFails = failedScanCountRef.current + 1;
         failedScanCountRef.current = nextFails;
         setFailedScanCount(nextFails);
-        cooldownUntilRef.current = Date.now() + RETRY_COOLDOWN_MS;
+        lastFailedAtRef.current = now;
+        cooldownUntilRef.current = now + RETRY_COOLDOWN_MS;
         failedThumbRef.current = lastScanThumbRef.current ?? prevGrayRef.current;
         needsRepositionRef.current = true;
         setNeedsReposition(true);
-        steadySinceRef.current = null;
-        setStillnessProgress(0);
         if (nextFails >= MAX_AUTO_SCAN_FAILURES) {
+          autoScanPausedRef.current = true;
           setAutoScanPaused(true);
         }
       }
@@ -756,7 +787,7 @@ export function CameraAlignCard({
     const z = controller.cameraZoom;
     if (!z.supported) return;
     const step = Math.max(0.1, z.step);
-    resetAutoScanTracking(false);
+    resetAutoScanTracking(true);
     void controller.setCameraZoom(Number((z.value + delta * step).toFixed(2)));
   };
 
@@ -1215,7 +1246,7 @@ export function CameraAlignCard({
                             type="button"
                             className={`chip-btn ${active ? 'active' : ''}`}
                             onClick={() => {
-                              resetAutoScanTracking(false);
+                              resetAutoScanTracking(true);
                               void controller.setCameraZoom(preset);
                             }}
                           >

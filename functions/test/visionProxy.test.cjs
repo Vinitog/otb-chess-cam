@@ -686,14 +686,15 @@ test('visionProxy aggregates retry usage, skips identical calibrate retry, and s
       costUsd: 0.003,
     });
 
-    // 2) Calibrate (minimal reasoning) does NOT retry with identical parameters
-    let calibrateCalls = 0;
+    // 2) Calibrate starts at 'low' reasoning and falls back to 'minimal' once on length truncation
+    const calibrateEfforts = [];
     const calibrateHandler = createVisionProxyHandler({
       rateLimiterImpl: new SlidingWindowRateLimiter(100, 500),
       getOpenRouterApiKey: () => 'sk-test',
       saveDebugCaptureImpl: async () => null,
-      fetchImpl: async () => {
-        calibrateCalls++;
+      fetchImpl: async (_url, init) => {
+        const parsed = JSON.parse(String(init?.body ?? '{}'));
+        calibrateEfforts.push(parsed?.reasoning?.effort ?? null);
         return openRouterJsonResponse('', { finishReason: 'length' });
       },
     });
@@ -701,7 +702,7 @@ test('visionProxy aggregates retry usage, skips identical calibrate retry, and s
       body: { mode: 'calibrate', imageBase64: VALID_JPEG_DATA_URL },
     });
     assert.equal(calFail.statusCode, 502);
-    assert.equal(calibrateCalls, 1);
+    assert.deepEqual(calibrateEfforts, ['low', 'minimal']);
 
     // 3) Upstream raw errors & missing secret env var names are sanitized for clients
     const errorHandler = createVisionProxyHandler({

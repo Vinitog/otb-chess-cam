@@ -411,6 +411,229 @@ export function computeFrameStabilityDelta(
   return sumAbs / (len * 255);
 }
 
+/**
+ * Exposure-compensated mean absolute structural delta in `[0, 1]` between two matching
+ * grayscale thumbnails. Subtracts global brightness shift (`meanNext - meanPrev`) so indoor
+ * 50/60Hz lighting flicker or phone auto-exposure breathing does not break stillness detection,
+ * while genuine camera panning/tilting still produces strong structural deltas.
+ */
+export function computeExposureCompensatedFrameDelta(
+  prevGray: Uint8Array,
+  nextGray: Uint8Array
+): number {
+  const len = prevGray.length;
+  if (len === 0 || len !== nextGray.length) return 1;
+  let sumPrev = 0;
+  let sumNext = 0;
+  for (let i = 0; i < len; i++) {
+    sumPrev += prevGray[i];
+    sumNext += nextGray[i];
+  }
+  const meanShift = (sumNext - sumPrev) / len;
+  let sumAbs = 0;
+  for (let i = 0; i < len; i++) {
+    const diff = nextGray[i] - prevGray[i] - meanShift;
+    sumAbs += diff < 0 ? -diff : diff;
+  }
+  return sumAbs / (len * 255);
+}
+
+export interface AutoScanStillnessState {
+  steadySinceMs: number | null;
+  jitterTicks: number;
+  needsReposition: boolean;
+  autoScanPaused: boolean;
+  failedScanCount: number;
+}
+
+export interface AutoScanStillnessStepInput {
+  state: AutoScanStillnessState;
+  nowMs: number;
+  frameDelta: number;
+  refDelta: number;
+  cooldownUntilMs: number;
+  lastFailedAtMs: number;
+  handPresent: boolean;
+  stillDeltaThreshold?: number;
+  jitterGraceDeltaThreshold?: number;
+  stillnessHoldMs?: number;
+  repositionFrameDelta?: number;
+  repositionRefDelta?: number;
+  maxRepositionWaitMs?: number;
+}
+
+export interface AutoScanStillnessStepResult {
+  nextState: AutoScanStillnessState;
+  progress: number;
+  shouldTriggerScan: boolean;
+  rearmedFromPause: boolean;
+}
+
+/**
+ * Pure stillness & auto-rearm state transition for zero-tap board calibration:
+ * - Tolerates 1 micro-jitter tick (e.g. phone autofocus/AE pulse) without wiping stillness progress.
+ * - Automatically re-arms `autoScanPaused` or `needsReposition` as soon as the user repositions
+ *   the camera to a new framing (so adjusting the camera for a while never dead-locks auto-scan).
+ * - Falls back after `maxRepositionWaitMs` when not paused so subtle adjustments still retry.
+ */
+export function stepAutoScanStillness(
+  input: AutoScanStillnessStepInput
+): AutoScanStillnessStepResult {
+  const stillThreshold = input.stillDeltaThreshold ?? 0.028;
+  const jitterGraceThreshold = input.jitterGraceDeltaThreshold ?? 0.045;
+  const holdMs = input.stillnessHoldMs ?? 1000;
+  const repoFrameDelta = input.repositionFrameDelta ?? 0.04;
+  const repoRefDelta = input.repositionRefDelta ?? 0.045;
+  const maxRepoWaitMs = input.maxRepositionWaitMs ?? 12_000;
+
+  let { steadySinceMs, jitterTicks, needsReposition, autoScanPaused, failedScanCount } = input.state;
+  let rearmedFromPause = false;
+
+  const repositioned =
+    input.frameDelta >= repoFrameDelta || input.refDelta >= repoRefDelta;
+
+  // Even if auto-scan paused after earlier framing failures, repositioning the camera to a new
+  // view automatically unpauses and re-arms zero-tap calibration.
+  if (autoScanPaused) {
+    if (repositioned && !input.handPresent) {
+      autoScanPaused = false;
+      needsReposition = false;
+      failedScanCount = 0;
+      steadySinceMs = null;
+      jitterTicks = 0;
+      rearmedFromPause = true;
+    } else {
+      return {
+        nextState: {
+          steadySinceMs: null,
+          jitterTicks: 0,
+          needsReposition,
+          autoScanPaused: true,
+          failedScanCount,
+        },
+        progress: 0,
+        shouldTriggerScan: false,
+        rearmedFromPause: false,
+      };
+    }
+  }
+
+  if (input.handPresent) {
+    return {
+      nextState: {
+        steadySinceMs: null,
+        jitterTicks: 0,
+        needsReposition,
+        autoScanPaused,
+        failedScanCount,
+      },
+      progress: 0,
+      shouldTriggerScan: false,
+      rearmedFromPause,
+    };
+  }
+
+  if (needsReposition) {
+    const timedOut =
+      input.lastFailedAtMs > 0 && input.nowMs - input.lastFailedAtMs >= maxRepoWaitMs;
+    if (repositioned || timedOut) {
+      needsReposition = false;
+      steadySinceMs = null;
+      jitterTicks = 0;
+    } else {
+      return {
+        nextState: {
+          steadySinceMs: null,
+          jitterTicks: 0,
+          needsReposition: true,
+          autoScanPaused,
+          failedScanCount,
+        },
+        progress: 0,
+        shouldTriggerScan: false,
+        rearmedFromPause,
+      };
+    }
+  }
+
+  if (input.nowMs < input.cooldownUntilMs) {
+    return {
+      nextState: {
+        steadySinceMs: null,
+        jitterTicks: 0,
+        needsReposition,
+        autoScanPaused,
+        failedScanCount,
+      },
+      progress: 0,
+      shouldTriggerScan: false,
+      rearmedFromPause,
+    };
+  }
+
+  if (input.frameDelta <= stillThreshold) {
+    jitterTicks = 0;
+    if (steadySinceMs === null) {
+      steadySinceMs = input.nowMs;
+    }
+  } else if (
+    steadySinceMs !== null &&
+    input.frameDelta <= jitterGraceThreshold &&
+    jitterTicks < 1
+  ) {
+    // Allow 1 brief autofocus/exposure ripple tick without resetting the stillness bar to 0%
+    jitterTicks += 1;
+  } else {
+    steadySinceMs = null;
+    jitterTicks = 0;
+  }
+
+  if (steadySinceMs === null) {
+    return {
+      nextState: {
+        steadySinceMs: null,
+        jitterTicks,
+        needsReposition,
+        autoScanPaused,
+        failedScanCount,
+      },
+      progress: 0,
+      shouldTriggerScan: false,
+      rearmedFromPause,
+    };
+  }
+
+  const elapsed = Math.max(0, input.nowMs - steadySinceMs);
+  const progress = Math.min(1, elapsed / holdMs);
+  if (elapsed >= holdMs) {
+    return {
+      nextState: {
+        steadySinceMs: null,
+        jitterTicks: 0,
+        needsReposition,
+        autoScanPaused,
+        failedScanCount,
+      },
+      progress: 0,
+      shouldTriggerScan: true,
+      rearmedFromPause,
+    };
+  }
+
+  return {
+    nextState: {
+      steadySinceMs,
+      jitterTicks,
+      needsReposition,
+      autoScanPaused,
+      failedScanCount,
+    },
+    progress,
+    shouldTriggerScan: false,
+    rearmedFromPause,
+  };
+}
+
 export const FRESH_OBSERVATION_MAX_AGE_MS = 2000;
 
 /**

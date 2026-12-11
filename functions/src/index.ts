@@ -724,10 +724,10 @@ export function createVisionProxyHandler(deps: VisionProxyHandlerDeps = {}) {
       hasGridOverlay: payload.hasGridOverlay,
     });
     const fallbackOrientation = payload.expectedOrientation ?? 'white';
-    // Use minimal effort for calibration, and low effort for disambiguate/resync/calibrate_and_sync
-    // (medium caused Hydrogen to burn >4096 thinking tokens on resync and retry from scratch, taking 25-45s).
-    const reasoningEffort: 'minimal' | 'low' | 'medium' =
-      payload.mode === 'calibrate' ? 'minimal' : 'low';
+    // Use low effort across calibrate (accurate projective extrapolation of occluded far corners),
+    // disambiguate, resync, and calibrate_and_sync (medium caused Hydrogen to burn >4096 thinking
+    // tokens on resync and retry from scratch, taking 25-45s).
+    const reasoningEffort: 'low' = 'low';
 
     const deadlineMs = Date.now() + requestDeadlineBudgetMs;
     const remainingMs = () => Math.max(0, deadlineMs - Date.now());

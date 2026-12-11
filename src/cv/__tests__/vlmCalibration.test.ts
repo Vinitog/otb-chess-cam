@@ -783,6 +783,8 @@ describe('VLM Calibration & Sync Client', () => {
       hint: 'Board setup verified.',
       discrepancies: [],
       alreadyMoved: false,
+      matchKind: 'matched_current',
+      matchedMove: null,
     });
 
     // 2. Real session bug: two black pawns left out on d5 and e6 instead of d7 and e7
@@ -807,11 +809,95 @@ describe('VLM Calibration & Sync Client', () => {
     expect(resRot.status).toBe('mismatch');
     expect(resRot.hint).toMatch(/rotated 180 degrees/i);
 
-    // 5. If player already played 1. e4 before the setup check returned, treat setup as OK
+    // 5. If player already played 1. e4 (as White) before setup check returned, expose matched_legal_move
     const afterE4 = e4Move.fenAfter.split(' ')[0];
     const resMoved = evaluateStartBoardSetup(afterE4, STARTING_FEN, null);
     expect(resMoved.status).toBe('ok');
     expect(resMoved.alreadyMoved).toBe(true);
+    expect(resMoved.matchKind).toBe('matched_legal_move');
+    expect(resMoved.matchedMove?.uci).toBe('e2e4');
+
+    // 6. Playing Black with pending 1. e4: board showing 1. e4 reports matched_opponent_move,
+    //    board showing 1. e4 c6 reports matched_opponent_and_player_move (c7c6), and wrong 1. d4 flags mismatch
+    const resOppOnly = evaluateStartBoardSetup(afterE4, STARTING_FEN, e4Move);
+    expect(resOppOnly.status).toBe('ok');
+    expect(resOppOnly.alreadyMoved).toBe(true);
+    expect(resOppOnly.matchKind).toBe('matched_opponent_move');
+    expect(resOppOnly.matchedMove?.uci).toBe('e2e4');
+
+    const c6Move = resolveUciMove(e4Move.fenAfter, 'c7c6')!;
+    const afterE4C6 = c6Move.fenAfter.split(' ')[0];
+    const resCombo = evaluateStartBoardSetup(afterE4C6, STARTING_FEN, e4Move);
+    expect(resCombo.status).toBe('ok');
+    expect(resCombo.alreadyMoved).toBe(true);
+    expect(resCombo.matchKind).toBe('matched_opponent_and_player_move');
+    expect(resCombo.matchedMove?.uci).toBe('c7c6');
+
+    const d4Move = resolveUciMove(STARTING_FEN, 'd2d4')!;
+    const resWrongOpp = evaluateStartBoardSetup(d4Move.fenAfter.split(' ')[0], STARTING_FEN, e4Move);
+    expect(resWrongOpp.status).toBe('mismatch');
+  });
+
+  it('rescues a 1.5-square single-corner occlusion miss via projective edge-vector sweep', () => {
+    const { imageData, corners: trueCorners } = renderSyntheticChessboardFrame(STARTING_FEN, {
+      width: 320,
+      height: 320,
+    });
+
+    // Pull a8 inward along rank/file edges by ~1.5 squares (simulating occluded far-corner miss)
+    const spanX = trueCorners[1][0] - trueCorners[0][0];
+    const spanY = trueCorners[3][1] - trueCorners[0][1];
+    const badCorners: BoardCorners = [
+      [trueCorners[0][0] + (1.5 / 8) * spanX, trueCorners[0][1] + (0.4 / 8) * spanY],
+      [trueCorners[1][0], trueCorners[1][1]],
+      [trueCorners[2][0], trueCorners[2][1]],
+      [trueCorners[3][0], trueCorners[3][1]],
+    ];
+
+    const initialErr = computeMeanCornerShift(badCorners, trueCorners);
+    const refined = refineBoardCornersLocally(imageData, badCorners);
+    const finalErr = computeMeanCornerShift(refined.corners, trueCorners);
+
+    expect(refined.improved).toBe(true);
+    expect(refined.finalScore).toBeGreaterThan(0.55);
+    expect(finalErr).toBeLessThan(initialErr * 0.35);
+    expect(finalErr).toBeLessThan(0.015);
+  });
+
+  it('respects raised minFrameDiff after repeated unchanged verdicts to stop static-board spam', () => {
+    const baseInput = {
+      enabled: true,
+      cameraActive: true,
+      tabVisible: true,
+      isBusy: false,
+      isHandPresent: false,
+      phase: 'YOUR_TURN',
+      uncertainDurationMs: 2500,
+      nowMs: 20_000,
+      lastEscalatedAtMs: 10_000,
+      cooldownMs: 8_000,
+    };
+
+    // Minor lighting wobble (0.022) passes default 0.015 threshold, but is blocked once backoff raises minFrameDiff to 0.045
+    expect(
+      shouldAutoEscalateToVlm({ ...baseInput, frameDiffSinceLastEscalation: 0.022 }).shouldRun
+    ).toBe(true);
+    expect(
+      shouldAutoEscalateToVlm({
+        ...baseInput,
+        frameDiffSinceLastEscalation: 0.022,
+        minFrameDiff: 0.045,
+      })
+    ).toEqual({ shouldRun: false, reason: 'same_frame' });
+
+    // A genuine piece move (0.06) still escalates immediately even under backoff
+    expect(
+      shouldAutoEscalateToVlm({
+        ...baseInput,
+        frameDiffSinceLastEscalation: 0.06,
+        minFrameDiff: 0.045,
+      }).shouldRun
+    ).toBe(true);
   });
 
   it('verifies starting board setup locally with MobileNetV4 probs and escalates with diagnostic reason on mismatch or missing model', () => {

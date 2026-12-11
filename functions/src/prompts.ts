@@ -171,8 +171,8 @@ Rules:
 
   if (ctx.mode === 'disambiguate') {
     const splitDesc = ctx.hasBeforeAfterSplit
-      ? 'The image contains two clearly labeled panels of the cropped chessboard with the calibrated 8x8 blue square grid and rank/file labels (a-h, 1-8) overlaid: BEFORE (the reference frame) and AFTER (the current live camera frame). Compare BEFORE vs AFTER directly and read the exact blue grid cell containing each piece BASE.'
-      : 'The image shows the current live cropped chessboard with the calibrated 8x8 blue square grid and rank/file labels (a-h, 1-8) overlaid.';
+      ? 'The image contains two clearly labeled panels of the cropped chessboard with the calibrated 8x8 blue square grid, outer rank/file labels (a-h, 1-8), and per-square coordinate labels (a8..h1) stamped in the corner of every cell: BEFORE (the reference frame) and AFTER (the current live camera frame). Compare BEFORE vs AFTER directly and trace each piece down to its circular BASE on the flat board surface to read the exact labeled cell it stands on.'
+      : 'The image shows the current live cropped chessboard with the calibrated 8x8 blue square grid, outer rank/file labels (a-h, 1-8), and per-square coordinate labels (a8..h1) stamped in the corner of every cell.';
 
     const changedHint =
       ctx.changedSquaresHint && ctx.changedSquaresHint.length > 0

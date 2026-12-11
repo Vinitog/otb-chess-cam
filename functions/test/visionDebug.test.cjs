@@ -390,6 +390,7 @@ test('resync uses skeptical 2-pass audit with unpacked coordinates while calibra
     legalMoves: ['d6e7 (Be7)', 'b8d7 (Nbd7)'],
   });
   assert.equal(disambigPrompt.includes(samplePlacement), true);
+  assert.match(disambigPrompt, /per-square coordinate labels/i);
   assert.match(disambigPrompt, /ORIGIN CHECK/i);
   assert.match(disambigPrompt, /DESTINATION BASE CHECK/i);
   assert.match(disambigPrompt, /UNCHANGED CHECK/i);
