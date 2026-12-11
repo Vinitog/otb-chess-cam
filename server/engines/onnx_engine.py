@@ -15,12 +15,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import threading
 import time
 from typing import Any, Optional
 
 import numpy as np
 from PIL import Image
 
+from server.download_models import MODEL_CATALOG, sha256_file
 from server.engines.base import (
     BaseVisionEngine,
     EngineConfig,
@@ -62,6 +64,78 @@ DEFAULT_TFLITE_CANDIDATES = (
 IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
 IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 
+_CATALOG_SHA256_BY_FILENAME: dict[str, str] = {
+    art.filename: art.sha256 for art in MODEL_CATALOG.values() if art.sha256
+}
+
+# Process-wide caches keyed by (resolved_path_str, st_mtime_ns, st_size)
+# so /api/health and repeated engine creations do not re-hash or reload models from disk.
+_CACHE_LOCK = threading.Lock()
+_SHA256_CACHE: dict[tuple[str, int, int], str] = {}
+_ORT_SESSION_CACHE: dict[tuple[str, int, int], tuple[Any, str, list[str], list[str], list[Any], Any]] = {}
+
+
+def _file_cache_key(path: Path) -> Optional[tuple[str, int, int]]:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (str(path.resolve()), int(st.st_mtime_ns), int(st.st_size))
+
+
+def _verify_catalog_sha256(path: Path) -> Optional[str]:
+    """Return an error string if `path` is a known catalog model with a SHA-256 mismatch."""
+    expected = _CATALOG_SHA256_BY_FILENAME.get(path.name)
+    if not expected:
+        return None
+    cache_key = _file_cache_key(path)
+    if cache_key is None:
+        return f"Unable to stat model file {path.name}"
+
+    with _CACHE_LOCK:
+        actual = _SHA256_CACHE.get(cache_key)
+    if actual is None:
+        try:
+            actual = sha256_file(path)
+        except OSError as exc:
+            return f"Failed to hash model file {path.name}: {exc}"
+        with _CACHE_LOCK:
+            _SHA256_CACHE[cache_key] = actual
+
+    if actual != expected:
+        return (
+            f"SHA-256 verification failed for catalog model {path.name}: "
+            f"expected {expected[:12]}..., got {actual[:12]}..."
+        )
+    return None
+
+
+def _discover_model_in_dir(models_dir: Path) -> Optional[Path]:
+    if not models_dir.is_dir():
+        return None
+
+    # Prefer ONNX models first when onnxruntime is installed
+    if ort is not None:
+        for filename in DEFAULT_ONNX_CANDIDATES:
+            candidate = models_dir / filename
+            if candidate.is_file():
+                return candidate
+        for candidate in sorted(models_dir.glob("*.onnx")):
+            if candidate.is_file():
+                return candidate
+
+    # Fall back to LiteRT .tflite models if ai-edge-litert is installed
+    if LiteRTInterpreter is not None:
+        for filename in DEFAULT_TFLITE_CANDIDATES:
+            candidate = models_dir / filename
+            if candidate.is_file():
+                return candidate
+        for candidate in sorted(models_dir.glob("*.tflite")):
+            if candidate.is_file():
+                return candidate
+
+    return None
+
 
 @dataclass
 class ONNXModelSpec:
@@ -79,7 +153,8 @@ class ONNXModelSpec:
 
 
 def _softmax(logits: np.ndarray, axis: int = -1) -> np.ndarray:
-    shifted = logits - np.max(logits, axis=axis, keepdims=True)
+    clean = np.nan_to_num(logits, nan=0.0, posinf=50.0, neginf=-50.0)
+    shifted = clean - np.max(clean, axis=axis, keepdims=True)
     exp = np.exp(shifted)
     return exp / np.maximum(np.sum(exp, axis=axis, keepdims=True), 1e-12)
 
@@ -126,6 +201,7 @@ class ONNXSquareQueryEngine(BaseVisionEngine):
         self._backend: str = "none"  # "onnxruntime" | "litert" | "none"
         self._session: Optional[Any] = None
         self._litert_interpreter: Optional[Any] = None
+        self._litert_lock = threading.Lock()
         self._input_name: Optional[str] = None
         self._output_names: list[str] = []
         self._providers: list[str] = []
@@ -137,30 +213,7 @@ class ONNXSquareQueryEngine(BaseVisionEngine):
     def _discover_model_path(self) -> Optional[Path]:
         if self._explicit_model_path is not None:
             return self._explicit_model_path if self._explicit_model_path.is_file() else None
-        if not self.models_dir.is_dir():
-            return None
-
-        # Prefer ONNX models first when onnxruntime is installed
-        if ort is not None:
-            for filename in DEFAULT_ONNX_CANDIDATES:
-                candidate = self.models_dir / filename
-                if candidate.is_file():
-                    return candidate
-            for candidate in sorted(self.models_dir.glob("*.onnx")):
-                if candidate.is_file():
-                    return candidate
-
-        # Fall back to LiteRT .tflite models if ai-edge-litert is installed
-        if LiteRTInterpreter is not None:
-            for filename in DEFAULT_TFLITE_CANDIDATES:
-                candidate = self.models_dir / filename
-                if candidate.is_file():
-                    return candidate
-            for candidate in sorted(self.models_dir.glob("*.tflite")):
-                if candidate.is_file():
-                    return candidate
-
-        return None
+        return _discover_model_in_dir(self.models_dir)
 
     def _try_load_model(self) -> None:
         self._session = None
@@ -182,6 +235,11 @@ class ONNXSquareQueryEngine(BaseVisionEngine):
                 )
             return
 
+        sha_err = _verify_catalog_sha256(self._resolved_model_path)
+        if sha_err is not None:
+            self._load_error = sha_err
+            return
+
         suffix = self._resolved_model_path.suffix.lower()
         if suffix == ".onnx":
             self._load_onnx(self._resolved_model_path)
@@ -194,21 +252,52 @@ class ONNXSquareQueryEngine(BaseVisionEngine):
         if ort is None:
             self._load_error = "onnxruntime is not installed. Run: pip install onnxruntime"
             return
+        cache_key = _file_cache_key(path)
+        if cache_key is not None:
+            with _CACHE_LOCK:
+                cached = _ORT_SESSION_CACHE.get(cache_key)
+            if cached is not None:
+                sess, in_name, out_names, providers, in_shape, in_type = cached
+                self._session = sess
+                self._input_name = in_name
+                self._output_names = list(out_names)
+                self._providers = list(providers)
+                self._infer_spec_from_shape(in_shape, in_type)
+                self._backend = "onnxruntime"
+                return
+
         try:
             self._providers = _select_ort_providers()
             sess_opts = ort.SessionOptions()
             sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
-            self._session = ort.InferenceSession(
+            session = ort.InferenceSession(
                 str(path),
                 sess_options=sess_opts,
                 providers=self._providers,
             )
-            inputs = self._session.get_inputs()
-            outputs = self._session.get_outputs()
-            self._input_name = inputs[0].name
-            self._output_names = [o.name for o in outputs]
-            self._infer_spec_from_shape(inputs[0].shape, inputs[0].type)
+            inputs = session.get_inputs()
+            outputs = session.get_outputs()
+            in_name = inputs[0].name
+            out_names = [o.name for o in outputs]
+            in_shape = list(inputs[0].shape)
+            in_type = inputs[0].type
+
+            self._session = session
+            self._input_name = in_name
+            self._output_names = out_names
+            self._infer_spec_from_shape(in_shape, in_type)
             self._backend = "onnxruntime"
+
+            if cache_key is not None:
+                with _CACHE_LOCK:
+                    _ORT_SESSION_CACHE[cache_key] = (
+                        session,
+                        in_name,
+                        list(out_names),
+                        list(self._providers),
+                        in_shape,
+                        in_type,
+                    )
         except Exception as exc:
             self._session = None
             self._load_error = f"Failed to load ONNX model {path.name}: {exc}"
@@ -260,6 +349,102 @@ class ONNXSquareQueryEngine(BaseVisionEngine):
     @property
     def is_loaded(self) -> bool:
         return self._session is not None or self._litert_interpreter is not None
+
+    @classmethod
+    def probe_status(cls, models_dir: Optional[str | Path] = None) -> EngineStatus:
+        """Inspect weights & runtime availability without instantiating/disposing heavy ML sessions."""
+        target_dir = Path(models_dir) if models_dir else DEFAULT_MODELS_DIR
+        resolved = _discover_model_in_dir(target_dir)
+
+        if resolved is None:
+            if ort is None and LiteRTInterpreter is None:
+                runtime_str = "missing-onnxruntime"
+                msg = (
+                    "Neither onnxruntime nor ai-edge-litert is installed. "
+                    "Install with `pip install onnxruntime`."
+                )
+            else:
+                runtime_str = (
+                    f"onnxruntime-{ort.__version__}" if ort is not None else "ai-edge-litert"
+                )
+                msg = (
+                    f"No .onnx (or .tflite) model weights found in {target_dir}. "
+                    "Run `python server/download_models.py --model chessq-lite` to download weights."
+                )
+            return EngineStatus(
+                engine_id=cls.engine_id,
+                name=cls.name,
+                description=cls.description,
+                ready=False,
+                model_loaded=False,
+                requires_weights=True,
+                runtime=runtime_str,
+                details={
+                    "backend": "none",
+                    "modelsDir": str(target_dir),
+                    "modelPath": None,
+                    "providers": _select_ort_providers() if ort is not None else [],
+                    "classOrder": list(PIECE_CLASSES),
+                    "message": msg,
+                },
+            )
+
+        suffix = resolved.suffix.lower()
+        backend = "onnxruntime" if suffix == ".onnx" else ("litert" if suffix == ".tflite" else "none")
+        runtime_str = (
+            f"onnxruntime-{ort.__version__}"
+            if backend == "onnxruntime" and ort is not None
+            else ("ai-edge-litert" if backend == "litert" else "missing-onnxruntime")
+        )
+        providers = _select_ort_providers() if backend == "onnxruntime" else (["LiteRTCPU"] if backend == "litert" else [])
+
+        sha_err = _verify_catalog_sha256(resolved)
+        if sha_err is not None:
+            return EngineStatus(
+                engine_id=cls.engine_id,
+                name=cls.name,
+                description=cls.description,
+                ready=False,
+                model_loaded=False,
+                requires_weights=True,
+                runtime=runtime_str,
+                details={
+                    "backend": "none",
+                    "modelsDir": str(target_dir),
+                    "modelPath": str(resolved),
+                    "providers": providers,
+                    "classOrder": list(PIECE_CLASSES),
+                    "message": sha_err,
+                },
+            )
+
+        cache_key = _file_cache_key(resolved)
+        cached_loaded = False
+        if backend == "onnxruntime" and cache_key is not None:
+            with _CACHE_LOCK:
+                cached_loaded = cache_key in _ORT_SESSION_CACHE
+
+        return EngineStatus(
+            engine_id=cls.engine_id,
+            name=cls.name,
+            description=cls.description,
+            ready=backend in ("onnxruntime", "litert"),
+            model_loaded=cached_loaded,
+            requires_weights=True,
+            runtime=runtime_str,
+            details={
+                "backend": backend,
+                "modelsDir": str(target_dir),
+                "modelPath": str(resolved),
+                "providers": providers,
+                "classOrder": list(PIECE_CLASSES),
+                "message": (
+                    f"Model cached ({resolved.name}) via {backend}."
+                    if cached_loaded
+                    else f"Model weights ready ({resolved.name}) via {backend} (loads on session start)."
+                ),
+            },
+        )
 
     def get_status(self) -> EngineStatus:
         if self._backend == "litert":
@@ -339,7 +524,12 @@ class ONNXSquareQueryEngine(BaseVisionEngine):
         confidence = 0.0
 
         for out in raw_outputs:
-            arr = np.asarray(out, dtype=np.float32)
+            arr = np.nan_to_num(
+                np.asarray(out, dtype=np.float32),
+                nan=0.0,
+                posinf=50.0,
+                neginf=-50.0,
+            )
             squeezed = np.squeeze(arr, axis=0) if arr.ndim >= 3 and arr.shape[0] == 1 else arr
 
             # Piece logits or calibrated probabilities: (64, 13) or (8, 8, 13) -> len 832
@@ -358,9 +548,10 @@ class ONNXSquareQueryEngine(BaseVisionEngine):
                     if len(perm) == 13:
                         prob_mat = prob_mat[:, perm]
 
+                prob_mat = np.nan_to_num(prob_mat, nan=0.0, posinf=1.0, neginf=0.0)
                 prob_mat = prob_mat / np.maximum(np.sum(prob_mat, axis=1, keepdims=True), 1e-12)
                 probs_64x13 = prob_mat.tolist()
-                confidence = float(np.mean(np.max(prob_mat, axis=1)))
+                confidence = float(np.clip(np.mean(np.max(prob_mat, axis=1)), 0.0, 1.0))
 
             # Direct 4x2 outer corners output
             elif squeezed.shape == (4, 2):
@@ -409,11 +600,12 @@ class ONNXSquareQueryEngine(BaseVisionEngine):
             return list(self._session.run(self._output_names, {self._input_name: tensor}))
 
         if self._backend == "litert" and self._litert_interpreter is not None:
-            in_details = self._litert_interpreter.get_input_details()
-            out_details = self._litert_interpreter.get_output_details()
-            self._litert_interpreter.set_tensor(in_details[0]["index"], tensor)
-            self._litert_interpreter.invoke()
-            return [self._litert_interpreter.get_tensor(od["index"]) for od in out_details]
+            with self._litert_lock:
+                in_details = self._litert_interpreter.get_input_details()
+                out_details = self._litert_interpreter.get_output_details()
+                self._litert_interpreter.set_tensor(in_details[0]["index"], tensor)
+                self._litert_interpreter.invoke()
+                return [self._litert_interpreter.get_tensor(od["index"]).copy() for od in out_details]
 
         return []
 
@@ -427,7 +619,8 @@ class ONNXSquareQueryEngine(BaseVisionEngine):
         h, w = frame_rgb.shape[:2]
 
         corners_px, norm_corners, used_fallback = resolve_corners_px(self.config.corners, w, h)
-        if self.spec.warp_before_inference and not used_fallback:
+        warped_input = self.spec.warp_before_inference and not used_fallback
+        if warped_input:
             model_input_rgb = warp_board_perspective(
                 frame_rgb,
                 corners_px,
@@ -458,7 +651,22 @@ class ONNXSquareQueryEngine(BaseVisionEngine):
         raw_outputs = self._run_inference(tensor)
         probs, model_corners, confidence = self._postprocess_outputs(raw_outputs)
 
-        detected_corners = model_corners or (None if used_fallback else norm_corners)
+        # When inference ran on the unwarped frame from Black's perspective, rotate
+        # square predictions and model-detected corners 180° into canonical a8..h1 order.
+        if not warped_input and self.config.orientation == "black":
+            if probs is not None:
+                probs = probs[::-1]
+            if model_corners is not None and len(model_corners) == 4:
+                c0, c1, c2, c3 = model_corners
+                model_corners = [c2, c3, c0, c1]
+
+        # When the input was pre-warped to 512x512, model_corners live in warped crop space,
+        # NOT full-frame coordinates — preserve the full-frame norm_corners instead.
+        if warped_input:
+            detected_corners = norm_corners
+        else:
+            detected_corners = model_corners or (None if used_fallback else norm_corners)
+
         if is_hand_present:
             confidence = min(confidence, 0.20)
 
@@ -490,3 +698,4 @@ class ONNXSquareQueryEngine(BaseVisionEngine):
     def dispose(self) -> None:
         self._session = None
         self._litert_interpreter = None
+        self._prev_motion_gray = None

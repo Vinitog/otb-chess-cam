@@ -6,8 +6,9 @@ dist/
 .vite/
 *.tsbuildinfo
 
-# Generated LiteRT WASM assets (copied from node_modules/@litertjs/core via postinstall)
+# Generated LiteRT & ONNX Runtime Web WASM assets (copied via postinstall)
 public/litert/
+public/ort/
 
 # Optional Python CV server
 server/.venv/

@@ -97,8 +97,8 @@ export class SoundEffects {
       return ctx
         .resume()
         .then(() => {
-          this.unlocked = ctx.state === 'running' || true;
-          return true;
+          this.unlocked = ctx.state === 'running';
+          return this.unlocked;
         })
         .catch(() => false);
     }

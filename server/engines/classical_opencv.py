@@ -92,7 +92,12 @@ def _solve_pil_perspective_coeffs(src_pts: np.ndarray, dst_pts: np.ndarray) -> t
         rhs.append(ys)
     a = np.asarray(matrix, dtype=np.float64)
     b = np.asarray(rhs, dtype=np.float64)
-    coeffs = np.linalg.solve(a, b)
+    try:
+        coeffs = np.linalg.solve(a, b)
+    except np.linalg.LinAlgError as exc:
+        raise ValueError(f"Degenerate or collinear perspective corners: {exc}") from exc
+    if not np.all(np.isfinite(coeffs)):
+        raise ValueError("Perspective transform produced non-finite coefficients")
     return tuple(float(c) for c in coeffs)
 
 
@@ -298,13 +303,33 @@ class ClassicalOpenCVEngine(BaseVisionEngine):
         self._ref_features: Optional[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = None
         self._prev_motion_gray: Optional[np.ndarray] = None
         self._cached_auto_corners: Optional[list[list[float]]] = None
+        self._cached_auto_corner_conf: float = 0.70
+
+    def configure(self, config: EngineConfig) -> None:
+        corners_changed = config.corners != self.config.corners
+        orientation_changed = config.orientation != self.config.orientation
+        super().configure(config)
+        if corners_changed or orientation_changed:
+            self._ref_features = None
+            self._prev_motion_gray = None
+        if corners_changed or not config.auto_detect_corners:
+            self._cached_auto_corners = None
 
     def reset_reference(self) -> None:
         self._ref_features = None
 
     def set_reference_frame(self, frame_rgb: np.ndarray) -> None:
         h, w = frame_rgb.shape[:2]
-        corners_px, _, _ = resolve_corners_px(self.config.corners, w, h)
+        active_corners = self.config.corners
+        if active_corners is None and self.config.auto_detect_corners:
+            if self._cached_auto_corners is None:
+                det, det_conf, _ = self.detect_corners(frame_rgb)
+                if det is not None:
+                    self._cached_auto_corners = det
+                    self._cached_auto_corner_conf = det_conf
+            active_corners = self._cached_auto_corners
+
+        corners_px, _, _ = resolve_corners_px(active_corners, w, h)
         warped = warp_board_perspective(
             frame_rgb,
             corners_px,
@@ -313,6 +338,7 @@ class ClassicalOpenCVEngine(BaseVisionEngine):
             use_cv2=self._use_cv2,
         )
         self._ref_features = _rgb_to_lab_and_grad(warped, use_cv2=self._use_cv2)
+        self._prev_motion_gray = None
 
     def get_status(self) -> EngineStatus:
         return EngineStatus(
@@ -327,6 +353,24 @@ class ClassicalOpenCVEngine(BaseVisionEngine):
                 "warpSize": WARP_SIZE,
                 "opencvActive": self._use_cv2,
                 "hasReferenceFrame": self._ref_features is not None,
+            },
+        )
+
+    @classmethod
+    def probe_status(cls) -> EngineStatus:
+        opencv_active = cv2 is not None
+        return EngineStatus(
+            engine_id=cls.engine_id,
+            name=cls.name,
+            description=cls.description,
+            ready=True,
+            model_loaded=True,
+            requires_weights=False,
+            runtime=f"opencv-{cv2.__version__}" if opencv_active and cv2 is not None else "numpy+pillow-fallback",
+            details={
+                "warpSize": WARP_SIZE,
+                "opencvActive": opencv_active,
+                "hasReferenceFrame": False,
             },
         )
 
@@ -609,16 +653,15 @@ class ClassicalOpenCVEngine(BaseVisionEngine):
         corner_conf = 0.95
 
         if active_corners is None and self.config.auto_detect_corners:
-            det, det_conf, _ = self.detect_corners(frame_rgb)
-            if det is not None:
-                self._cached_auto_corners = det
-                active_corners = det
-                detected_corners = det
-                corner_conf = det_conf
-            elif self._cached_auto_corners is not None:
+            if self._cached_auto_corners is None:
+                det, det_conf, _ = self.detect_corners(frame_rgb)
+                if det is not None:
+                    self._cached_auto_corners = det
+                    self._cached_auto_corner_conf = det_conf
+            if self._cached_auto_corners is not None:
                 active_corners = self._cached_auto_corners
                 detected_corners = self._cached_auto_corners
-                corner_conf = 0.70
+                corner_conf = self._cached_auto_corner_conf
 
         corners_px, norm_corners, used_fallback = resolve_corners_px(active_corners, w, h)
         if detected_corners is None and not used_fallback:
@@ -635,18 +678,19 @@ class ClassicalOpenCVEngine(BaseVisionEngine):
         curr_features = _rgb_to_lab_and_grad(warped, use_cv2=self._use_cv2)
 
         if self._ref_features is None:
-            # First frame establishes baseline reference
-            self._ref_features = curr_features
+            # Compute motion BEFORE establishing baseline so moving/hand-occluded frames
+            # never poison the reference baseline.
+            motion_score, is_hand_present = self._compute_motion_and_hand(
+                warped, None, None, None
+            )
             diff_scores = [0.0] * 64
-            curr_l_norm = curr_features[0]
-            ref_l = curr_features[0]
+            if not is_hand_present and motion_score < self.config.motion_threshold:
+                self._ref_features = curr_features
         else:
             diff_scores, curr_l_norm = self._compute_square_diffs(curr_features, self._ref_features)
-            ref_l = self._ref_features[0]
-
-        motion_score, is_hand_present = self._compute_motion_and_hand(
-            warped, diff_scores, curr_l_norm, ref_l
-        )
+            motion_score, is_hand_present = self._compute_motion_and_hand(
+                warped, diff_scores, curr_l_norm, self._ref_features[0]
+            )
 
         # Compute overall observation confidence
         if used_fallback:

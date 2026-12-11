@@ -7,7 +7,9 @@ import {
   type VisionFrameContext,
 } from '../../types/index.ts';
 import {
+  CHESSCAM_MODEL_V5_URL,
   ClassicalDiffEngine,
+  DEFAULT_REMOTE_WS_URL,
   HybridVisionEngine,
   NeuralWasmEngine,
   RemotePythonEngine,
@@ -18,6 +20,7 @@ import {
   applyHomography,
   checkServerHealth,
   computeHomography,
+  computePerspectiveBleedDir,
   createVisionEngine,
   deriveHttpBaseUrl,
   deriveWsUrl,
@@ -28,6 +31,7 @@ import {
   inferOrientationFromCorners,
   inferUprightPanelOrientation,
   invertHomography,
+  isConvexQuad,
   parseFenToClasses,
   parseModelOutputs,
   parseRemoteObservation,
@@ -39,6 +43,7 @@ import {
   type NeuralInferenceRunner,
   type WebSocketLike,
 } from '../index.ts';
+import { LiteRtWasmRunner, verifyModelBytes } from '../neuralWasmEngine.ts';
 
 /* ============================================================================
  * Synthetic Image Helpers (pure RGBA buffers, zero DOM dependencies)
@@ -429,9 +434,18 @@ describe('ClassicalDiffEngine', () => {
     await engine.init();
 
     const refImg = renderSyntheticBoardImage({ fen: STARTING_FEN, boardMargin: 0.1 });
-    const refObs = await engine.processFrameLike(
+    // Frame 1 ('initial') must NOT snapshot reference prematurely (C9 guard)
+    const initialObs = await engine.processFrameLike(
       refImg,
       makeCtx({ timestamp: 1000, captureReference: true })
+    );
+    expect(initialObs.diffScores).toBeNull();
+    expect(engine.hasReferenceFrame()).toBe(false);
+
+    // Frame 2 (confirmed still) captures clean reference baseline
+    const refObs = await engine.processFrameLike(
+      refImg,
+      makeCtx({ timestamp: 1100, captureReference: true })
     );
     expect(refObs.engineId).toBe('classical-diff');
     expect(refObs.diffScores).toHaveLength(64);
@@ -491,6 +505,10 @@ describe('ClassicalDiffEngine', () => {
       refImg,
       makeCtx({ timestamp: 1000, fen: preCastleFen, captureReference: true })
     );
+    await engine.processFrameLike(
+      refImg,
+      makeCtx({ timestamp: 1100, fen: preCastleFen })
+    );
 
     const castleImg = renderSyntheticBoardImage({ fen: postCastleFen, boardMargin: 0.1 });
     const obs = await engine.processFrameLike(
@@ -511,6 +529,76 @@ describe('ClassicalDiffEngine', () => {
     const evalRes = tracker.evaluateFrame(obs);
     expect(evalRes.kind).toBe('MOVE_CANDIDATE');
     expect(evalRes.bestCandidate?.move.uci).toBe('e1g1');
+  });
+
+  it('exposes rawGlobalDrift and triggers bumpPenalty when >16 squares shift (C7 noise-floor fix)', async () => {
+    const engine = new ClassicalDiffEngine({
+      corners: boardCorners,
+      wakeOnMotion: { handMotionThreshold: 0.99, handAreaThreshold: 0.99, motionThreshold: 0.99 },
+    });
+    await engine.init();
+
+    const refImg = renderSyntheticBoardImage({ fen: STARTING_FEN, boardMargin: 0.1 });
+    engine.setReferenceFrameLike(refImg, STARTING_FEN);
+
+    // Simulate camera bump: board shifted inside frame (margin 0.1 -> 0.16) so nearly all 64 squares misalign
+    const bumpedImg = renderSyntheticBoardImage({ fen: STARTING_FEN, boardMargin: 0.16 });
+    const obs = await engine.processFrameLike(bumpedImg, makeCtx({ timestamp: 1200 }));
+
+    expect(obs.diffScores).toHaveLength(64);
+    expect(obs.rawGlobalDrift).toBeDefined();
+    expect(obs.rawGlobalDrift!).toBeGreaterThan(0.2);
+
+    // With capped 38th-percentile noise floor, >15 squares MUST light up (old 75th-pct bug capped at 15)
+    const activeSquares = obs.diffScores!.filter((s) => s >= 0.35).length;
+    expect(activeSquares).toBeGreaterThan(15);
+    expect(obs.confidence).toBeLessThan(0.5);
+  });
+
+  it('invalidates reference on ctx.corners shift and never snapshots while moving or hand-occluded (C9)', async () => {
+    const engine = new ClassicalDiffEngine({ corners: boardCorners });
+    await engine.init();
+
+    const refImg = renderSyntheticBoardImage({ fen: STARTING_FEN, boardMargin: 0.1 });
+    const handImg = renderSyntheticBoardImage({
+      fen: STARTING_FEN,
+      boardMargin: 0.1,
+      handRect: { x0: 0.2, y0: 0.2, x1: 0.85, y1: 0.85 },
+    });
+
+    // Seed baseline explicitly, then shift corners in ctx -> must invalidate referenceFeatures
+    engine.setReferenceFrameLike(refImg, STARTING_FEN);
+    expect(engine.hasReferenceFrame()).toBe(true);
+
+    const shiftedCorners: BoardCorners = [
+      [0.12, 0.12],
+      [0.92, 0.12],
+      [0.92, 0.92],
+      [0.12, 0.92],
+    ];
+    // First frame with shifted corners is 'initial' or moving -> reference must be invalidated, not falsely diffed
+    const shiftObs = await engine.processFrameLike(
+      refImg,
+      makeCtx({ timestamp: 1000, corners: shiftedCorners })
+    );
+    expect(shiftObs.diffScores).toBeNull();
+    expect(engine.hasReferenceFrame()).toBe(false);
+
+    // Hand appears before settling -> must NOT snapshot reference
+    const handObs = await engine.processFrameLike(
+      handImg,
+      makeCtx({ timestamp: 1100, corners: shiftedCorners, captureReference: true })
+    );
+    expect(handObs.isHandPresent).toBe(true);
+    expect(engine.hasReferenceFrame()).toBe(false);
+
+    // Hand hovers motionless on next frame -> WakeOnMotion keeps isHandPresent=true, still NO snapshot
+    const hoverObs = await engine.processFrameLike(
+      handImg,
+      makeCtx({ timestamp: 1185, corners: shiftedCorners, captureReference: true })
+    );
+    expect(hoverObs.isHandPresent).toBe(true);
+    expect(engine.hasReferenceFrame()).toBe(false);
   });
 
   it('estimates board corners on a synthetic framed board', () => {
@@ -1257,3 +1345,501 @@ describe('RemotePythonEngine', () => {
     await hybrid.dispose();
   });
 });
+
+/* ============================================================================
+ * 7. Adversarial Review Hardening Regression Tests
+ * ========================================================================== */
+
+describe('Adversarial Review Hardening (CV, Homography, Neural, Hybrid, Remote)', () => {
+  it('WakeOnMotionGate keeps isHandPresent=true while a hand hovers motionless across multiple frames (C9)', () => {
+    const gate = new WakeOnMotionGate({ settleMs: 400, heartbeatMs: 5000 });
+    const clean = renderSyntheticBoardImage({ fen: STARTING_FEN });
+    const withHand = renderSyntheticBoardImage({
+      fen: STARTING_FEN,
+      handRect: { x0: 0.25, y0: 0.25, x1: 0.9, y1: 0.85 },
+    });
+    const afterE4 = renderSyntheticBoardImage({
+      fen: 'rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1',
+    });
+
+    gate.evaluate(clean, 1000);
+    const enter = gate.evaluate(withHand, 1200);
+    expect(enter.isHandPresent).toBe(true);
+
+    // Identical motionless hovering frames 85ms apart MUST stay flagged as isHandPresent!
+    for (let t = 1285; t <= 1625; t += 85) {
+      const hover = gate.evaluate(withHand, t);
+      expect(hover.isHandPresent).toBe(true);
+      expect(hover.shouldRunInference).toBe(false);
+    }
+
+    // Hand leaves with e2e4 played -> exit transition still moving, then settles cleanly
+    const exit = gate.evaluate(afterE4, 1750);
+    expect(exit.isMoving).toBe(true);
+    expect(exit.isHandPresent).toBe(false);
+
+    const still1 = gate.evaluate(afterE4, 1850);
+    expect(still1.isMoving).toBe(false);
+    expect(still1.isHandPresent).toBe(false);
+    const wake = gate.evaluate(afterE4, 2300);
+    expect(wake.shouldRunInference).toBe(true);
+    expect(wake.reason).toBe('settled_after_motion');
+  });
+
+  it('enforces CW winding, cheirality, pixel-space bleed dir, and safe warpBoardGrid guard (M8, C2, M9)', () => {
+    const cwCorners: BoardCorners = [
+      [0.15, 0.15],
+      [0.85, 0.15],
+      [0.85, 0.85],
+      [0.15, 0.85],
+    ];
+    const ccwMirrored: BoardCorners = [
+      [0.85, 0.15],
+      [0.15, 0.15],
+      [0.15, 0.85],
+      [0.85, 0.85],
+    ];
+    expect(isConvexQuad(cwCorners, 0.01, true)).toBe(true);
+    expect(isConvexQuad(ccwMirrored, 0.01, false)).toBe(true);
+    expect(isConvexQuad(ccwMirrored, 0.01, true)).toBe(false);
+
+    // fitBoardFromSquareCenters must reject mirrored/CCW square centers
+    const Hmirrored = computeHomography(
+      [
+        [0, 0],
+        [8, 0],
+        [8, 8],
+        [0, 8],
+      ],
+      ccwMirrored
+    );
+    const mirroredPos = new Float32Array(64 * 3);
+    for (let i = 0; i < 64; i++) {
+      const [x, y] = applyHomography(Hmirrored, [(i & 7) + 0.5, (i >> 3) + 0.5]);
+      mirroredPos[i * 3] = x;
+      mirroredPos[i * 3 + 1] = y;
+      mirroredPos[i * 3 + 2] = 0.08;
+    }
+    const mirroredFit = fitBoardFromSquareCenters(mirroredPos);
+    expect(mirroredFit.valid).toBe(false);
+    expect(mirroredFit.corners).toBeNull();
+
+    // warpBoardGrid must never throw on collinear/degenerate/NaN corners
+    const solid = makeSolidImage(64, 64, 100, 120, 140);
+    const degenerateCollinear: BoardCorners = [
+      [0.2, 0.2],
+      [0.4, 0.4],
+      [0.6, 0.6],
+      [0.8, 0.8],
+    ];
+    const warpedDeg = warpBoardGrid(solid, degenerateCollinear, 64);
+    expect(warpedDeg.width).toBe(64);
+    expect(warpedDeg.data.every((v) => v === 0)).toBe(true);
+
+    const nanCorners: BoardCorners = [
+      [Number.NaN, 0.1],
+      [0.9, 0.1],
+      [0.9, 0.9],
+      [0.1, 0.9],
+    ];
+    expect(() => warpBoardGrid(solid, nanCorners, 64)).not.toThrow();
+
+    // M9: Pixel-coordinate foreshortening on an aspect-stretched portrait frame (400x800)
+    // Top edge (a8->h8) is rotated obliquely so its true pixel length differs from normalized length
+    const obliquePortrait: BoardCorners = [
+      [0.25, 0.2], // a8
+      [0.75, 0.2], // h8 (dx=0.5 -> 200px)
+      [0.72, 0.72], // h1
+      [0.22, 0.58], // a1 (rank1 dx=0.5, dy=0.14 -> norm len ~0.519 vs 0.500 = 3.7%, pixel len ~229px vs 200px = 12.7%; let's exaggerate dy=0.22)
+    ];
+    const strongerOblique: BoardCorners = [
+      [0.25, 0.2], // a8
+      [0.75, 0.2], // h8: norm=0.5, px=200
+      [0.75, 0.85], // h1
+      [0.25, 0.6], // a1: rank1 dx=0.5, dy=0.25 -> norm=0.559 (ratio 10.5% < 15%), px=(200,200)=282.8 (ratio 29.3% >= 15%!)
+    ];
+    expect(computePerspectiveBleedDir(strongerOblique, 0.15, 1, 1)?.[1] ?? 0).toBe(0);
+    expect(computePerspectiveBleedDir(strongerOblique, 0.15, 400, 800)?.[1]).toBe(-1);
+    expect(obliquePortrait).toHaveLength(4);
+  });
+
+  it('verifies TFL3 header and SHA-256 integrity for LiteRT models (H6)', async () => {
+    const validCustom = new Uint8Array(2048);
+    validCustom[4] = 0x54; // 'T'
+    validCustom[5] = 0x46; // 'F'
+    validCustom[6] = 0x4c; // 'L'
+    validCustom[7] = 0x33; // '3'
+
+    // Custom URL passes header + size validation
+    await expect(
+      verifyModelBytes(validCustom, 'https://example.com/custom.tflite')
+    ).resolves.toBeUndefined();
+
+    // Truncated payload rejected
+    await expect(
+      verifyModelBytes(validCustom.subarray(0, 512), 'https://example.com/custom.tflite')
+    ).rejects.toThrow(/too small/i);
+
+    // Missing 'TFL3' header rejected
+    const badHeader = new Uint8Array(2048);
+    await expect(
+      verifyModelBytes(badHeader, 'https://example.com/custom.tflite')
+    ).rejects.toThrow(/TFL3/i);
+
+    // Default pinned URL strictly rejects SHA-256 mismatch
+    await expect(verifyModelBytes(validCustom, CHESSCAM_MODEL_V5_URL)).rejects.toThrow(/SHA-256/i);
+  });
+
+  it('serializes concurrent LiteRtWasmRunner.run() calls, defers dispose() during in-flight run, and handles NeuralWasmEngine mid-init disposal (H7)', async () => {
+    // 1. Mid-init disposal on NeuralWasmEngine
+    let resolveInit!: (v: { threaded: boolean }) => void;
+    const disposeSpy = vi.fn();
+    const slowRunner: NeuralInferenceRunner = {
+      init: () =>
+        new Promise((resolve) => {
+          resolveInit = resolve;
+        }),
+      run: async () => [],
+      dispose: disposeSpy,
+    };
+    const eng = new NeuralWasmEngine({ runner: slowRunner });
+    const initPromise = eng.init();
+    await eng.dispose();
+    resolveInit({ threaded: true });
+    await initPromise;
+    expect(eng.isReady()).toBe(false);
+    expect(disposeSpy).toHaveBeenCalled();
+
+    // 2. LiteRtWasmRunner concurrency mutex + deferred model.delete() during in-flight run
+    const runner = new LiteRtWasmRunner('https://example.com/custom.tflite', '/litert/2.6.0/');
+    let activeRuns = 0;
+    let maxConcurrentRuns = 0;
+    let deletedAtRun = -1;
+    let finishFirstRun!: () => void;
+    let runCounter = 0;
+
+    const fakeCompiledModel = {
+      deleted: false,
+      run: vi.fn(async () => {
+        const myRun = ++runCounter;
+        activeRuns++;
+        maxConcurrentRuns = Math.max(maxConcurrentRuns, activeRuns);
+        if (myRun === 1) {
+          await new Promise<void>((r) => {
+            finishFirstRun = r;
+          });
+        }
+        activeRuns--;
+        return [
+          {
+            toTypedArray: () => new Float32Array(832).fill(1 / 13),
+            delete: vi.fn(),
+          },
+        ];
+      }),
+      delete: vi.fn(function (this: { deleted: boolean }) {
+        this.deleted = true;
+        deletedAtRun = activeRuns;
+      }),
+    };
+
+    // Inject fake compiledModel & litertModule for deterministic mutex/disposal verification
+    const internal = runner as unknown as {
+      compiledModel: unknown;
+      litertModule: unknown;
+    };
+    internal.compiledModel = fakeCompiledModel;
+    internal.litertModule = {
+      Tensor: class FakeTensor {
+        delete = vi.fn();
+      },
+    };
+
+    const dummyInput = new Uint8Array(320 * 320 * 4);
+    const p1 = runner.run(dummyInput);
+    const p2 = runner.run(dummyInput);
+
+    // Let p1 enter model.run(), then dispose while p1 is still in-flight!
+    await new Promise((r) => setTimeout(r, 10));
+    expect(activeRuns).toBe(1);
+    runner.dispose();
+    // Must NOT delete compiledModel while run #1 is still executing!
+    expect(fakeCompiledModel.delete).not.toHaveBeenCalled();
+
+    finishFirstRun();
+    await expect(p1).resolves.toHaveLength(1);
+    // p2 was queued behind p1 and sees disposed=true when its turn arrives
+    await expect(p2).rejects.toThrow(/not initialized/i);
+    // Compiled model deleted cleanly only after activeRuns dropped to 0
+    expect(fakeCompiledModel.delete).toHaveBeenCalledTimes(1);
+    expect(deletedAtRun).toBe(0);
+    expect(maxConcurrentRuns).toBe(1);
+  });
+
+  it('NeuralWasmEngine preserves sideways rotation across crop fallbacks, penalizes invalid fitBoost, protects lastProbs, and marks isCached (H10, L8)', async () => {
+    const sidewaysCorners: BoardCorners = [
+      [0.604, 0.706],
+      [0.159, 0.847],
+      [0.185, 0.232],
+      [0.628, 0.355],
+    ];
+    const startProbs = fenToSyntheticProbs(STARTING_FEN, 0.02);
+    const startProbsFlat = new Float32Array(832);
+    for (let sq = 0; sq < 64; sq++) {
+      for (let c = 0; c < 13; c++) startProbsFlat[sq * 13 + c] = startProbs[sq][c];
+    }
+
+    // Build a 432x768 image with distinct left-vs-bottom quadrant colors to detect 270° rotation
+    const portraitImg: ImageDataLike = {
+      width: 432,
+      height: 768,
+      data: new Uint8ClampedArray(432 * 768 * 4),
+    };
+    for (let y = 0; y < 768; y++) {
+      for (let x = 0; x < 432; x++) {
+        const p = (y * 432 + x) * 4;
+        // Left half red, right half blue -> after 270° CW rotation, left half moves to BOTTOM half!
+        portraitImg.data[p] = x < 216 ? 250 : 10;
+        portraitImg.data[p + 1] = 20;
+        portraitImg.data[p + 2] = x < 216 ? 10 : 250;
+        portraitImg.data[p + 3] = 255;
+      }
+    }
+
+    // Degenerate positions (all zeros -> invalid fit with 0 inliers)
+    const badPos = new Float32Array(192);
+    const altProbs = fenToSyntheticProbs(
+      'rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1',
+      0.02
+    );
+    const altProbsFlat = new Float32Array(832);
+    for (let sq = 0; sq < 64; sq++) {
+      for (let c = 0; c < 13; c++) altProbsFlat[sq * 13 + c] = altProbs[sq][c];
+    }
+
+    let returnBadFit = false;
+    const seenBottomRedRatios: number[] = [];
+    const runner: NeuralInferenceRunner = {
+      init: async () => ({ threaded: false }),
+      run: async (inputRgba) => {
+        // Check bottom row pixel (x=160, y=310) -> should be RED (>200) if 270° rotation stayed active!
+        const p = (310 * 320 + 160) * 4;
+        seenBottomRedRatios.push(inputRgba[p]);
+        if (returnBadFit) {
+          return [altProbsFlat, badPos, new Float32Array(128)];
+        }
+        return [startProbsFlat];
+      },
+      dispose: () => {},
+    };
+
+    const engine = new NeuralWasmEngine({
+      corners: sidewaysCorners,
+      orientation: 'black',
+      runner,
+      wakeOnMotion: { heartbeatMs: 10_000 },
+    });
+    await engine.init();
+
+    // Frame 1: fresh inference (valid baseline, no positions tensor -> isCached: false)
+    const o1 = await engine.processFrameLike(
+      portraitImg,
+      makeCtx({ timestamp: 1000, corners: sidewaysCorners })
+    );
+    expect(o1.isCached).toBe(false);
+    expect(o1.confidence).toBeGreaterThan(0.7);
+
+    // Frame 2: static frame -> cached observation (isCached: true)
+    const o2 = await engine.processFrameLike(
+      portraitImg,
+      makeCtx({ timestamp: 1100, corners: sidewaysCorners })
+    );
+    expect(o2.isCached).toBe(true);
+
+    // Frames 3..5: force fresh inference with invalid 0-inlier positions -> triggers consecutiveCropMisses >= 2
+    returnBadFit = true;
+    for (let k = 0; k < 3; k++) {
+      engine.forceNextInference();
+      const badObs = await engine.processFrameLike(
+        portraitImg,
+        makeCtx({ timestamp: 1200 + k * 100, corners: sidewaysCorners })
+      );
+      expect(badObs.isCached).toBe(false);
+      // Invalid 0-inlier fitBoost = 0.2 -> confidence MUST be strongly penalized (<= 0.25)
+      expect(badObs.confidence).toBeLessThanOrEqual(0.25);
+    }
+
+    // Even on frame 5 (after consecutiveCropMisses >= 2 full-frame fallback), 270° upright rotation MUST stay intact!
+    expect(seenBottomRedRatios.at(-1)!).toBeGreaterThan(180);
+
+    // Next static cached frame MUST still serve the clean starting probs (NOT overwritten by invalid low-inlier altProbs!)
+    const cachedAfterBad = await engine.processFrameLike(
+      portraitImg,
+      makeCtx({ timestamp: 1600, corners: sidewaysCorners })
+    );
+    expect(cachedAfterBad.isCached).toBe(true);
+    expect(cachedAfterBad.probs![squareToIndex('e4')][PieceClassIndex.Empty]).toBeGreaterThan(0.9);
+  });
+
+  it('HybridVisionEngine suppresses stale cached probs while neuralDirty and clears neural cache on setReferenceFrame (M10)', async () => {
+    const corners: BoardCorners = [
+      [0.1, 0.1],
+      [0.9, 0.1],
+      [0.9, 0.9],
+      [0.1, 0.9],
+    ];
+    const startFrame = renderSyntheticBoardImage({ fen: STARTING_FEN, width: 160, height: 160, boardMargin: 0.1 });
+    const e4Fen = 'rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1';
+    const e4Frame = renderSyntheticBoardImage({ fen: e4Fen, width: 160, height: 160, boardMargin: 0.1 });
+
+    const startProbs = fenToSyntheticProbs(STARTING_FEN, 0.02);
+    const startFlat = new Float32Array(832);
+    for (let sq = 0; sq < 64; sq++) {
+      for (let c = 0; c < 13; c++) startFlat[sq * 13 + c] = startProbs[sq][c];
+    }
+
+    const neural = new NeuralWasmEngine({
+      corners,
+      runner: {
+        init: async () => ({ threaded: false }),
+        run: async () => [startFlat],
+        dispose: () => {},
+      },
+    });
+    const classical = new ClassicalDiffEngine({ corners });
+    const hybrid = new HybridVisionEngine({ corners, classicalEngine: classical, neuralEngine: neural });
+    await hybrid.init();
+    await hybrid.startNeuralInit();
+    hybrid.setReferenceFrameLike(startFrame, STARTING_FEN);
+
+    // Frame 1: fresh neural runs and fuses cleanly
+    const f1 = await hybrid.processFrameLike(startFrame, makeCtx({ timestamp: 1000, corners }));
+    expect(f1.probs).toHaveLength(64);
+    expect(f1.isCached).toBe(false);
+
+    // Simulate neural returning a stale cached observation while hybrid is dirty (e.g. after a move)
+    const spy = vi.spyOn(neural, 'processFrameLike').mockResolvedValueOnce({
+      timestamp: 1200,
+      isHandPresent: false,
+      motionScore: 0,
+      probs: startProbs,
+      confidence: 0.9,
+      isCached: true,
+      latencyMs: 1,
+      engineId: 'neural-wasm',
+    });
+
+    const f2 = await hybrid.processFrameLike(e4Frame, makeCtx({ timestamp: 1200, corners }));
+    // Because diffScores shifted (e2e4) -> neuralDirty=true, and neural returned isCached=true,
+    // HybridVisionEngine MUST emit probs: null instead of fusing stale startProbs with e4 diffScores!
+    expect(f2.probs).toBeNull();
+    expect(f2.diffScores).toHaveLength(64);
+    spy.mockRestore();
+
+    // setReferenceFrameLike must clear neural's cached probs
+    const clearSpy = vi.spyOn(neural, 'clearCachedProbs');
+    hybrid.setReferenceFrameLike(e4Frame, e4Fen);
+    expect(clearSpy).toHaveBeenCalledTimes(1);
+
+    await hybrid.dispose();
+  });
+
+  it('RemotePythonEngine uses default port 8765, deduplicates connects, persists pendingResetReference, ignores control errors, handles send throws, and enforces reconnect backoff (H8, M21)', async () => {
+    expect(DEFAULT_REMOTE_WS_URL).toBe('ws://localhost:8765/ws/cv');
+
+    const createdSockets: MockWebSocket[] = [];
+    const engine = new RemotePythonEngine({
+      requestTimeoutMs: 80,
+      reconnectBaseDelayMs: 60,
+      webSocketFactory: () => {
+        const ws = new MockWebSocket();
+        createdSockets.push(ws);
+        return ws;
+      },
+      frameEncoder: async () => 'ZmFrZUJhc2U2NA==',
+    });
+
+    // Request resetReference while disconnected -> must persist to onopen config!
+    engine.resetReference();
+
+    // Concurrent init() calls must deduplicate into a SINGLE WebSocket instance
+    const pInit1 = engine.init();
+    const pInit2 = engine.init();
+    expect(createdSockets).toHaveLength(1);
+    createdSockets[0].open();
+    await Promise.all([pInit1, pInit2]);
+
+    const firstCfg = JSON.parse(createdSockets[0].sent[0] as string);
+    expect(firstCfg.type).toBe('config');
+    expect(firstCfg.resetReference).toBe(true);
+
+    // Send a JSON frame, then emit a control-scope error (config) -> must NOT reject the pending frame!
+    const img = makeSolidImage(16, 16, 50, 50, 50);
+    const framePromise = engine.processFrameLike(img, makeCtx({ timestamp: 2000 }));
+    await new Promise((r) => setTimeout(r, 10));
+
+    const frameMsg = JSON.parse(createdSockets[0].sent.at(-1) as string);
+    expect(frameMsg.type).toBe('frame');
+    expect(typeof frameMsg.requestId).toBe('number');
+
+    createdSockets[0].emitJson({
+      type: 'error',
+      scope: 'config',
+      error: 'Invalid config field ignored',
+    });
+    expect(engine.getLastWarning()).toMatch(/Invalid config/i);
+
+    // Reply with matching requestId -> resolves cleanly!
+    createdSockets[0].emitJson({
+      requestId: frameMsg.requestId,
+      engineId: 'classical_opencv',
+      timestamp: 2000,
+      latencyMs: 5,
+      motionScore: 0,
+      isHandPresent: false,
+      diffScores: new Array(64).fill(0),
+      confidence: 0.9,
+    });
+    const obs = await framePromise;
+    expect(obs.confidence).toBe(0.9);
+
+    // Synchronous ws.send throw cleans up pendingQueue & rejects immediately
+    createdSockets[0].send = () => {
+      throw new Error('Socket send failure');
+    };
+    await expect(engine.processFrameLike(img, makeCtx({ timestamp: 2100 }))).rejects.toThrow(
+      /Socket send failure/i
+    );
+
+    // Close socket -> triggers reconnect backoff; immediate processFrame must reject with backoff error (no storm)
+    createdSockets[0].close();
+    await expect(engine.processFrameLike(img, makeCtx({ timestamp: 2200 }))).rejects.toThrow(
+      /backoff/i
+    );
+    expect(createdSockets).toHaveLength(1);
+
+    // After backoff elapses, processFrame reconnects cleanly
+    await new Promise((r) => setTimeout(r, 75));
+    const reconnectFrame = engine.processFrameLike(img, makeCtx({ timestamp: 2300 }));
+    await new Promise((r) => setTimeout(r, 5));
+    expect(createdSockets).toHaveLength(2);
+    createdSockets[1].open();
+    await new Promise((r) => setTimeout(r, 10));
+    const msg2 = JSON.parse(createdSockets[1].sent.at(-1) as string);
+    createdSockets[1].emitJson({
+      requestId: msg2.requestId,
+      engineId: 'classical_opencv',
+      timestamp: 2300,
+      latencyMs: 4,
+      motionScore: 0,
+      isHandPresent: false,
+      diffScores: new Array(64).fill(0),
+      confidence: 0.95,
+    });
+    const obs2 = await reconnectFrame;
+    expect(obs2.confidence).toBe(0.95);
+
+    engine.dispose();
+  });
+});
+

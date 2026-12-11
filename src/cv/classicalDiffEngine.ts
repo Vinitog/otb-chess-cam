@@ -49,6 +49,17 @@ interface BoardPatchFeatures {
   by: Float32Array;
   /** Per-square Sobel edge magnitude patches (64 * edgeLen). */
   sobel: Float32Array;
+  /** Raw inner-crop RGB pixels (64 * patchLen * 3) for clipping-aware exposure matching. */
+  rgb: Uint8Array;
+  /** Inner-crop RGB channel means and stds for detecting global exposure/clipping shifts. */
+  meanR: number;
+  meanG: number;
+  meanB: number;
+  stdR: number;
+  stdG: number;
+  stdB: number;
+  /** Number of inner-crop pixels near 8-bit sensor clipping (<=2 or >=253). */
+  clippedCount: number;
   patchSide: number;
   edgeSide: number;
 }
@@ -64,103 +75,106 @@ function clamp01(v: number): number {
   return v < 0 ? 0 : v > 1 ? 1 : v;
 }
 
-/**
- * Extract illumination-normalized luminance, chromaticity, and Sobel edge features
- * from the inner crop of all 64 squares of a top-down warped board image.
- */
-function extractBoardFeatures(
-  warped: WarpedBoardImage,
-  innerCropFraction: number
+function buildNormalizedPatchFeaturesFromRgb(
+  rgb: Uint8Array,
+  patchSide: number,
+  edgeSide: number
 ): BoardPatchFeatures {
-  const { data, width } = warped;
-  const nPixels = width * width;
-  const sqSize = width >> 3;
-  const cropSide = Math.max(4, Math.min(sqSize, Math.round(sqSize * innerCropFraction)));
-  const margin = (sqSize - cropSide) >> 1;
-  const edgeSide = Math.max(2, cropSide - 2);
+  const patchLen = patchSide * patchSide;
+  const edgeLen = edgeSide * edgeSide;
+  const totalPixels = 64 * patchLen;
 
-  // Step 1: Compute board-wide luminance & chroma statistics for affine lighting invariance
-  const fullLuma = new Float32Array(nPixels);
-  const fullRG = new Float32Array(nPixels);
-  const fullBY = new Float32Array(nPixels);
+  const rawL = new Float32Array(totalPixels);
+  const rawRG = new Float32Array(totalPixels);
+  const rawBY = new Float32Array(totalPixels);
 
   let sumL = 0;
   let sumRG = 0;
   let sumBY = 0;
-  for (let i = 0; i < nPixels; i++) {
-    const p = i * 4;
-    const r = data[p];
-    const g = data[p + 1];
-    const b = data[p + 2];
+  let sumR = 0;
+  let sumG = 0;
+  let sumB = 0;
+  let clippedCount = 0;
+
+  for (let i = 0; i < totalPixels; i++) {
+    const p = i * 3;
+    const r = rgb[p];
+    const g = rgb[p + 1];
+    const b = rgb[p + 2];
+    if (r >= 253 || g >= 253 || b >= 253 || r <= 2 || g <= 2 || b <= 2) {
+      clippedCount++;
+    }
     const l = 0.299 * r + 0.587 * g + 0.114 * b;
     const rg = r - g;
     const by = 0.5 * (r + g) - b;
-    fullLuma[i] = l;
-    fullRG[i] = rg;
-    fullBY[i] = by;
+    rawL[i] = l;
+    rawRG[i] = rg;
+    rawBY[i] = by;
     sumL += l;
     sumRG += rg;
     sumBY += by;
+    sumR += r;
+    sumG += g;
+    sumB += b;
   }
 
-  const meanL = sumL / nPixels;
-  const meanRG = sumRG / nPixels;
-  const meanBY = sumBY / nPixels;
+  const meanL = sumL / totalPixels;
+  const meanRG = sumRG / totalPixels;
+  const meanBY = sumBY / totalPixels;
+  const meanR = sumR / totalPixels;
+  const meanG = sumG / totalPixels;
+  const meanB = sumB / totalPixels;
 
   let varL = 0;
   let varRG = 0;
   let varBY = 0;
-  for (let i = 0; i < nPixels; i++) {
-    const dL = fullLuma[i] - meanL;
-    const dRG = fullRG[i] - meanRG;
-    const dBY = fullBY[i] - meanBY;
+  let varR = 0;
+  let varG = 0;
+  let varB = 0;
+  for (let i = 0; i < totalPixels; i++) {
+    const dL = rawL[i] - meanL;
+    const dRG = rawRG[i] - meanRG;
+    const dBY = rawBY[i] - meanBY;
     varL += dL * dL;
     varRG += dRG * dRG;
     varBY += dBY * dBY;
+
+    const p = i * 3;
+    const dR = rgb[p] - meanR;
+    const dG = rgb[p + 1] - meanG;
+    const dB = rgb[p + 2] - meanB;
+    varR += dR * dR;
+    varG += dG * dG;
+    varB += dB * dB;
   }
+
   // Guard std floors so low-contrast or grayscale boards don't amplify sensor noise
-  const stdL = Math.max(12, Math.sqrt(varL / nPixels));
-  const stdRG = Math.max(12, Math.sqrt(varRG / nPixels));
-  const stdBY = Math.max(12, Math.sqrt(varBY / nPixels));
+  const stdL = Math.max(12, Math.sqrt(varL / totalPixels));
+  const stdRG = Math.max(12, Math.sqrt(varRG / totalPixels));
+  const stdBY = Math.max(12, Math.sqrt(varBY / totalPixels));
   const invStdL = 1 / stdL;
   const invStdRG = 1 / stdRG;
   const invStdBY = 1 / stdBY;
 
-  const patchLen = cropSide * cropSide;
-  const edgeLen = edgeSide * edgeSide;
-  const lumaOut = new Float32Array(64 * patchLen);
-  const rgOut = new Float32Array(64 * patchLen);
-  const byOut = new Float32Array(64 * patchLen);
+  const lumaOut = new Float32Array(totalPixels);
+  const rgOut = new Float32Array(totalPixels);
+  const byOut = new Float32Array(totalPixels);
   const sobelOut = new Float32Array(64 * edgeLen);
 
-  // Step 2: Populate inner 60% normalized patches and Sobel edge magnitudes for all 64 squares (a8..h1)
+  for (let i = 0; i < totalPixels; i++) {
+    lumaOut[i] = (rawL[i] - meanL) * invStdL;
+    rgOut[i] = (rawRG[i] - meanRG) * invStdRG;
+    byOut[i] = (rawBY[i] - meanBY) * invStdBY;
+  }
+
   for (let sq = 0; sq < 64; sq++) {
-    const row = sq >> 3;
-    const col = sq & 7;
-    const baseY = row * sqSize + margin;
-    const baseX = col * sqSize + margin;
     const patchOffset = sq * patchLen;
-
-    for (let py = 0; py < cropSide; py++) {
-      const sy = baseY + py;
-      const rowStart = sy * width + baseX;
-      const dstRow = patchOffset + py * cropSide;
-      for (let px = 0; px < cropSide; px++) {
-        const idx = rowStart + px;
-        lumaOut[dstRow + px] = (fullLuma[idx] - meanL) * invStdL;
-        rgOut[dstRow + px] = (fullRG[idx] - meanRG) * invStdRG;
-        byOut[dstRow + px] = (fullBY[idx] - meanBY) * invStdBY;
-      }
-    }
-
-    // 3x3 Sobel gradient magnitude on normalized luminance patch
-    const edgeOffset = sq * edgeLen;
-    let eIdx = edgeOffset;
-    for (let py = 1; py < cropSide - 1; py++) {
-      const r0 = patchOffset + (py - 1) * cropSide;
-      const r1 = patchOffset + py * cropSide;
-      const r2 = patchOffset + (py + 1) * cropSide;
-      for (let px = 1; px < cropSide - 1; px++) {
+    let eIdx = sq * edgeLen;
+    for (let py = 1; py < patchSide - 1; py++) {
+      const r0 = patchOffset + (py - 1) * patchSide;
+      const r1 = patchOffset + py * patchSide;
+      const r2 = patchOffset + (py + 1) * patchSide;
+      for (let px = 1; px < patchSide - 1; px++) {
         const tl = lumaOut[r0 + px - 1];
         const tc = lumaOut[r0 + px];
         const tr = lumaOut[r0 + px + 1];
@@ -182,20 +196,162 @@ function extractBoardFeatures(
     rg: rgOut,
     by: byOut,
     sobel: sobelOut,
-    patchSide: cropSide,
+    rgb,
+    meanR,
+    meanG,
+    meanB,
+    stdR: Math.sqrt(varR / totalPixels),
+    stdG: Math.sqrt(varG / totalPixels),
+    stdB: Math.sqrt(varB / totalPixels),
+    clippedCount,
+    patchSide,
     edgeSide,
   };
 }
 
 /**
+ * Extract illumination-normalized luminance, chromaticity, and Sobel edge features
+ * from the inner crop of all 64 squares of a top-down warped board image.
+ */
+function extractBoardFeatures(
+  warped: WarpedBoardImage,
+  innerCropFraction: number
+): BoardPatchFeatures {
+  const { data, width } = warped;
+  const sqSize = width >> 3;
+  const cropSide = Math.max(4, Math.min(sqSize, Math.round(sqSize * innerCropFraction)));
+  const margin = (sqSize - cropSide) >> 1;
+  const edgeSide = Math.max(2, cropSide - 2);
+  const patchLen = cropSide * cropSide;
+  const rgb = new Uint8Array(64 * patchLen * 3);
+
+  for (let sq = 0; sq < 64; sq++) {
+    const row = sq >> 3;
+    const col = sq & 7;
+    const baseY = row * sqSize + margin;
+    const baseX = col * sqSize + margin;
+    let dst = sq * patchLen * 3;
+
+    for (let py = 0; py < cropSide; py++) {
+      const sy = baseY + py;
+      const rowStart = sy * width + baseX;
+      for (let px = 0; px < cropSide; px++) {
+        const p = (rowStart + px) * 4;
+        rgb[dst++] = data[p];
+        rgb[dst++] = data[p + 1];
+        rgb[dst++] = data[p + 2];
+      }
+    }
+  }
+
+  return buildNormalizedPatchFeaturesFromRgb(rgb, cropSide, edgeSide);
+}
+
+/**
+ * When global camera auto-exposure shifts and saturates highlights/shadows (8-bit clipping),
+ * estimate a global per-channel affine transform strictly from mutually unclipped pixels
+ * and project `ref` into `cur`'s clipped sensor range so clipped unchanged pieces do not
+ * generate false diffs while moved squares and camera bumps remain fully visible.
+ */
+function projectReferenceForClippingShift(
+  cur: BoardPatchFeatures,
+  ref: BoardPatchFeatures
+): BoardPatchFeatures {
+  const totalPixels = 64 * cur.patchSide * cur.patchSide;
+  const curRgb = cur.rgb;
+  const refRgb = ref.rgb;
+
+  const gains = [1, 1, 1];
+  const biases = [0, 0, 0];
+
+  for (let ch = 0; ch < 3; ch++) {
+    let count = 0;
+    let sumCur = 0;
+    let sumRef = 0;
+    for (let i = 0; i < totalPixels; i++) {
+      const idx = i * 3 + ch;
+      const cv = curRgb[idx];
+      const rv = refRgb[idx];
+      if (cv >= 4 && cv <= 251 && rv >= 4 && rv <= 251) {
+        sumCur += cv;
+        sumRef += rv;
+        count++;
+      }
+    }
+    if (count < totalPixels * 0.15) {
+      return ref;
+    }
+    const mCur = sumCur / count;
+    const mRef = sumRef / count;
+
+    let varCur = 0;
+    let varRef = 0;
+    for (let i = 0; i < totalPixels; i++) {
+      const idx = i * 3 + ch;
+      const cv = curRgb[idx];
+      const rv = refRgb[idx];
+      if (cv >= 4 && cv <= 251 && rv >= 4 && rv <= 251) {
+        const dc = cv - mCur;
+        const dr = rv - mRef;
+        varCur += dc * dc;
+        varRef += dr * dr;
+      }
+    }
+    const sRef = Math.sqrt(varRef / count);
+    const sCur = Math.sqrt(varCur / count);
+    const a = sRef > 4 ? Math.min(2, Math.max(0.5, sCur / sRef)) : 1;
+    const b = Math.min(90, Math.max(-90, mCur - a * mRef));
+    gains[ch] = a;
+    biases[ch] = b;
+  }
+
+  const projectedRgb = new Uint8Array(refRgb.length);
+  for (let i = 0; i < totalPixels; i++) {
+    const p = i * 3;
+    for (let ch = 0; ch < 3; ch++) {
+      const v = Math.round(gains[ch] * refRgb[p + ch] + biases[ch]);
+      projectedRgb[p + ch] = v < 0 ? 0 : v > 255 ? 255 : v;
+    }
+  }
+
+  return buildNormalizedPatchFeaturesFromRgb(projectedRgb, ref.patchSide, ref.edgeSide);
+}
+
+function meanCornerShift(a: BoardCorners | null, b: BoardCorners | null): number {
+  if (!a || !b) return 1;
+  let sum = 0;
+  for (let i = 0; i < 4; i++) {
+    sum += Math.hypot(a[i][0] - b[i][0], a[i][1] - b[i][1]);
+  }
+  return sum / 4;
+}
+
+interface CompareBoardFeaturesResult {
+  scores: Float32Array;
+  rawGlobalDrift: number;
+}
+
+/**
  * Compare current and reference square patch features into a 64-element Float32Array in [0, 1]
- * ordered in canonical FEN order (0 = a8 .. 63 = h1).
+ * ordered in canonical FEN order (0 = a8 .. 63 = h1), plus the median raw square shift
+ * (`rawGlobalDrift`) prior to noise-floor subtraction for bump / lighting drift detection.
  */
 function compareBoardFeatures(
   cur: BoardPatchFeatures,
   ref: BoardPatchFeatures,
   saturationScale: number
-): Float32Array {
+): CompareBoardFeaturesResult {
+  const hasClippingShift =
+    (cur.clippedCount > 0 || ref.clippedCount > 0) &&
+    (Math.abs(cur.meanR - ref.meanR) > 6 ||
+      Math.abs(cur.meanG - ref.meanG) > 6 ||
+      Math.abs(cur.meanB - ref.meanB) > 6 ||
+      Math.abs(cur.stdR - ref.stdR) > 5 ||
+      Math.abs(cur.stdG - ref.stdG) > 5 ||
+      Math.abs(cur.stdB - ref.stdB) > 5);
+
+  const effRef = hasClippingShift ? projectReferenceForClippingShift(cur, ref) : ref;
+
   const raw = new Float32Array(64);
   const patchLen = cur.patchSide * cur.patchSide;
   const edgeLen = cur.edgeSide * cur.edgeSide;
@@ -209,12 +365,12 @@ function compareBoardFeatures(
     for (let i = 0; i < patchLen; i++) {
       const idx = pStart + i;
       const cl = cur.luma[idx];
-      const rl = ref.luma[idx];
+      const rl = effRef.luma[idx];
       curMeanL += cl;
       refMeanL += rl;
       lumaSum += Math.abs(cl - rl);
       chromaSum +=
-        0.5 * (Math.abs(cur.rg[idx] - ref.rg[idx]) + Math.abs(cur.by[idx] - ref.by[idx]));
+        0.5 * (Math.abs(cur.rg[idx] - effRef.rg[idx]) + Math.abs(cur.by[idx] - effRef.by[idx]));
     }
     curMeanL /= patchLen;
     refMeanL /= patchLen;
@@ -224,7 +380,7 @@ function compareBoardFeatures(
     for (let i = 0; i < patchLen; i++) {
       const idx = pStart + i;
       const dc = cur.luma[idx] - curMeanL;
-      const dr = ref.luma[idx] - refMeanL;
+      const dr = effRef.luma[idx] - refMeanL;
       curVarL += dc * dc;
       refVarL += dr * dr;
     }
@@ -233,7 +389,7 @@ function compareBoardFeatures(
     const eStart = sq * edgeLen;
     let edgeSum = 0;
     for (let i = 0; i < edgeLen; i++) {
-      edgeSum += Math.abs(cur.sobel[eStart + i] - ref.sobel[eStart + i]);
+      edgeSum += Math.abs(cur.sobel[eStart + i] - effRef.sobel[eStart + i]);
     }
 
     const meanLumaDiff = lumaSum / patchLen;
@@ -249,19 +405,19 @@ function compareBoardFeatures(
       0.38 * meanEdgeDiff;
   }
 
-  // Adaptive background noise floor: 75th percentile (49th lowest of 64 squares).
-  // Even during 4-square castling, at least 60 squares are unchanged, so index 48
-  // reliably tracks the upper noise envelope (including highlight-clipped pieces).
+  // Adaptive background noise floor: 38th percentile (25th lowest of 64 squares), capped at 0.20
+  // so camera bumps (>16 shifted squares) and widespread shifts are never masked by the noise floor.
   const sorted = Array.from(raw).sort((a, b) => a - b);
-  const bgNoise = sorted[48];
-  const floor = Math.max(0.05, bgNoise * 1.15);
+  const bgNoise = sorted[24];
+  const rawGlobalDrift = sorted[31];
+  const floor = Math.min(0.2, Math.max(0.05, bgNoise * 1.15));
 
   const scores = new Float32Array(64);
   for (let sq = 0; sq < 64; sq++) {
     const clean = Math.max(0, raw[sq] - floor);
     scores[sq] = clean <= 1e-4 ? 0 : clamp01(1 - Math.exp(-clean / saturationScale));
   }
-  return scores;
+  return { scores, rawGlobalDrift };
 }
 
 /**
@@ -392,6 +548,7 @@ export class ClassicalDiffEngine implements BoardVisionEngine {
   private referenceFeatures: BoardPatchFeatures | null = null;
   private referenceFen: string | null = null;
   private lastDiffFloat32: Float32Array | null = null;
+  private pendingReferenceCapture = false;
 
   constructor(options?: ClassicalDiffEngineOptions) {
     const rawGrid = options?.gridSize ?? 256;
@@ -412,6 +569,7 @@ export class ClassicalDiffEngine implements BoardVisionEngine {
     this.referenceFeatures = null;
     this.referenceFen = null;
     this.lastDiffFloat32 = null;
+    this.pendingReferenceCapture = false;
     this.wakeOnMotion.reset();
   }
 
@@ -448,6 +606,7 @@ export class ClassicalDiffEngine implements BoardVisionEngine {
   clearReferenceFrame(): void {
     this.referenceFeatures = null;
     this.referenceFen = null;
+    this.pendingReferenceCapture = false;
   }
 
   getLastDiffScoresFloat32(): Float32Array | null {
@@ -469,6 +628,7 @@ export class ClassicalDiffEngine implements BoardVisionEngine {
     this.referenceFeatures = extractBoardFeatures(warped, this.innerCropFraction);
     this.referenceFen = fen ?? this.referenceFen;
     this.lastDiffFloat32 = new Float32Array(64);
+    this.pendingReferenceCapture = false;
   }
 
   private resolveCorners(imageData: ImageDataLike, ctxCorners?: BoardCorners | null): BoardCorners {
@@ -506,9 +666,11 @@ export class ClassicalDiffEngine implements BoardVisionEngine {
     let activeCorners: BoardCorners;
 
     if (ctx.corners && isConvexQuad(ctx.corners)) {
-      if (this.corners !== ctx.corners) {
-        this.corners = ctx.corners;
+      if (meanCornerShift(this.corners, ctx.corners) > 0.002) {
+        // Homography geometry shifted -> invalidate stale baseline before diffing
+        this.referenceFeatures = null;
       }
+      this.corners = ctx.corners;
       activeCorners = ctx.corners;
     } else if (this.corners && isConvexQuad(this.corners)) {
       activeCorners = this.corners;
@@ -516,6 +678,9 @@ export class ClassicalDiffEngine implements BoardVisionEngine {
       const est = estimateBoardCorners(imageData);
       if (est.corners && est.confidence >= 0.35) {
         detectedCorners = orientCorners(est.corners, this.orientation);
+        if (meanCornerShift(this.corners, detectedCorners) > 0.002) {
+          this.referenceFeatures = null;
+        }
         this.corners = detectedCorners;
         activeCorners = detectedCorners;
       } else {
@@ -523,7 +688,17 @@ export class ClassicalDiffEngine implements BoardVisionEngine {
       }
     }
 
+    if (ctx.captureReference) {
+      this.pendingReferenceCapture = true;
+    }
+
     const motion = this.wakeOnMotion.evaluate(imageData, ctx.timestamp, activeCorners);
+    const bleedDir = computePerspectiveBleedDir(
+      activeCorners,
+      0.15,
+      imageData.width,
+      imageData.height
+    );
 
     // If hand/motion is present, skip reference capture & diffing
     if (motion.isHandPresent) {
@@ -533,7 +708,9 @@ export class ClassicalDiffEngine implements BoardVisionEngine {
         motionScore: motion.motionScore,
         diffScores: null,
         detectedCorners,
+        perspectiveBleedDir: bleedDir,
         confidence: 0,
+        rawGlobalDrift: 0,
         latencyMs: performance.now() - start,
         engineId: this.id,
       };
@@ -542,10 +719,30 @@ export class ClassicalDiffEngine implements BoardVisionEngine {
     const warped = warpBoardGrid(imageData, activeCorners, this.gridSize);
     const features = extractBoardFeatures(warped, this.innerCropFraction);
 
-    // Snapshot reference frame if explicitly requested or on first clean frame
-    if (ctx.captureReference || !this.referenceFeatures) {
+    // Never snapshot referenceFeatures while moving, hand-occluded, or on the unverified
+    // 'initial' frame (wait for settled stillness unless setReferenceFrame was called explicitly).
+    const canSnapshotReference =
+      !motion.isMoving && !motion.isHandPresent && motion.reason !== 'initial';
+
+    if (this.pendingReferenceCapture || !this.referenceFeatures) {
+      if (!canSnapshotReference) {
+        return {
+          timestamp: ctx.timestamp,
+          isHandPresent: false,
+          motionScore: motion.motionScore,
+          diffScores: null,
+          detectedCorners,
+          perspectiveBleedDir: bleedDir,
+          confidence: 0,
+          rawGlobalDrift: 0,
+          latencyMs: performance.now() - start,
+          engineId: this.id,
+        };
+      }
+
       this.referenceFeatures = features;
       this.referenceFen = ctx.fen;
+      this.pendingReferenceCapture = false;
       const zeros = new Float32Array(64);
       this.lastDiffFloat32 = zeros;
       return {
@@ -554,13 +751,15 @@ export class ClassicalDiffEngine implements BoardVisionEngine {
         motionScore: motion.motionScore,
         diffScores: Array.from(zeros),
         detectedCorners,
+        perspectiveBleedDir: bleedDir,
         confidence: 0.9,
+        rawGlobalDrift: 0,
         latencyMs: performance.now() - start,
         engineId: this.id,
       };
     }
 
-    const diffFloat = compareBoardFeatures(
+    const { scores: diffFloat, rawGlobalDrift } = compareBoardFeatures(
       features,
       this.referenceFeatures,
       this.diffSaturationScale
@@ -575,8 +774,6 @@ export class ClassicalDiffEngine implements BoardVisionEngine {
     const bumpPenalty = activeSquares > 8 ? clamp01(1 - (activeSquares - 8) / 24) : 1;
     const confidence = clamp01((1 - motion.motionScore * 1.5) * bumpPenalty * 0.92);
 
-    const bleedDir = computePerspectiveBleedDir(activeCorners);
-
     return {
       timestamp: ctx.timestamp,
       isHandPresent: false,
@@ -585,6 +782,7 @@ export class ClassicalDiffEngine implements BoardVisionEngine {
       detectedCorners,
       perspectiveBleedDir: bleedDir,
       confidence,
+      rawGlobalDrift,
       latencyMs: performance.now() - start,
       engineId: this.id,
     };

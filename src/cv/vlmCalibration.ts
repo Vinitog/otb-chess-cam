@@ -21,6 +21,7 @@ import {
   type Point2D,
 } from './homography.ts';
 import type { ImageDataLike } from './wakeOnMotion.ts';
+import { getAppCheckTokenHeader, isAppCheckConfigured } from '../platform/firebaseAppCheck.ts';
 
 export { computeUprightPanelRotationDeg };
 
@@ -489,6 +490,9 @@ export function encodeBoardComparisonForVlm(
     }
 
     ctx.save();
+    ctx.beginPath();
+    ctx.rect(panelOffsetX, panelOffsetY, panelW, panelH);
+    ctx.clip();
     // Subtle translucent grid lines so pieces remain completely unobstructed
     ctx.strokeStyle = 'rgba(56, 189, 248, 0.55)';
     ctx.lineWidth = 1.25;
@@ -728,7 +732,7 @@ export function verifyVlmMoveAgainstLocalDiff(
   const fromDiff = diffScores[fromIdx] ?? 0;
   const toDiff = diffScores[toIdx] ?? 0;
 
-  const sampleBleedNeighbor = (sqIdx: number, excludeIdx: number): number => {
+  const sampleBleedNeighbor = (sqIdx: number, ...excludeIndices: number[]): number => {
     if (!perspectiveBleedDir) return 0;
     const [df, dr] = perspectiveBleedDir;
     if (df === 0 && dr === 0) return 0;
@@ -736,7 +740,7 @@ export function verifyVlmMoveAgainstLocalDiff(
     const r = Math.floor(sqIdx / 8) + dr;
     if (f < 0 || f >= 8 || r < 0 || r >= 8) return 0;
     const nIdx = r * 8 + f;
-    if (nIdx === excludeIdx) return 0;
+    if (excludeIndices.includes(nIdx)) return 0;
     return diffScores[nIdx] ?? 0;
   };
 
@@ -776,6 +780,26 @@ export function verifyVlmMoveAgainstLocalDiff(
     }
     if (maxRookDiff < 0.16) {
       return { supported: false, fromDiff, toDiff, toBleedDiff, reason: 'castling_rook_unchanged' };
+    }
+  }
+
+  // For en passant, confirm the captured pawn square (changedSquares[2]) also changed or has bleed support
+  if (move.flags.includes('e')) {
+    const capturedIdx = move.changedSquares[2];
+    if (capturedIdx !== undefined) {
+      const capturedDiff = diffScores[capturedIdx] ?? 0;
+      const capturedBleedDiff = sampleBleedNeighbor(capturedIdx, fromIdx, toIdx);
+      const capturedSupported =
+        capturedDiff >= 0.16 || (capturedDiff >= 0.08 && capturedBleedDiff >= 0.28);
+      if (!capturedSupported) {
+        return {
+          supported: false,
+          fromDiff,
+          toDiff,
+          toBleedDiff,
+          reason: 'en_passant_captured_unchanged',
+        };
+      }
     }
   }
 
@@ -900,6 +924,26 @@ export function resolveOpponentVlmDisambiguation(
   };
 }
 
+function computeProbDisagreementScores(
+  probs: BoardObservation['probs'],
+  referenceFen: string | null | undefined
+): number[] | null {
+  if (!probs || probs.length !== 64 || !referenceFen) return null;
+  try {
+    const expectedClasses = fenToBoardClasses(referenceFen);
+    const scores = new Array<number>(64);
+    for (let i = 0; i < 64; i++) {
+      const expectedClass = expectedClasses[i];
+      const row = probs[i];
+      const pExpected = row ? (row[expectedClass] ?? 0) : 1;
+      scores[i] = clamp01(1 - pExpected);
+    }
+    return scores;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Compute per-square change/disagreement scores in [0, 1] for ANY vision engine:
  * - For diff-based / hybrid engines (`ClassicalDiffEngine`, `HybridVisionEngine`), returns `obs.diffScores` directly.
@@ -914,38 +958,27 @@ export function computeObservationSquareChangeScores(
   if (obs.diffScores && obs.diffScores.length === 64) {
     return obs.diffScores;
   }
-  if (obs.probs && obs.probs.length === 64 && referenceFen) {
-    try {
-      const expectedClasses = fenToBoardClasses(referenceFen);
-      const scores = new Array<number>(64);
-      for (let i = 0; i < 64; i++) {
-        const expectedClass = expectedClasses[i];
-        const row = obs.probs[i];
-        const pExpected = row ? (row[expectedClass] ?? 0) : 1;
-        scores[i] = clamp01(1 - pExpected);
-      }
-      return scores;
-    } catch {
-      return null;
-    }
-  }
-  return null;
+  return computeProbDisagreementScores(obs.probs, referenceFen);
 }
 
 /**
  * Decide whether an observation shows a meaningful physical board change relative to
  * `referenceFen` (works for diff-based, hybrid, and neural probabilistic engines).
+ *
+ * When both `diffScores` and neural `probs` are present, checks BOTH and returns `true`
+ * if EITHER signals a meaningful board change (so a stale/zeroed diff baseline can never
+ * blind VLM escalation when neural probabilities clearly disagree with `referenceFen`).
  */
 export function hasObservationBoardChange(
   obs: Pick<BoardObservation, 'diffScores' | 'probs'> | null | undefined,
   referenceFen: string | null | undefined
 ): boolean {
   if (!obs) return false;
-  if (obs.diffScores && obs.diffScores.length === 64) {
-    return hasMeaningfulBoardChange(obs.diffScores);
+  if (obs.diffScores && obs.diffScores.length === 64 && hasMeaningfulBoardChange(obs.diffScores)) {
+    return true;
   }
 
-  const probScores = computeObservationSquareChangeScores(obs, referenceFen);
+  const probScores = computeProbDisagreementScores(obs.probs, referenceFen);
   if (!probScores) return false;
 
   let maxDisagree = 0;
@@ -1055,20 +1088,100 @@ export function shouldSpeakDisambiguateMismatch(input: {
  * Cheap 16x16 Frame Fingerprint for Periodic Auto-Sync Change Gating
  * ========================================================================== */
 
-export function computeFrameFingerprint(imageData: ImageDataLike, gridSize = 16): Float32Array {
+export function computeFrameFingerprint(
+  imageData: ImageDataLike,
+  gridSize = 16,
+  corners?: BoardCorners | null
+): Float32Array {
   const out = new Float32Array(gridSize * gridSize);
   const { data, width, height } = imageData;
-  if (width <= 0 || height <= 0 || data.length < width * height * 4) {
+  if (width <= 0 || height <= 0 || gridSize <= 0 || data.length < width * height * 4) {
     return out;
   }
 
+  const samplePixelLuma = (px: number, py: number): number => {
+    const cx = px < 0 ? 0 : px >= width ? width - 1 : px;
+    const cy = py < 0 ? 0 : py >= height ? height - 1 : py;
+    const idx = (cy * width + cx) * 4;
+    return ((77 * data[idx] + 150 * data[idx + 1] + 29 * data[idx + 2]) >> 8) / 255;
+  };
+
+  // When calibrated board corners are provided, sample area-averaged cells strictly
+  // inside the warped 8x8 board quad so table clutter never dilutes piece moves.
+  if (corners && isConvexQuad(corners, 0.005)) {
+    const pixelCorners: Point2D[] = corners.map(([nx, ny]) => [nx * width, ny * height]);
+    const gridQuad: Point2D[] = [
+      [0, 0],
+      [gridSize, 0],
+      [gridSize, gridSize],
+      [0, gridSize],
+    ];
+    let H = null;
+    try {
+      H = computeHomography(gridQuad, pixelCorners);
+    } catch {
+      H = null;
+    }
+
+    if (H) {
+      const subOffsets = [0.2, 0.5, 0.8];
+      for (let gy = 0; gy < gridSize; gy++) {
+        for (let gx = 0; gx < gridSize; gx++) {
+          let sum = 0;
+          for (const oy of subOffsets) {
+            for (const ox of subOffsets) {
+              const [sx, sy] = applyHomography(H, [gx + ox, gy + oy]);
+              sum += samplePixelLuma(Math.floor(sx), Math.floor(sy));
+            }
+          }
+          out[gy * gridSize + gx] = sum / 9;
+        }
+      }
+      return out;
+    }
+  }
+
+  // Area-averaged box sampling (bounding box of corners if provided, else full frame)
+  let x0 = 0;
+  let y0 = 0;
+  let x1 = width;
+  let y1 = height;
+  if (corners && corners.length === 4) {
+    const xs = corners.map((p) => clamp01(p[0]) * width);
+    const ys = corners.map((p) => clamp01(p[1]) * height);
+    const bx0 = Math.min(...xs);
+    const bx1 = Math.max(...xs);
+    const by0 = Math.min(...ys);
+    const by1 = Math.max(...ys);
+    if (bx1 - bx0 >= 4 && by1 - by0 >= 4) {
+      x0 = bx0;
+      x1 = bx1;
+      y0 = by0;
+      y1 = by1;
+    }
+  }
+
+  const spanW = x1 - x0;
+  const spanH = y1 - y0;
+
   for (let gy = 0; gy < gridSize; gy++) {
-    const py = Math.min(height - 1, Math.floor(((gy + 0.5) / gridSize) * height));
+    const cy0 = Math.floor(y0 + (gy / gridSize) * spanH);
+    const cy1 = Math.max(cy0 + 1, Math.floor(y0 + ((gy + 1) / gridSize) * spanH));
+    const stepY = Math.max(1, Math.floor((cy1 - cy0) / 4));
     for (let gx = 0; gx < gridSize; gx++) {
-      const px = Math.min(width - 1, Math.floor(((gx + 0.5) / gridSize) * width));
-      const idx = (py * width + px) * 4;
-      const luma = (77 * data[idx] + 150 * data[idx + 1] + 29 * data[idx + 2]) >> 8;
-      out[gy * gridSize + gx] = luma / 255;
+      const cx0 = Math.floor(x0 + (gx / gridSize) * spanW);
+      const cx1 = Math.max(cx0 + 1, Math.floor(x0 + ((gx + 1) / gridSize) * spanW));
+      const stepX = Math.max(1, Math.floor((cx1 - cx0) / 4));
+
+      let sum = 0;
+      let count = 0;
+      for (let py = cy0; py < cy1; py += stepY) {
+        for (let px = cx0; px < cx1; px += stepX) {
+          sum += samplePixelLuma(px, py);
+          count++;
+        }
+      }
+      out[gy * gridSize + gx] = count > 0 ? sum / count : 0;
     }
   }
   return out;
@@ -1121,11 +1234,37 @@ export function computeBoardFingerprint(
 
 export function computeFingerprintDiff(a: Float32Array | null, b: Float32Array | null): number {
   if (!a || !b || a.length === 0 || a.length !== b.length) return 1;
+  const n = a.length;
+  const diffs = new Float32Array(n);
   let sum = 0;
-  for (let i = 0; i < a.length; i++) {
-    sum += Math.abs(a[i] - b[i]);
+  for (let i = 0; i < n; i++) {
+    const d = Math.abs(a[i] - b[i]);
+    diffs[i] = d;
+    sum += d;
   }
-  return sum / a.length;
+  const meanAbsDiff = sum / n;
+
+  // Boost sensitivity to localized 2-square piece moves (~2-4% of board/frame area) while keeping
+  // identical or mildly noisy frames well below the 0.015 same_frame threshold.
+  const topK = Math.max(1, Math.min(4, Math.round(n * 0.02)));
+  const topVals = new Float32Array(topK);
+  for (let i = 0; i < n; i++) {
+    const d = diffs[i];
+    if (d <= topVals[topK - 1]) continue;
+    let j = topK - 1;
+    while (j > 0 && d > topVals[j - 1]) {
+      topVals[j] = topVals[j - 1];
+      j--;
+    }
+    topVals[j] = d;
+  }
+  let topSum = 0;
+  for (let i = 0; i < topK; i++) {
+    topSum += topVals[i];
+  }
+  const topKMeanAbsDiff = topSum / topK;
+
+  return clamp01(Math.max(meanAbsDiff, topKMeanAbsDiff * 0.25));
 }
 
 export function computeMeanCornerShift(a: BoardCorners | null, b: BoardCorners | null): number {
@@ -1993,14 +2132,58 @@ export function summarizeShadowComparisons(
  * Firebase Hosting -> Cloud Function Proxy Client (/api/vision)
  * ========================================================================== */
 
+const DEFAULT_HEALTH_TIMEOUT_MS = 10_000;
+const DEFAULT_VISION_PROXY_TIMEOUT_MS = 45_000;
+
+function createLinkedAbortTimeout(
+  timeoutMs: number,
+  externalSignal?: AbortSignal
+): { signal: AbortSignal; didTimeout: () => boolean; cleanup: () => void } {
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const onExternalAbort = () => {
+    controller.abort(externalSignal?.reason);
+  };
+
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort(externalSignal.reason);
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+
+  const timeoutId = setTimeout(() => {
+    timedOut = true;
+    controller.abort(new Error(`Request timed out after ${timeoutMs}ms`));
+  }, Math.max(10, timeoutMs));
+
+  return {
+    signal: controller.signal,
+    didTimeout: () => timedOut,
+    cleanup: () => {
+      clearTimeout(timeoutId);
+      if (externalSignal) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
+    },
+  };
+}
+
 export async function checkVisionProxyHealth(
   baseUrl = DEFAULT_VISION_PROXY_URL,
-  fetchFn: typeof fetch = fetch
+  fetchFn: typeof fetch = fetch,
+  options?: { signal?: AbortSignal; timeoutMs?: number }
 ): Promise<VlmProxyHealth> {
   const cleanBase = baseUrl.replace(/\/+$/, '');
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_HEALTH_TIMEOUT_MS;
+  const { signal, didTimeout, cleanup } = createLinkedAbortTimeout(timeoutMs, options?.signal);
+
   try {
     const resp = await fetchFn(`${cleanBase}/health`, {
       method: 'GET',
+      signal,
       headers: { Accept: 'application/json' },
     });
     const contentType = resp.headers.get('content-type') ?? '';
@@ -2012,19 +2195,31 @@ export async function checkVisionProxyHealth(
         error: 'Vision proxy not deployed yet (received non-JSON response).',
       };
     }
-    const data = (await resp.json()) as {
+
+    let data: {
       ok?: boolean;
       configured?: boolean;
       defaultModel?: string;
       allowedModels?: string[];
       error?: string;
     };
-    if (!resp.ok || !data.ok) {
+    try {
+      data = (await resp.json()) as typeof data;
+    } catch {
       return {
         checked: true,
         available: false,
         configured: false,
-        error: data.error ?? `Proxy health check failed (${resp.status})`,
+        error: 'Vision proxy health check returned empty or malformed JSON.',
+      };
+    }
+
+    if (!resp.ok || !data || !data.ok) {
+      return {
+        checked: true,
+        available: false,
+        configured: false,
+        error: data?.error ?? `Proxy health check failed (${resp.status})`,
       };
     }
     return {
@@ -2042,52 +2237,93 @@ export async function checkVisionProxyHealth(
       checked: true,
       available: false,
       configured: false,
-      error: err instanceof Error ? err.message : 'Unable to reach /api/vision proxy.',
+      error: didTimeout()
+        ? `Vision proxy health check timed out after ${Math.round(timeoutMs / 1000)}s.`
+        : err instanceof Error
+          ? err.message
+          : 'Unable to reach /api/vision proxy.',
     };
+  } finally {
+    cleanup();
   }
 }
 
 export async function requestVisionProxy(
   payload: VlmVisionRequestPayload,
-  options?: { baseUrl?: string; fetchFn?: typeof fetch; signal?: AbortSignal }
+  options?: {
+    baseUrl?: string;
+    fetchFn?: typeof fetch;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+    headers?: Record<string, string>;
+  }
 ): Promise<VlmVisionResponse> {
   const baseUrl = (options?.baseUrl ?? DEFAULT_VISION_PROXY_URL).replace(/\/+$/, '');
   const fetchFn = options?.fetchFn ?? fetch;
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_VISION_PROXY_TIMEOUT_MS;
 
-  const resp = await fetchFn(baseUrl, {
-    method: 'POST',
-    signal: options?.signal,
-    headers: {
-      'Content-Type': 'application/json',
-      Accept: 'application/json',
-    },
-    body: JSON.stringify({
-      mode: payload.mode,
-      imageBase64: payload.imageBase64,
-      model: payload.model,
-      shadowModel: payload.shadowModel,
-      expectedFen: payload.expectedFen,
-      expectedOrientation: payload.expectedOrientation,
-      hintCorners: payload.hintCorners ?? undefined,
-      legalMoves: payload.legalMoves,
-      pendingOpponentMove: payload.pendingOpponentMove,
-      changedSquaresHint: payload.changedSquaresHint,
-      hasBeforeAfterSplit: payload.hasBeforeAfterSplit,
-      hasGridOverlay: payload.hasGridOverlay,
-    }),
-  });
+  const callerHeaders = options?.headers ?? {};
+  const hasCallerAppCheck = Object.keys(callerHeaders).some(
+    (k) => k.toLowerCase() === 'x-firebase-appcheck'
+  );
+  const appCheckHeaders =
+    !hasCallerAppCheck && (!options?.fetchFn || isAppCheckConfigured())
+      ? await getAppCheckTokenHeader()
+      : {};
 
-  const contentType = resp.headers.get('content-type') ?? '';
-  if (!contentType.includes('application/json')) {
-    throw new Error(
-      'AI Vision proxy (/api/vision) is not deployed yet. Deploy the Firebase Cloud Function with OPENROUTER_API_KEY.'
-    );
+  const { signal, didTimeout, cleanup } = createLinkedAbortTimeout(timeoutMs, options?.signal);
+
+  try {
+    const resp = await fetchFn(baseUrl, {
+      method: 'POST',
+      signal,
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        ...appCheckHeaders,
+        ...callerHeaders,
+      },
+      body: JSON.stringify({
+        mode: payload.mode,
+        imageBase64: payload.imageBase64,
+        model: payload.model,
+        shadowModel: payload.shadowModel,
+        expectedFen: payload.expectedFen,
+        expectedOrientation: payload.expectedOrientation,
+        hintCorners: payload.hintCorners ?? undefined,
+        legalMoves: payload.legalMoves,
+        pendingOpponentMove: payload.pendingOpponentMove,
+        changedSquaresHint: payload.changedSquaresHint,
+        hasBeforeAfterSplit: payload.hasBeforeAfterSplit,
+        hasGridOverlay: payload.hasGridOverlay,
+      }),
+    });
+
+    const contentType = resp.headers.get('content-type') ?? '';
+    if (!contentType.includes('application/json')) {
+      throw new Error(
+        'AI Vision proxy (/api/vision) is not deployed yet. Deploy the Firebase Cloud Function with OPENROUTER_API_KEY.'
+      );
+    }
+
+    let data: Partial<VlmVisionResponse> & { error?: string };
+    try {
+      data = (await resp.json()) as Partial<VlmVisionResponse> & { error?: string };
+    } catch {
+      throw new Error('AI Vision proxy returned empty or malformed JSON response.');
+    }
+
+    if (!resp.ok || !data || !data.ok) {
+      throw new Error(data?.error ?? `AI Vision proxy failed (${resp.status})`);
+    }
+
+    return data as VlmVisionResponse;
+  } catch (err) {
+    if (didTimeout()) {
+      throw new Error(`AI Vision proxy timed out after ${Math.round(timeoutMs / 1000)}s.`);
+    }
+    throw err;
+  } finally {
+    cleanup();
   }
-
-  const data = (await resp.json()) as Partial<VlmVisionResponse> & { error?: string };
-  if (!resp.ok || !data.ok) {
-    throw new Error(data.error ?? `AI Vision proxy failed (${resp.status})`);
-  }
-
-  return data as VlmVisionResponse;
 }

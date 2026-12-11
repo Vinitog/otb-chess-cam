@@ -15,7 +15,21 @@ from dataclasses import dataclass
 import hashlib
 from pathlib import Path
 import sys
+import urllib.error
+import urllib.parse
 import urllib.request
+
+
+class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject any HTTP redirect that leaves https:// (prevents downgrade or file:// SSRF)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        parsed = urllib.parse.urlparse(newurl)
+        if parsed.scheme.lower() != "https":
+            raise urllib.error.URLError(
+                f"Blocked non-HTTPS redirect to {parsed.scheme or 'unknown'}:// URL"
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 @dataclass(frozen=True)
@@ -88,6 +102,10 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _build_https_opener() -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(_HttpsOnlyRedirectHandler)
+
+
 def download_artifact(
     artifact: ModelArtifact,
     dest_dir: Path,
@@ -95,6 +113,10 @@ def download_artifact(
     force: bool = False,
     verify: bool = True,
 ) -> Path:
+    parsed_url = urllib.parse.urlparse(artifact.url)
+    if parsed_url.scheme.lower() != "https":
+        raise ValueError(f"Refusing non-HTTPS artifact URL: {artifact.url!r}")
+
     dest_dir.mkdir(parents=True, exist_ok=True)
     target = dest_dir / artifact.filename
     if target.is_file() and not force:
@@ -103,38 +125,64 @@ def download_artifact(
             return target
         print(f"[warn] Existing {artifact.filename} checksum mismatch; re-downloading...")
 
+    max_bytes = int(max(artifact.size_mb * 2.0, 10.0) * 1024 * 1024)
     tmp_path = target.with_suffix(target.suffix + ".part")
     print(f"[download] {artifact.key} ({artifact.size_mb:.1f} MB) -> {target}")
     req = urllib.request.Request(
         artifact.url,
         headers={"User-Agent": "otb-chess-cam-server/0.1"},
     )
-    with urllib.request.urlopen(req, timeout=120) as resp, tmp_path.open("wb") as out:
-        total = int(resp.headers.get("Content-Length", "0") or 0)
-        downloaded = 0
-        while True:
-            chunk = resp.read(256 * 1024)
-            if not chunk:
-                break
-            out.write(chunk)
-            downloaded += len(chunk)
-            if total > 0:
-                pct = downloaded * 100.0 / total
-                print(f"\r  {downloaded / 1e6:.1f} / {total / 1e6:.1f} MB ({pct:.1f}%)", end="", flush=True)
-    print()
+    opener = _build_https_opener()
+    try:
+        with opener.open(req, timeout=120) as resp, tmp_path.open("wb") as out:
+            final_url = getattr(resp, "geturl", lambda: artifact.url)()
+            if final_url and urllib.parse.urlparse(final_url).scheme.lower() != "https":
+                raise RuntimeError(f"Blocked non-HTTPS final download URL: {final_url!r}")
 
-    if verify:
-        actual = sha256_file(tmp_path)
-        if actual != artifact.sha256:
-            tmp_path.unlink(missing_ok=True)
-            raise RuntimeError(
-                f"SHA-256 verification failed for {artifact.filename}: "
-                f"expected {artifact.sha256}, got {actual}"
-            )
-        print(f"[ok] SHA-256 verified: {actual[:16]}...")
+            raw_len = resp.headers.get("Content-Length", "0") if getattr(resp, "headers", None) else "0"
+            try:
+                total = int(raw_len or 0)
+            except ValueError:
+                total = 0
+            if total > max_bytes:
+                raise RuntimeError(
+                    f"Artifact Content-Length ({total} bytes) exceeds limit ({max_bytes} bytes)"
+                )
 
-    tmp_path.replace(target)
-    return target
+            downloaded = 0
+            while True:
+                chunk = resp.read(256 * 1024)
+                if not chunk:
+                    break
+                downloaded += len(chunk)
+                if downloaded > max_bytes:
+                    raise RuntimeError(
+                        f"Download for {artifact.filename} exceeded maximum allowed size ({max_bytes} bytes)"
+                    )
+                out.write(chunk)
+                if total > 0:
+                    pct = downloaded * 100.0 / total
+                    print(
+                        f"\r  {downloaded / 1e6:.1f} / {total / 1e6:.1f} MB ({pct:.1f}%)",
+                        end="",
+                        flush=True,
+                    )
+        print()
+
+        if verify:
+            actual = sha256_file(tmp_path)
+            if actual != artifact.sha256:
+                raise RuntimeError(
+                    f"SHA-256 verification failed for {artifact.filename}: "
+                    f"expected {artifact.sha256}, got {actual}"
+                )
+            print(f"[ok] SHA-256 verified: {actual[:16]}...")
+
+        tmp_path.replace(target)
+        return target
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def main(argv: list[str] | None = None) -> int:

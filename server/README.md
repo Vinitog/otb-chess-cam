@@ -13,21 +13,42 @@ cd /home/antigravity/otb-chess-cam/server
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 
-# Launch the server (binds to all interfaces on port 8765)
-.venv/bin/uvicorn main:app --host 0.0.0.0 --port 8765 --reload
+# Launch the server (binds to loopback 127.0.0.1 by default on port 8765)
+.venv/bin/uvicorn main:app --host 127.0.0.1 --port 8765 --reload
 ```
 
 Or from the repository root:
 
 ```bash
-server/.venv/bin/uvicorn server.main:app --host 0.0.0.0 --port 8765
+server/.venv/bin/uvicorn server.main:app --host 127.0.0.1 --port 8765
 ```
 
 Verify health:
 
 ```bash
-curl http://localhost:8765/api/health
+curl http://127.0.0.1:8765/api/health
 ```
+
+---
+
+## Security & Network Exposure
+
+- **Loopback by default:** Bind to `--host 127.0.0.1` for local development.
+- **Bearer token authentication (`OTB_API_TOKEN`):** **Required** before exposing the server on any non-loopback interface (LAN `--host 0.0.0.0`, Tailscale Serve/Funnel, or reverse proxy).
+  ```bash
+  export OTB_API_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+  .venv/bin/uvicorn main:app --host 0.0.0.0 --port 8765
+  ```
+  When `OTB_API_TOKEN` is set:
+  - All HTTP endpoints require `Authorization: Bearer <token>` (verified in constant time with `hmac.compare_digest`).
+  - WebSocket `/ws/cv` requires either `Authorization: Bearer <token>` or `?token=<token>` on the handshake URL; unauthenticated handshakes are rejected with close code `1008`.
+  - When `OTB_API_TOKEN` is unset, auth is disabled for local loopback development.
+- **CORS & WebSocket `Origin` validation (`OTB_CORS_ORIGINS`):**
+  Defaults to explicit localhost and app origins:
+  `http://localhost:5173,http://127.0.0.1:5173,http://localhost:4173,http://127.0.0.1:4173,https://otb-chess-cam.web.app,https://otb-chess-cam.firebaseapp.com`.
+  WebSocket handshakes with an unlisted `Origin` header are rejected before `accept()` with close code `1008`. Set `OTB_CORS_ORIGINS` to a comma-separated allowlist (or `*` only if you intentionally want wildcard access).
+- **Payload & decompression-bomb limits:**
+  Compressed uploads/frames are capped at **4 MiB** (~5.6 MB base64; oversized HTTP requests return `413 Payload Too Large`), and image headers are inspected lazily before pixel decoding to enforce dimensions in `[16, 4096]` per side and at most **16 megapixels**.
 
 ---
 
@@ -47,12 +68,14 @@ The `classical_opencv` engine works out-of-the-box with zero model downloads. To
 .venv/bin/python download_models.py --model chesscam-mobilenetv4-v5
 ```
 
+Catalog models are verified against pinned SHA-256 digests both during download and before loading in `ONNXSquareQueryEngine`.
+
 ---
 
 ## API & WebSocket Protocol
 
 ### `GET /api/health`
-Returns server status, registered engines (`ready`, `modelLoaded`, `runtime`, `details`), installed ML runtimes (`cv2`, `numpy`, `pillow`, `onnxruntime`, `ai_edge_litert`, `ultralytics`, `torch`), and detected GPU accelerators.
+Returns server status, registered engines (`ready`, `modelLoaded`, `runtime`, `details`), installed ML runtimes (`cv2`, `numpy`, `pillow`, `onnxruntime`, `ai_edge_litert`, `ultralytics`, `torch`), and detected GPU accelerators. Health probes inspect weights and cached runtime metadata without reloading heavy ML models from disk.
 
 ### `POST /api/cv/auto-corners`
 Estimates the 4 normalized board corners `[a8, h8, h1, a1]` using a 2-stage classical pipeline (OpenCV `findChessboardCornersSB(7x7)` homography extrapolation, falling back to contour quadrilateral search scored by internal 8x8 checkerboard periodicity).
@@ -99,7 +122,7 @@ Benchmarks a single frame (or stateful sequence when `session_id` is passed).
 
 ### `WS /ws/cv`
 Low-latency streaming channel for the PWA's `RemotePythonEngine`.
-1. **Configure session (JSON text frame):**
+1. **Configure session (JSON text frame — partial updates preserve omitted fields):**
    ```json
    {
      "type": "config",
@@ -113,10 +136,10 @@ Low-latency streaming channel for the PWA's `RemotePythonEngine`.
    Server replies with `{ "type": "config_ack", "ok": true, "engineId": "...", "ready": true, "modelLoaded": true, "details": {...} }`.
 2. **Stream frames:**
    - **Binary frame (lowest overhead):** raw JPEG or PNG bytes.
-   - **Base64 JSON frame:** `{ "type": "frame", "jpeg_b64": "...", "timestamp": 1733690000000 }`.
-   Server replies with the canonical `BoardObservation` JSON object.
+   - **Base64 JSON frame:** `{ "type": "frame", "jpeg_b64": "...", "timestamp": 1733690000000, "requestId": "req-1" }`.
+   Server replies with the canonical `BoardObservation` JSON object (echoing `requestId` when provided on JSON frames).
 3. **Reference management & keepalive:**
-   - `{ "type": "reset_reference" }` — next frame becomes the new reference baseline.
+   - `{ "type": "reset_reference" }` — next still frame becomes the new reference baseline.
    - `{ "type": "set_reference", "jpeg_b64": "..." }` — explicitly replace reference frame.
    - `{ "type": "ping" }` → `{ "type": "pong", "timestamp": ... }`.
 
@@ -126,16 +149,19 @@ Low-latency streaming channel for the PWA's `RemotePythonEngine`.
 
 Mobile browsers (iOS Safari, Android Chrome) **require a secure context (`https://`)** to grant `getUserMedia` camera access on non-localhost LAN origins — and an `https://` PWA cannot connect to an insecure `ws://` WebSocket (Mixed Content is blocked).
 
-Recommended setups for testing on a phone over Wi-Fi:
+Recommended setups for testing on a phone over Wi-Fi (always set `OTB_API_TOKEN` when exposing beyond loopback!):
 1. **Tailscale Serve / Tailscale Funnel (easiest):**
    ```bash
+   export OTB_API_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+   .venv/bin/uvicorn main:app --host 127.0.0.1 --port 8765
    tailscale serve --bg --https=8765 http://127.0.0.1:8765
    ```
-   Then point the PWA's `RemotePythonEngine` URL to `wss://<your-machine>.tailnet.ts.net:8765/ws/cv`.
+   Then point the PWA's `RemotePythonEngine` URL to `wss://<your-machine>.tailnet.ts.net:8765/ws/cv?token=<OTB_API_TOKEN>`.
 2. **Local HTTPS with `mkcert` + Uvicorn TLS:**
    ```bash
    mkcert -install
    mkcert 192.168.1.42 localhost 127.0.0.1
+   export OTB_API_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
    .venv/bin/uvicorn main:app --host 0.0.0.0 --port 8765 \
      --ssl-keyfile 192.168.1.42+2-key.pem \
      --ssl-certfile 192.168.1.42+2.pem
@@ -151,8 +177,12 @@ Recommended setups for testing on a phone over Wi-Fi:
 
 ## Plugging In Custom YOLO / ViT / PyTorch Models
 
-1. **Drop-in YOLO `.pt` checkpoint:**
-   Install Ultralytics (`pip install ultralytics`) and copy your trained chess piece checkpoint (e.g. `chess-yolov11.pt`) into `server/models/`. `YoloStubEngine` (`yolo_stub`) auto-discovers `*.pt` files and maps each piece's bounding-box bottom-center onto the 8x8 warped board to emit `64x13` canonical probabilities.
+1. **Drop-in YOLO `.pt` checkpoint (explicit opt-in required):**
+   PyTorch `.pt` checkpoints use Python `pickle` deserialization, which can execute arbitrary code if an untrusted file is placed in `server/models/`. Because of this risk, `YoloStubEngine` (`yolo_stub`) **does not auto-load** `.pt` files silently. To enable a trusted checkpoint:
+   - Install Ultralytics (`pip install ultralytics`)
+   - Copy your trained chess piece checkpoint (e.g. `chess-yolov11.pt`) into `server/models/`
+   - Explicitly opt in via `OTB_ALLOW_UNVERIFIED_YOLO_PT=1` (or pass `weights_path=...` programmatically)
+   `YoloStubEngine` maps each piece's bounding-box bottom-center onto the 8x8 warped board to emit `64x13` canonical probabilities.
 2. **Drop-in ONNX ViT / ConvNeXt / MobileNet:**
    Export your model to `.onnx` with output shape `(1, 64, 13)` in FEN square order (`a8..h1`) and canonical class order `[empty, wP, wN, wB, wR, wQ, wK, bP, bN, bB, bR, bQ, bK]`, then drop it into `server/models/`. `ONNXSquareQueryEngine` auto-detects NCHW/NHWC and input resolution.
 3. **Custom Python Engine class:**

@@ -214,3 +214,102 @@ def test_black_orientation_flips_board_180_degrees() -> None:
     assert obs.diff_scores is not None
     top2 = set(np.argsort(obs.diff_scores)[-2:].tolist())
     assert top2 == {square_to_index("e2"), square_to_index("e4")}
+
+
+def test_configure_corner_and_orientation_change_resets_ref_and_motion() -> None:
+    board_ref = render_synthetic_board(STARTING_POSITION)
+    cam_ref, corners = project_board_onto_table(board_ref)
+    engine = ClassicalOpenCVEngine(EngineConfig(corners=corners, orientation="white"))
+
+    engine.analyze(cam_ref, timestamp=100)
+    assert engine._ref_features is not None
+    assert engine._prev_motion_gray is not None
+
+    # Non-geometry change (debug overlay) must NOT drop reference
+    engine.configure(EngineConfig(corners=corners, orientation="white", include_debug_overlay=True))
+    assert engine._ref_features is not None
+    assert engine._prev_motion_gray is not None
+
+    # Changing orientation must reset both _ref_features and _prev_motion_gray
+    engine.configure(EngineConfig(corners=corners, orientation="black"))
+    assert engine._ref_features is None
+    assert engine._prev_motion_gray is None
+
+    # Re-establish baseline, then shift corners -> must reset both again
+    engine.analyze(cam_ref, timestamp=200)
+    assert engine._ref_features is not None
+    shifted = [[pt[0] + 0.01, pt[1]] for pt in corners]
+    engine.configure(EngineConfig(corners=shifted, orientation="black"))
+    assert engine._ref_features is None
+    assert engine._prev_motion_gray is None
+
+
+def test_motion_gated_reference_lock_skips_moving_frames() -> None:
+    board_ref = render_synthetic_board(STARTING_POSITION)
+    board_hand = render_synthetic_board(STARTING_POSITION, hand_box=(0.20, 0.25, 0.80, 0.95))
+    board_e4 = render_synthetic_board(_apply_move(STARTING_POSITION, [("e2", "e4")]))
+    cam_ref, corners = project_board_onto_table(board_ref)
+    cam_hand, _ = project_board_onto_table(board_hand, corners_norm=corners)
+    cam_e4, _ = project_board_onto_table(board_e4, corners_norm=corners)
+
+    engine = ClassicalOpenCVEngine(EngineConfig(corners=corners, motion_threshold=0.045))
+    # Establish initial motion history with cam_ref
+    engine.analyze(cam_ref, timestamp=100)
+    assert engine._ref_features is not None
+
+    # Reset reference and immediately send a high-motion hand frame -> must NOT lock baseline!
+    engine.reset_reference()
+    obs_moving = engine.analyze(cam_hand, timestamp=200)
+    assert obs_moving.motion_score >= engine.config.motion_threshold
+    assert engine._ref_features is None
+
+    # Send first post-hand frame (still high delta vs cam_hand) -> must NOT lock baseline!
+    obs_transition = engine.analyze(cam_e4, timestamp=300)
+    assert obs_transition.motion_score >= engine.config.motion_threshold
+    assert engine._ref_features is None
+
+    # Send second identical still frame -> motion < motion_threshold -> baseline locks!
+    obs_still = engine.analyze(cam_e4, timestamp=400)
+    assert obs_still.motion_score < engine.config.motion_threshold
+    assert not obs_still.is_hand_present
+    assert engine._ref_features is not None
+    assert max(obs_still.diff_scores) == 0.0
+
+
+def test_auto_corners_cached_across_frames_and_reused_by_set_reference(monkeypatch) -> None:
+    empty_board = render_synthetic_board(None)
+    cam_empty, _ = project_board_onto_table(empty_board)
+
+    engine = ClassicalOpenCVEngine(EngineConfig(auto_detect_corners=True))
+    calls = {"count": 0}
+    orig_detect = engine.detect_corners
+
+    def _counting_detect(frame_rgb):
+        calls["count"] += 1
+        return orig_detect(frame_rgb)
+
+    monkeypatch.setattr(engine, "detect_corners", _counting_detect)
+
+    # First set_reference_frame detects and caches corners & clears _prev_motion_gray
+    engine._prev_motion_gray = np.zeros((128, 128), dtype=np.float32)
+    engine.set_reference_frame(cam_empty)
+    assert calls["count"] == 1
+    assert engine._cached_auto_corners is not None
+    assert engine._prev_motion_gray is None
+
+    # Subsequent analyze calls reuse _cached_auto_corners without re-running detect_corners
+    obs1 = engine.analyze(cam_empty, timestamp=100)
+    obs2 = engine.analyze(cam_empty, timestamp=200)
+    assert calls["count"] == 1
+    assert obs1.detected_corners == engine._cached_auto_corners
+    assert obs2.detected_corners == engine._cached_auto_corners
+
+
+def test_pil_perspective_coeffs_degenerate_corners_raise_value_error() -> None:
+    import pytest
+    from server.engines.classical_opencv import _solve_pil_perspective_coeffs
+
+    collinear_src = np.array([[0.0, 0.0], [10.0, 10.0], [20.0, 20.0], [30.0, 30.0]], dtype=np.float32)
+    dst = np.array([[0.0, 0.0], [511.0, 0.0], [511.0, 511.0], [0.0, 511.0]], dtype=np.float32)
+    with pytest.raises(ValueError, match="Degenerate"):
+        _solve_pil_perspective_coeffs(collinear_src, dst)

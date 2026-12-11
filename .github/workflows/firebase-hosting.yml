@@ -27,30 +27,41 @@ jobs:
           node-version: 22
           cache: npm
 
-      - name: Install dependencies (runs postinstall copy:litert)
+      - name: Install dependencies (runs postinstall copy:litert & copy:ort)
         run: npm ci
 
-      - name: Verify LiteRT WASM assets exist
+      - name: Verify LiteRT and ONNX Runtime WASM assets exist
         run: |
           ls -lh public/litert/2.6.0/
           test -f public/litert/2.6.0/litert_wasm_internal.wasm
           test -f public/litert/2.6.0/litert_wasm_threaded_internal.wasm
+          ls -lh public/ort/
+          test -f public/ort/ort-wasm-simd-threaded.wasm
 
       - name: Typecheck
         run: npm run typecheck
 
-      - name: Build Firebase Functions proxy
-        run: npm --prefix functions ci && npm --prefix functions run build
+      - name: Build & test Firebase Functions proxy
+        run: npm --prefix functions ci && npm --prefix functions test
 
       - name: Run unit & integration tests
         run: npm test
 
       - name: Build production PWA bundle
+        env:
+          VITE_FIREBASE_API_KEY: ${{ vars.VITE_FIREBASE_API_KEY }}
+          VITE_FIREBASE_AUTH_DOMAIN: ${{ vars.VITE_FIREBASE_AUTH_DOMAIN }}
+          VITE_FIREBASE_PROJECT_ID: ${{ vars.VITE_FIREBASE_PROJECT_ID }}
+          VITE_FIREBASE_STORAGE_BUCKET: ${{ vars.VITE_FIREBASE_STORAGE_BUCKET }}
+          VITE_FIREBASE_MESSAGING_SENDER_ID: ${{ vars.VITE_FIREBASE_MESSAGING_SENDER_ID }}
+          VITE_FIREBASE_APP_ID: ${{ vars.VITE_FIREBASE_APP_ID }}
+          VITE_FIREBASE_APPCHECK_RECAPTCHA_KEY: ${{ vars.VITE_FIREBASE_APPCHECK_RECAPTCHA_KEY }}
         run: |
           npm run build
           test -f dist/index.html
           test -f dist/sw.js
           test -f dist/litert/2.6.0/litert_wasm_internal.wasm
+          test -f dist/ort/ort-wasm-simd-threaded.wasm
 
       - name: Check Firebase deployment configuration
         id: firebase-config

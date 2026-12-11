@@ -41,7 +41,6 @@ import {
   ALLOWED_VLM_MODEL_IDS,
   ClassicalDiffEngine,
   DEFAULT_AI_VISION_SETTINGS,
-  DEFAULT_REMOTE_WS_URL,
   HybridVisionEngine,
   NeuralWasmEngine,
   RemotePythonEngine,
@@ -108,6 +107,8 @@ import {
 
 export type PlatformId = 'maia3' | 'lichess';
 
+const DEFAULT_CONTROLLER_REMOTE_WS_URL = 'ws://localhost:8765/ws/cv';
+
 export interface Maia3UiSettings {
   maiaElo: number;
   playerElo: number;
@@ -142,6 +143,8 @@ export interface AiVisionLastResult {
   fallbackUsed: boolean;
   fallbackFromModel: string | null;
   shadowComparison: VlmShadowComparison | null;
+  fen?: string;
+  gameId?: string | null;
 }
 
 export interface BoardSetupCheckState {
@@ -420,10 +423,13 @@ export function useOtbGameController(): OtbGameController {
   }
 
   // Vision engine ref (defaults to 'hybrid-neural': Classical Diff ready instantly + MobileNetV4 v5 auto-cached in background)
+  // Pass corners: null until board is calibrated so Black-at-bottom boards are not flipped 180° pre-calibration.
   const visionEngineRef = useRef<BoardVisionEngine | null>(null);
+  const visionEngineDisposedRef = useRef<boolean>(false);
+  const engineSwitchReqIdRef = useRef<number>(0);
   if (!visionEngineRef.current) {
     const hybrid = new HybridVisionEngine({
-      corners: DEFAULT_BOARD_CORNERS,
+      corners: null,
       orientation: 'white',
     });
     visionEngineRef.current = hybrid;
@@ -433,9 +439,17 @@ export function useOtbGameController(): OtbGameController {
   const captureVideoRef = useRef<HTMLVideoElement | null>(null);
   const captureCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const cameraReqIdRef = useRef<number>(0);
   const inFlightFrameRef = useRef<boolean>(false);
+  const frameReqSeqRef = useRef<number>(0);
   const captureRefNextFrameRef = useRef<boolean>(false);
   const wakeLockSentinelRef = useRef<WakeLockSentinelLike | null>(null);
+  const wakeLockGenRef = useRef<number>(0);
+  const cornerEpochRef = useRef<number>(0);
+  const lastRejectedMoveRef = useRef<{ gameId: string | null; uci: string; atMs: number } | null>(
+    null
+  );
+  const preCommitRefRef = useRef<{ fen: string; imageData: ImageData } | null>(null);
 
   // React state slices
   const [snapshot, setSnapshot] = useState<GameSyncSnapshot>(() =>
@@ -500,7 +514,7 @@ export function useOtbGameController(): OtbGameController {
   const [neuralProgress, setNeuralProgress] =
     useState<NeuralDownloadProgress>(DEFAULT_NEURAL_PROGRESS);
   const [remoteSettings, setRemoteSettings] = useState<RemoteServerUiSettings>({
-    wsUrl: DEFAULT_REMOTE_WS_URL,
+    wsUrl: DEFAULT_CONTROLLER_REMOTE_WS_URL,
     serverEngine: 'classical_opencv',
     includeDebugOverlay: true,
   });
@@ -561,6 +575,7 @@ export function useOtbGameController(): OtbGameController {
   const lastObservationRef = useRef<BoardObservation | null>(null);
   const lastCleanFrameRef = useRef<{ imageData: ImageData; timestamp: number } | null>(null);
   const referenceFrameImageDataRef = useRef<ImageData | null>(null);
+  const referenceFrameFenRef = useRef<string | null>(null);
   const uncertainSinceMsRef = useRef<number | null>(null);
   const lastEscalatedAtRef = useRef<number>(0);
   const lastEscalatedFingerprintRef = useRef<Float32Array | null>(null);
@@ -613,6 +628,22 @@ export function useOtbGameController(): OtbGameController {
     return platformIdRef.current === 'lichess'
       ? lichessAdapterRef.current!
       : maiaAdapterRef.current!;
+  }, []);
+
+  const reprojectReferenceFrameIfValid = useCallback((eng: BoardVisionEngine | null) => {
+    if (!eng || eng instanceof SimulatedCameraEngine) return;
+    const refImg = referenceFrameImageDataRef.current;
+    const refFen = referenceFrameFenRef.current;
+    const snap = stateMachineRef.current?.getSnapshot();
+    if (!refImg || !refFen || !snap) return;
+    if (
+      snap.phase !== 'IDLE' &&
+      snap.phase !== 'CALIBRATING' &&
+      snap.phase !== 'GAME_OVER' &&
+      refFen === snap.currentFen
+    ) {
+      eng.setReferenceFrame?.(refImg, refFen);
+    }
   }, []);
 
   /**
@@ -677,7 +708,19 @@ export function useOtbGameController(): OtbGameController {
           }
 
           case 'SUBMIT_MOVE': {
-            // New position after player move -> clear escalation cooldown immediately
+            // Preserve pre-move clean reference so a rejected move can restore it
+            if (
+              referenceFrameImageDataRef.current &&
+              referenceFrameFenRef.current === action.move.fenBefore
+            ) {
+              preCommitRefRef.current = {
+                fen: action.move.fenBefore,
+                imageData: referenceFrameImageDataRef.current,
+              };
+            } else {
+              preCommitRefRef.current = null;
+            }
+            // New position after player move -> clear escalation cooldown & stale AI sync banner
             uncertainSinceMsRef.current = null;
             lastEscalatedAtRef.current = 0;
             lastEscalatedFingerprintRef.current = null;
@@ -685,11 +728,58 @@ export function useOtbGameController(): OtbGameController {
             lastAiSpokenMismatchFpRef.current = null;
             consecutiveUnchangedRef.current = 0;
             setAiVisionError(null);
+            setAiVisionLastResult((prev) => (prev?.mode === 'calibrate' ? prev : null));
+
             const adapter = getActivePlatform();
+            const submitGameId = snap.gameId;
+            const submittedUci = action.uci.trim().toLowerCase();
+            const submitStartedAt = Date.now();
             void adapter.submitMove(action.uci).catch((err) => {
               const reason = err instanceof Error ? err.message : String(err);
+              const errCode =
+                typeof err === 'object' && err !== null && 'code' in err
+                  ? String((err as { code?: unknown }).code ?? '')
+                  : '';
+              const alreadyEmittedRejection =
+                errCode === 'MOVE_REJECTED' ||
+                errCode === 'INVALID_UCI' ||
+                (lastRejectedMoveRef.current !== null &&
+                  lastRejectedMoveRef.current.uci === submittedUci &&
+                  lastRejectedMoveRef.current.atMs >= submitStartedAt &&
+                  (!submitGameId || lastRejectedMoveRef.current.gameId === submitGameId));
+
               setPlatformError(`Failed to send ${action.move.san}: ${reason}`);
-              speakSystemError(`Move ${action.move.spokenShort} failed to send. ${reason}`);
+
+              if (!alreadyEmittedRejection) {
+                // Non-400 error (429 / 5xx / network failure): adapter did not emit moveRejected.
+                // Synthesize one into the state machine to roll back out of WAITING_OPPONENT_ONLINE
+                // / GAME_OVER cleanly instead of deadlocking (and avoid double-speaking).
+                const latestSm = stateMachineRef.current!;
+                captureRefNextFrameRef.current = false;
+                const rollbackActions = latestSm.onPlatformEvent(
+                  {
+                    type: 'moveRejected',
+                    gameId: submitGameId ?? latestSm.getSnapshot().gameId ?? '',
+                    uci: action.uci,
+                    reason,
+                  },
+                  Date.now()
+                );
+                const rolledSnap = latestSm.getSnapshot();
+                if (
+                  preCommitRefRef.current &&
+                  preCommitRefRef.current.fen === rolledSnap.currentFen
+                ) {
+                  visionEngineRef.current?.setReferenceFrame?.(
+                    preCommitRefRef.current.imageData,
+                    preCommitRefRef.current.fen
+                  );
+                  referenceFrameImageDataRef.current = preCommitRefRef.current.imageData;
+                  referenceFrameFenRef.current = preCommitRefRef.current.fen;
+                }
+                executeSyncActions(rollbackActions);
+                syncSnapshot();
+              }
             });
             break;
           }
@@ -706,6 +796,7 @@ export function useOtbGameController(): OtbGameController {
               // BEFORE panel stays fresh for both Hybrid and pure Neural engines).
               engine?.setReferenceFrame?.(verifiedFrame, action.fen);
               referenceFrameImageDataRef.current = verifiedFrame;
+              referenceFrameFenRef.current = action.fen;
               sm.acknowledgeReferenceFrame();
               captureRefNextFrameRef.current = false;
             } else {
@@ -723,18 +814,54 @@ export function useOtbGameController(): OtbGameController {
         }
       }
     },
-    [getActivePlatform, speakSystemError]
+    [getActivePlatform, syncSnapshot]
   );
 
   // StrictMode-safe resource lifecycle:
-  // Re-creates AudioFeedbackManager if disposed during React dev double-mount, subscribes log
-  // updates, auto-downloads/caches MobileNetV4 v5 + Maia-3 23M in background, and cleans up.
+  // Re-creates AudioFeedbackManager and VisionEngine if disposed during React dev double-mount,
+  // subscribes log updates, auto-downloads/caches MobileNetV4 v5 + Maia-3 23M in background, and cleans up.
   useEffect(() => {
     let cancelled = false;
 
     if (audioDisposedRef.current || !audioManagerRef.current) {
       audioManagerRef.current = new AudioFeedbackManager({ settings: audioSettingsRef.current });
       audioDisposedRef.current = false;
+    }
+
+    if (visionEngineDisposedRef.current || !visionEngineRef.current) {
+      visionEngineDisposedRef.current = false;
+      const calibratedCorners = isBoardCalibratedRef.current ? cornersRef.current : null;
+      const curId = engineIdRef.current;
+      if (curId === 'simulated') {
+        visionEngineRef.current = new SimulatedCameraEngine({
+          initialFen: stateMachineRef.current!.getSnapshot().currentFen,
+          outputMode: 'hybrid',
+        });
+      } else if (curId === 'classical-diff') {
+        visionEngineRef.current = new ClassicalDiffEngine({
+          corners: cornersRef.current,
+          orientation: orientationRef.current,
+        });
+      } else if (curId === 'neural-wasm') {
+        visionEngineRef.current = new NeuralWasmEngine({
+          orientation: orientationRef.current,
+          corners: calibratedCorners,
+        });
+      } else if (curId === 'remote-python') {
+        const cfg = remoteSettingsRef.current;
+        visionEngineRef.current = new RemotePythonEngine({
+          wsUrl: cfg.wsUrl,
+          serverEngine: cfg.serverEngine,
+          orientation: 'white',
+          corners: cornersRef.current,
+          includeDebugOverlay: cfg.includeDebugOverlay,
+        });
+      } else {
+        visionEngineRef.current = new HybridVisionEngine({
+          corners: calibratedCorners,
+          orientation: orientationRef.current,
+        });
+      }
     }
 
     const audio = audioManagerRef.current;
@@ -747,7 +874,7 @@ export function useOtbGameController(): OtbGameController {
     let unsubNeuralProg: (() => void) | null = null;
     if (eng instanceof HybridVisionEngine || eng instanceof NeuralWasmEngine) {
       unsubNeuralProg = eng.onProgress((p) => {
-        if (!cancelled) setNeuralProgress(p);
+        if (!cancelled && visionEngineRef.current === eng) setNeuralProgress(p);
       });
     }
 
@@ -852,10 +979,19 @@ export function useOtbGameController(): OtbGameController {
           setPlatformError(event.message);
           speakSystemError(event.message, 'urgent');
         }
+      } else if (event.type === 'moveRejected') {
+        lastRejectedMoveRef.current = {
+          gameId: event.gameId || sm.getSnapshot().gameId,
+          uci: event.uci.trim().toLowerCase(),
+          atMs: Date.now(),
+        };
+        captureRefNextFrameRef.current = false;
       } else if (event.type === 'gameStart') {
         setIsSeeking(false);
         setPlatformError(null);
         setTimeScrambleDismissedGameId(null);
+        preCommitRefRef.current = null;
+        setAiVisionLastResult((prev) => (prev?.mode === 'calibrate' ? prev : null));
 
         const { corners: nextCorners, orientation: nextOrientation } =
           resolveGameStartOrientationAndCorners({
@@ -894,7 +1030,15 @@ export function useOtbGameController(): OtbGameController {
           setupRecheckChangedSinceMsRef.current = null;
           setBoardSetupCheck(DEFAULT_BOARD_SETUP_CHECK);
         } else {
-          syncEngineOrientationAndCorners(eng, nextCorners, nextOrientation);
+          if (isBoardCalibratedRef.current) {
+            syncEngineOrientationAndCorners(eng, nextCorners, nextOrientation);
+          } else if (
+            eng instanceof HybridVisionEngine ||
+            eng instanceof ClassicalDiffEngine ||
+            eng instanceof NeuralWasmEngine
+          ) {
+            eng.setOrientation(nextOrientation);
+          }
           setupMismatchFingerprintRef.current = null;
           setupRecheckChangedSinceMsRef.current = null;
           if (
@@ -926,6 +1070,20 @@ export function useOtbGameController(): OtbGameController {
       }
 
       const actions = sm.onPlatformEvent(event, Date.now());
+      if (event.type === 'moveRejected') {
+        const rolledSnap = sm.getSnapshot();
+        if (
+          preCommitRefRef.current &&
+          preCommitRefRef.current.fen === rolledSnap.currentFen
+        ) {
+          visionEngineRef.current?.setReferenceFrame?.(
+            preCommitRefRef.current.imageData,
+            preCommitRefRef.current.fen
+          );
+          referenceFrameImageDataRef.current = preCommitRefRef.current.imageData;
+          referenceFrameFenRef.current = preCommitRefRef.current.fen;
+        }
+      }
       executeSyncActions(actions);
       syncSnapshot();
     };
@@ -997,8 +1155,9 @@ export function useOtbGameController(): OtbGameController {
       });
   }, [speakSystemError]);
 
-  // WakeLock management: keep screen awake while active game is running
+  // WakeLock management: keep screen awake while active game or camera is running
   const releaseWakeLock = useCallback(async () => {
+    wakeLockGenRef.current += 1;
     const sentinel = wakeLockSentinelRef.current;
     wakeLockSentinelRef.current = null;
     if (sentinel && !sentinel.released) {
@@ -1018,8 +1177,17 @@ export function useOtbGameController(): OtbGameController {
       setWakeLockActive(true);
       return;
     }
+    const gen = ++wakeLockGenRef.current;
     try {
       const sentinel = await navigator.wakeLock.request('screen');
+      if (gen !== wakeLockGenRef.current) {
+        try {
+          await sentinel.release();
+        } catch {
+          // Ignore release errors
+        }
+        return;
+      }
       wakeLockSentinelRef.current = sentinel;
       setWakeLockActive(true);
       sentinel.addEventListener?.('release', () => {
@@ -1029,7 +1197,9 @@ export function useOtbGameController(): OtbGameController {
         }
       });
     } catch {
-      setWakeLockActive(false);
+      if (gen === wakeLockGenRef.current) {
+        setWakeLockActive(false);
+      }
     }
   }, [wakeLockSupported]);
 
@@ -1041,7 +1211,7 @@ export function useOtbGameController(): OtbGameController {
   useEffect(() => {
     if (wakeLockEnabled && (isGameActive || cameraActive)) {
       void acquireWakeLock();
-    } else if (!wakeLockEnabled) {
+    } else {
       void releaseWakeLock();
     }
   }, [wakeLockEnabled, isGameActive, cameraActive, acquireWakeLock, releaseWakeLock]);
@@ -1086,12 +1256,17 @@ export function useOtbGameController(): OtbGameController {
           snap.pendingOpponent &&
           !aiVisionBusyRef.current
         ) {
-          const cfg = sm.getConfig();
-          if (cfg.repeatOpponentMoveMs <= 0) {
-            setRepeatCountdownMs(0);
+          const nextRepeatAtMs = snap.pendingOpponent.nextRepeatAtMs;
+          if (typeof nextRepeatAtMs === 'number') {
+            setRepeatCountdownMs(Math.max(0, nextRepeatAtMs - now));
           } else {
-            const elapsed = now - snap.pendingOpponent.lastAnnouncedAtMs;
-            setRepeatCountdownMs(Math.max(0, cfg.repeatOpponentMoveMs - elapsed));
+            const cfg = sm.getConfig();
+            if (cfg.repeatOpponentMoveMs <= 0) {
+              setRepeatCountdownMs(0);
+            } else {
+              const elapsed = now - snap.pendingOpponent.lastAnnouncedAtMs;
+              setRepeatCountdownMs(Math.max(0, cfg.repeatOpponentMoveMs - elapsed));
+            }
           }
         } else {
           setRepeatCountdownMs(0);
@@ -1135,10 +1310,11 @@ export function useOtbGameController(): OtbGameController {
 
   // Vision processing loop: ~12 FPS (~85ms) for camera engines, ~150ms for Simulated dry-run
   useEffect(() => {
+    let cancelled = false;
     const intervalMs = engineId === 'simulated' ? 150 : 85;
 
     const timer = window.setInterval(() => {
-      if (inFlightFrameRef.current) return;
+      if (cancelled || inFlightFrameRef.current) return;
       const engine = visionEngineRef.current;
       if (!engine) return;
       if (engine.isReady && !engine.isReady()) return;
@@ -1152,7 +1328,7 @@ export function useOtbGameController(): OtbGameController {
         fen: snap.currentFen,
         expectedFen: snap.pendingOpponent?.move.fenAfter ?? null,
         playerColor: snap.playerColor,
-        corners: cornersRef.current,
+        corners: isBoardCalibratedRef.current ? cornersRef.current : null,
         captureReference: shouldCaptureRef,
       };
 
@@ -1172,18 +1348,34 @@ export function useOtbGameController(): OtbGameController {
         return;
       }
 
-      if (!cameraActive) return;
+      if (!cameraActive || !streamRef.current) return;
       const imageData = captureCurrentFrameImageData();
       if (!imageData) return;
 
+      const reqEngine = engine;
+      const reqGameId = snap.gameId;
+      const reqPosKey = `${snap.gameId ?? ''}|${snap.currentFen}|${snap.phase}|${snap.pendingOpponent?.move.uci ?? ''}`;
+      const frameReqId = ++frameReqSeqRef.current;
       inFlightFrameRef.current = true;
-      void engine
+
+      void reqEngine
         .processFrame(imageData, frameCtx)
         .then((obs) => {
+          if (cancelled || visionEngineRef.current !== reqEngine || !streamRef.current) {
+            return;
+          }
+
+          const currentSnap = sm.getSnapshot();
           const isStillCleanFrame = !obs.isHandPresent && obs.motionScore <= 0.12;
-          if (shouldCaptureRef && isStillCleanFrame) {
+          if (
+            shouldCaptureRef &&
+            isStillCleanFrame &&
+            currentSnap.gameId === reqGameId &&
+            currentSnap.currentFen === frameCtx.fen
+          ) {
             captureRefNextFrameRef.current = false;
             referenceFrameImageDataRef.current = imageData;
+            referenceFrameFenRef.current = frameCtx.fen;
             sm.acknowledgeReferenceFrame();
           }
           if (isStillCleanFrame) {
@@ -1201,25 +1393,34 @@ export function useOtbGameController(): OtbGameController {
             setCornersState(obs.detectedCorners);
           }
 
+          // Abort feeding observation if logical game/position changed while processFrame was in-flight
+          const currentPosKey = `${currentSnap.gameId ?? ''}|${currentSnap.currentFen}|${currentSnap.phase}|${currentSnap.pendingOpponent?.move.uci ?? ''}`;
+          if (currentPosKey !== reqPosKey) {
+            return;
+          }
+
           // Silence repetitive opponent-move reminders as soon as a hand enters the frame,
           // but NEVER cut off an active MISMATCH_WARNING ("Wrong move..." / "Illegal move...")
           // while the player is still listening to which square needs to be fixed.
-          if (obs.isHandPresent && snap.pendingOpponent) {
+          if (obs.isHandPresent && currentSnap.pendingOpponent) {
             audioManagerRef.current?.cancelSpeechForTypes(['REPEAT_OPPONENT_MOVE']);
           }
 
           // While a game-start board setup mismatch is active, pause move tracking so resetting
           // misplaced pieces never submits a phantom move, and automatically re-verify once settled.
           if (
-            snap.gameId &&
+            currentSnap.gameId &&
             boardSetupCheckRef.current.status === 'mismatch' &&
-            boardSetupCheckRef.current.gameId === snap.gameId &&
-            snap.phase !== 'TIME_SCRAMBLE' &&
-            snap.phase !== 'GAME_OVER' &&
-            snap.phase !== 'IDLE'
+            boardSetupCheckRef.current.gameId === currentSnap.gameId &&
+            currentSnap.phase !== 'TIME_SCRAMBLE' &&
+            currentSnap.phase !== 'GAME_OVER' &&
+            currentSnap.phase !== 'IDLE'
           ) {
             if (isStillCleanFrame && !aiVisionBusyRef.current) {
-              const boardFp = computeBoardFingerprint(imageData, cornersRef.current);
+              const boardFp = computeBoardFingerprint(
+                imageData,
+                isBoardCalibratedRef.current ? cornersRef.current : null
+              );
               const fpDiff = computeFingerprintDiff(setupMismatchFingerprintRef.current, boardFp);
               const nowMs = Date.now();
               if (fpDiff >= 0.02) {
@@ -1300,14 +1501,15 @@ export function useOtbGameController(): OtbGameController {
                 }
               }
               if (probScores && maxProbDisagree < 0.35) {
-                engine.setReferenceFrame?.(imageData, nextSnap.currentFen);
+                reqEngine.setReferenceFrame?.(imageData, nextSnap.currentFen);
                 referenceFrameImageDataRef.current = imageData;
+                referenceFrameFenRef.current = nextSnap.currentFen;
               }
             }
           }
 
-          // Reset auto-escalation cooldown whenever the logical position or pending opponent move advances
-          const posKey = `${nextSnap.currentFen}|${nextSnap.pendingOpponent?.move.uci ?? ''}`;
+          // Reset auto-escalation cooldown and stale AI sync banner whenever position advances
+          const posKey = `${nextSnap.gameId ?? ''}|${nextSnap.currentFen}|${nextSnap.pendingOpponent?.move.uci ?? ''}`;
           if (posKey !== lastEscalationPosKeyRef.current) {
             lastEscalationPosKeyRef.current = posKey;
             uncertainSinceMsRef.current = null;
@@ -1317,6 +1519,7 @@ export function useOtbGameController(): OtbGameController {
             lastAiSpokenMismatchFpRef.current = null;
             consecutiveUnchangedRef.current = 0;
             setAiVisionError(null);
+            setAiVisionLastResult((prev) => (prev?.mode === 'calibrate' ? prev : null));
           }
 
           // Event-driven auto-escalation to Hydrogen when local CV is stuck/uncertain
@@ -1335,14 +1538,17 @@ export function useOtbGameController(): OtbGameController {
               uncertainSinceMsRef.current = nowMs;
             }
             const uncertainDurationMs = nowMs - uncertainSinceMsRef.current;
-            const fp = computeBoardFingerprint(imageData, cornersRef.current);
+            const fp = computeBoardFingerprint(
+              imageData,
+              isBoardCalibratedRef.current ? cornersRef.current : null
+            );
             const fpDiff = computeFingerprintDiff(lastEscalatedFingerprintRef.current, fp);
             // If the physical board genuinely changed after an earlier escalation, allow a prompt re-check
             // while keeping the full 8s cooldown + same_frame dedupe for static frames.
             const effectiveCooldownMs = fpDiff >= 0.025 ? 2500 : 8000;
             const gate = shouldAutoEscalateToVlm({
               enabled: aiVisionSettingsRef.current.autoEscalateOnUncertain,
-              cameraActive: true,
+              cameraActive: Boolean(streamRef.current),
               tabVisible:
                 typeof document === 'undefined' ? true : document.visibilityState === 'visible',
               isBusy: aiVisionBusyRef.current,
@@ -1369,15 +1575,22 @@ export function useOtbGameController(): OtbGameController {
           }
         })
         .catch((err) => {
+          if (cancelled || visionEngineRef.current !== reqEngine) return;
           const msg = err instanceof Error ? err.message : String(err);
           setEngineError(msg);
         })
         .finally(() => {
-          inFlightFrameRef.current = false;
+          if (frameReqSeqRef.current === frameReqId) {
+            inFlightFrameRef.current = false;
+          }
         });
     }, intervalMs);
 
-    return () => window.clearInterval(timer);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      inFlightFrameRef.current = false;
+    };
   }, [engineId, cameraActive, captureCurrentFrameImageData, executeSyncActions, setBoardSetupCheck]);
 
   // Camera controls (strictly stops previous tracks before requesting new camera!)
@@ -1387,8 +1600,11 @@ export function useOtbGameController(): OtbGameController {
   }, []);
 
   const stopCamera = useCallback(() => {
+    cameraReqIdRef.current += 1;
     stopMediaStreamTracks(streamRef.current);
     streamRef.current = null;
+    referenceFrameImageDataRef.current = null;
+    referenceFrameFenRef.current = null;
     if (captureVideoRef.current) {
       captureVideoRef.current.srcObject = null;
     }
@@ -1405,17 +1621,20 @@ export function useOtbGameController(): OtbGameController {
     try {
       const nextZoom = await applyTrackZoom(stream, zoom);
       setCameraZoomState(nextZoom);
-      // Changing focal length changes board framing — prompt fresh alignment
+      // Changing focal length changes board framing — invalidate old reference & prompt fresh alignment
+      referenceFrameImageDataRef.current = null;
+      referenceFrameFenRef.current = null;
       setIsBoardCalibrated(false);
     } catch {
       // Ignore transient zoom constraint rejections on mobile drivers
     }
-  }, []);
+  }, [setIsBoardCalibrated]);
 
   const startCamera = useCallback(
     async (opts?: { deviceId?: string | null; facingMode?: 'environment' | 'user' }) => {
       void unlockAudio();
       setCameraError(null);
+      const reqId = ++cameraReqIdRef.current;
       const prevStream = streamRef.current;
       const prevTrackDeviceId =
         prevStream?.getVideoTracks?.()[0]?.getSettings?.().deviceId ?? null;
@@ -1432,6 +1651,17 @@ export function useOtbGameController(): OtbGameController {
           height: 720,
           frameRate: 15,
         });
+
+        // Superseded by stopCamera(), another startCamera(), or unmount while awaiting permission
+        if (reqId !== cameraReqIdRef.current) {
+          stopMediaStreamTracks(nextStream);
+          return;
+        }
+
+        // Stop any interim stream that may have been assigned before installing nextStream
+        if (streamRef.current && streamRef.current !== nextStream) {
+          stopMediaStreamTracks(streamRef.current);
+        }
 
         const nextTrackDeviceId =
           nextStream.getVideoTracks?.()[0]?.getSettings?.().deviceId ?? null;
@@ -1450,6 +1680,8 @@ export function useOtbGameController(): OtbGameController {
         }
         if (sensorChanged) {
           hasCalibratedWithAiRef.current = false;
+          referenceFrameImageDataRef.current = null;
+          referenceFrameFenRef.current = null;
           setIsBoardCalibrated(false);
           lastObservationRef.current = null;
           setLastObservation(null);
@@ -1471,13 +1703,29 @@ export function useOtbGameController(): OtbGameController {
           }
         }
 
+        if (reqId !== cameraReqIdRef.current) {
+          if (streamRef.current === nextStream) {
+            stopMediaStreamTracks(nextStream);
+            streamRef.current = null;
+          }
+          return;
+        }
+
         setCameraActive(true);
         setCameraZoomState(readTrackZoomCapabilities(nextStream));
         await refreshCameraDevices();
       } catch (err) {
+        if (reqId !== cameraReqIdRef.current) return;
+        stopMediaStreamTracks(streamRef.current);
+        streamRef.current = null;
+        if (captureVideoRef.current) {
+          captureVideoRef.current.srcObject = null;
+        }
+        setCameraStream(null);
+        setCameraActive(false);
+        setCameraZoomState({ ...DEFAULT_CAMERA_ZOOM });
         const msg = err instanceof Error ? err.message : String(err);
         setCameraError(msg);
-        setCameraActive(false);
         speakSystemError(`Camera error: ${msg}`, 'high');
       }
     },
@@ -1508,9 +1756,14 @@ export function useOtbGameController(): OtbGameController {
   // Cleanup camera, engine, wake lock, and audio on unmount
   useEffect(() => {
     return () => {
+      cameraReqIdRef.current += 1;
+      engineSwitchReqIdRef.current += 1;
       stopMediaStreamTracks(streamRef.current);
+      streamRef.current = null;
       void releaseWakeLock();
+      visionEngineDisposedRef.current = true;
       void visionEngineRef.current?.dispose();
+      visionEngineRef.current = null;
       audioManagerRef.current?.dispose();
       audioDisposedRef.current = true;
       void maiaAdapterRef.current?.disconnect();
@@ -1518,61 +1771,91 @@ export function useOtbGameController(): OtbGameController {
     };
   }, [releaseWakeLock]);
 
-  // Vision Engine Switcher
+  // Vision Engine Switcher (monotonic request ID prevents stale async init races)
   const selectVisionEngine = useCallback(
     async (nextId: VisionEngineId) => {
+      const reqId = ++engineSwitchReqIdRef.current;
       setEngineError(null);
       setEngineLoading(true);
       setEngineReady(false);
       lastObservationRef.current = null;
       setLastObservation(null);
 
+      const prevEngine = visionEngineRef.current;
+      visionEngineRef.current = null;
       try {
-        await visionEngineRef.current?.dispose();
+        await prevEngine?.dispose();
       } catch {
         // Ignore previous engine dispose errors
       }
 
+      if (reqId !== engineSwitchReqIdRef.current) return;
+
       engineIdRef.current = nextId;
       setEngineId(nextId);
 
-      try {
-        let nextEngine: BoardVisionEngine;
+      const calibratedCorners = isBoardCalibratedRef.current ? cornersRef.current : null;
+      let candidateEngine: BoardVisionEngine | null = null;
 
+      try {
         if (nextId === 'simulated') {
           const sim = new SimulatedCameraEngine({
             initialFen: stateMachineRef.current!.getSnapshot().currentFen,
             outputMode: 'hybrid',
           });
+          candidateEngine = sim;
           await sim.init();
+          if (reqId !== engineSwitchReqIdRef.current) {
+            void Promise.resolve(sim.dispose()).catch(() => {});
+            return;
+          }
           setSimPhysicalFen(sim.getPhysicalFen());
           setSimHandPresent(false);
-          nextEngine = sim;
         } else if (nextId === 'hybrid-neural') {
           const hybrid = new HybridVisionEngine({
             orientation: orientationRef.current,
-            corners: cornersRef.current,
-            onProgress: (p) => setNeuralProgress(p),
+            corners: calibratedCorners,
+            onProgress: (p) => {
+              if (visionEngineRef.current === hybrid) {
+                setNeuralProgress(p);
+              }
+            },
           });
+          candidateEngine = hybrid;
           visionEngineRef.current = hybrid;
           await hybrid.init();
-          nextEngine = hybrid;
+          if (reqId !== engineSwitchReqIdRef.current) {
+            void Promise.resolve(hybrid.dispose()).catch(() => {});
+            return;
+          }
         } else if (nextId === 'classical-diff') {
           const classical = new ClassicalDiffEngine({
             corners: cornersRef.current,
             orientation: orientationRef.current,
           });
+          candidateEngine = classical;
           await classical.init();
-          nextEngine = classical;
+          if (reqId !== engineSwitchReqIdRef.current) {
+            void Promise.resolve(classical.dispose()).catch(() => {});
+            return;
+          }
         } else if (nextId === 'neural-wasm') {
           const neural = new NeuralWasmEngine({
             orientation: orientationRef.current,
-            corners: cornersRef.current,
-            onProgress: (p) => setNeuralProgress(p),
+            corners: calibratedCorners,
+            onProgress: (p) => {
+              if (visionEngineRef.current === neural) {
+                setNeuralProgress(p);
+              }
+            },
           });
+          candidateEngine = neural;
           visionEngineRef.current = neural;
           await neural.init();
-          nextEngine = neural;
+          if (reqId !== engineSwitchReqIdRef.current) {
+            void Promise.resolve(neural.dispose()).catch(() => {});
+            return;
+          }
         } else {
           const cfg = remoteSettingsRef.current;
           // Canonical corners already encode [a8, h8, h1, a1], so keep server orientation='white'
@@ -1584,21 +1867,34 @@ export function useOtbGameController(): OtbGameController {
             corners: cornersRef.current,
             includeDebugOverlay: cfg.includeDebugOverlay,
           });
+          candidateEngine = remote;
           visionEngineRef.current = remote;
           await remote.init();
-          nextEngine = remote;
+          if (reqId !== engineSwitchReqIdRef.current) {
+            void Promise.resolve(remote.dispose()).catch(() => {});
+            return;
+          }
         }
 
-        visionEngineRef.current = nextEngine;
+        visionEngineRef.current = candidateEngine;
+        visionEngineDisposedRef.current = false;
         captureRefNextFrameRef.current = true;
         setEngineReady(true);
       } catch (err) {
+        if (reqId !== engineSwitchReqIdRef.current) {
+          if (candidateEngine) {
+            void Promise.resolve(candidateEngine.dispose()).catch(() => {});
+          }
+          return;
+        }
         const msg = err instanceof Error ? err.message : String(err);
         setEngineError(msg);
         setEngineReady(false);
         speakSystemError(`Vision engine error: ${msg}`, 'high');
       } finally {
-        setEngineLoading(false);
+        if (reqId === engineSwitchReqIdRef.current) {
+          setEngineLoading(false);
+        }
       }
     },
     [speakSystemError]
@@ -1623,11 +1919,17 @@ export function useOtbGameController(): OtbGameController {
       setEngineLoading(true);
       try {
         await eng.init();
-        setEngineReady(true);
+        if (visionEngineRef.current === eng) {
+          setEngineReady(true);
+        }
       } catch (err) {
-        setEngineError(err instanceof Error ? err.message : String(err));
+        if (visionEngineRef.current === eng) {
+          setEngineError(err instanceof Error ? err.message : String(err));
+        }
       } finally {
-        setEngineLoading(false);
+        if (visionEngineRef.current === eng) {
+          setEngineLoading(false);
+        }
       }
     }
   }, []);
@@ -1662,27 +1964,34 @@ export function useOtbGameController(): OtbGameController {
   }, []);
 
   // Calibration Actions
-  const setCorners = useCallback((next: BoardCorners) => {
-    cornersRef.current = next;
-    setCornersState(next);
-    const eng = visionEngineRef.current;
-    if (isConvexQuad(next, 0.01)) {
-      const inferredOrient = inferOrientationFromCorners(next, orientationRef.current);
-      if (inferredOrient !== orientationRef.current) {
-        orientationRef.current = inferredOrient;
-        setBoardOrientation(inferredOrient);
+  const setCorners = useCallback(
+    (next: BoardCorners) => {
+      cornerEpochRef.current += 1;
+      cornersRef.current = next;
+      setCornersState(next);
+      const eng = visionEngineRef.current;
+      if (isConvexQuad(next, 0.01)) {
+        const inferredOrient = inferOrientationFromCorners(next, orientationRef.current);
+        if (inferredOrient !== orientationRef.current) {
+          orientationRef.current = inferredOrient;
+          setBoardOrientation(inferredOrient);
+        }
+        syncEngineOrientationAndCorners(eng, next, inferredOrient);
+        reprojectReferenceFrameIfValid(eng);
+        return;
       }
-      syncEngineOrientationAndCorners(eng, next, inferredOrient);
-      return;
-    }
-    try {
-      eng?.setCorners?.(next);
-    } catch {
-      // Ignore non-convex transient drags while pointer is moving
-    }
-  }, []);
+      try {
+        eng?.setCorners?.(next);
+        reprojectReferenceFrameIfValid(eng);
+      } catch {
+        // Ignore non-convex transient drags while pointer is moving
+      }
+    },
+    [reprojectReferenceFrameIfValid]
+  );
 
   const flipBoardOrientation = useCallback(() => {
+    cornerEpochRef.current += 1;
     const prevOrient = orientationRef.current;
     const nextOrient: BoardOrientation = prevOrient === 'white' ? 'black' : 'white';
     orientationRef.current = nextOrient;
@@ -1692,8 +2001,10 @@ export function useOtbGameController(): OtbGameController {
     cornersRef.current = rotated;
     setCornersState(rotated);
 
-    syncEngineOrientationAndCorners(visionEngineRef.current, rotated, nextOrient);
-  }, []);
+    const eng = visionEngineRef.current;
+    syncEngineOrientationAndCorners(eng, rotated, nextOrient);
+    reprojectReferenceFrameIfValid(eng);
+  }, [reprojectReferenceFrameIfValid]);
 
   const autoDetectCorners = useCallback(async () => {
     setAutoDetectingCorners(true);
@@ -1761,6 +2072,7 @@ export function useOtbGameController(): OtbGameController {
     if (img) {
       eng?.setReferenceFrame?.(img, fen);
       referenceFrameImageDataRef.current = img;
+      referenceFrameFenRef.current = fen;
       sm.acknowledgeReferenceFrame();
       captureRefNextFrameRef.current = false;
     } else {
@@ -1838,7 +2150,19 @@ export function useOtbGameController(): OtbGameController {
       const settings = aiVisionSettingsRef.current;
       const sm = stateMachineRef.current!;
       const snap = sm.getSnapshot();
-      const fingerprint = computeFrameFingerprint(img);
+      const startCameraReqId = cameraReqIdRef.current;
+      const startCornerEpoch = cornerEpochRef.current;
+      const fingerprint = computeFrameFingerprint(
+        img,
+        16,
+        isBoardCalibratedRef.current ? cornersRef.current : null
+      );
+
+      const isCameraOrEngineStale = () =>
+        !streamRef.current ||
+        cameraReqIdRef.current !== startCameraReqId ||
+        engineIdRef.current === 'simulated' ||
+        visionEngineRef.current instanceof SimulatedCameraEngine;
 
       const recordShadow = (r: Awaited<ReturnType<typeof requestVisionProxy>>) => {
         const shadowEntry = buildShadowLogEntry(r);
@@ -1884,7 +2208,17 @@ export function useOtbGameController(): OtbGameController {
           recordShadow(calResp);
           resp = calResp;
 
-          if (calResp.boardVisible && !calResp.handPresent && calResp.corners) {
+          if (isCameraOrEngineStale()) {
+            return;
+          }
+
+          const manualCornersEditedInFlight = cornerEpochRef.current !== startCornerEpoch;
+          if (
+            !manualCornersEditedInFlight &&
+            calResp.boardVisible &&
+            !calResp.handPresent &&
+            calResp.corners
+          ) {
             let finalCorners = calResp.corners;
             if (settings.autoRefineCorners) {
               const refined = refineBoardCornersLocally(img, calResp.corners);
@@ -1920,14 +2254,29 @@ export function useOtbGameController(): OtbGameController {
               setIsBoardCalibrated(true);
               activeCorners = finalCorners;
 
-              // Only anchor the diff baseline immediately on pure calibrate; for calibrate_and_sync,
-              // wait until Step 2 verifies whether the physical board actually matches currentFen.
+              // Only anchor the diff baseline immediately on pure calibrate when game state is
+              // still clean (IDLE or unchanged YOUR_TURN with no pendingOpponent).
               if (mode === 'calibrate') {
-                const eng = visionEngineRef.current;
-                eng?.setReferenceFrame?.(img, snap.currentFen);
-                referenceFrameImageDataRef.current = img;
-                sm.acknowledgeReferenceFrame();
-                captureRefNextFrameRef.current = false;
+                const latestCalSnap = sm.getSnapshot();
+                const canAnchorCalibrateRef =
+                  latestCalSnap.phase === 'IDLE' ||
+                  (latestCalSnap.phase === 'YOUR_TURN' &&
+                    latestCalSnap.gameId === snap.gameId &&
+                    latestCalSnap.currentFen === snap.currentFen &&
+                    !latestCalSnap.pendingOpponent);
+                if (canAnchorCalibrateRef) {
+                  const eng = visionEngineRef.current;
+                  eng?.setReferenceFrame?.(img, latestCalSnap.currentFen);
+                  referenceFrameImageDataRef.current = img;
+                  referenceFrameFenRef.current = latestCalSnap.currentFen;
+                  sm.acknowledgeReferenceFrame();
+                  captureRefNextFrameRef.current = false;
+                } else {
+                  reprojectReferenceFrameIfValid(visionEngineRef.current);
+                }
+              } else {
+                // For calibrate_and_sync, preserve clean BEFORE reference under new corners until Step 2 finishes
+                reprojectReferenceFrameIfValid(visionEngineRef.current);
               }
             }
           }
@@ -1963,6 +2312,9 @@ export function useOtbGameController(): OtbGameController {
             totalLatencyMs += syncResp.latencyMs;
             recordShadow(syncResp);
             resp = syncResp;
+            if (isCameraOrEngineStale()) {
+              return;
+            }
           }
         } else {
           // Pure resync: send upright cropped cyan-gridded board with per-square labels when calibrated
@@ -1994,6 +2346,9 @@ export function useOtbGameController(): OtbGameController {
           setAiVisionCallCount((c) => c + 1);
           totalLatencyMs += resp.latencyMs;
           recordShadow(resp);
+          if (isCameraOrEngineStale()) {
+            return;
+          }
         }
 
         lastAiFingerprintRef.current = fingerprint;
@@ -2019,6 +2374,7 @@ export function useOtbGameController(): OtbGameController {
             latestSnap.currentFen === snap.currentFen &&
             (latestSnap.pendingOpponent?.move.uci ?? null) ===
               (snap.pendingOpponent?.move.uci ?? null) &&
+            latestSnap.phase !== 'PENDING_SEND' &&
             latestSnap.phase !== 'TIME_SCRAMBLE' &&
             latestSnap.phase !== 'GAME_OVER' &&
             latestSnap.phase !== 'IDLE';
@@ -2064,6 +2420,7 @@ export function useOtbGameController(): OtbGameController {
               const eng = visionEngineRef.current;
               eng?.setReferenceFrame?.(img, latestSnap.currentFen);
               referenceFrameImageDataRef.current = img;
+              referenceFrameFenRef.current = latestSnap.currentFen;
               sm.acknowledgeReferenceFrame();
               captureRefNextFrameRef.current = false;
             }
@@ -2108,6 +2465,8 @@ export function useOtbGameController(): OtbGameController {
           fallbackUsed: Boolean(resp.fallbackUsed),
           fallbackFromModel: resp.fallbackFromModel ?? null,
           shadowComparison: resp.shadowComparison ?? null,
+          fen: snap.currentFen,
+          gameId: snap.gameId,
         });
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -2118,7 +2477,13 @@ export function useOtbGameController(): OtbGameController {
         setAiVisionBusy(null);
       }
     },
-    [captureCurrentFrameImageData, executeSyncActions, syncSnapshot]
+    [
+      captureCurrentFrameImageData,
+      executeSyncActions,
+      reprojectReferenceFrameIfValid,
+      setIsBoardCalibrated,
+      syncSnapshot,
+    ]
   );
 
   const aiCalibrateBoard = useCallback(async () => {
@@ -2326,7 +2691,11 @@ export function useOtbGameController(): OtbGameController {
 
       const sm = stateMachineRef.current!;
       const snap = sm.getSnapshot();
-      const fp = computeBoardFingerprint(frameImg, cornersRef.current);
+      const startCameraReqId = cameraReqIdRef.current;
+      const fp = computeBoardFingerprint(
+        frameImg,
+        isBoardCalibratedRef.current ? cornersRef.current : null
+      );
 
       // Silence repetitive opponent-move reminders and push back repeat timer, but NEVER
       // chop off an active MISMATCH_WARNING ("Wrong move..." / "Illegal move...") mid-sentence!
@@ -2403,13 +2772,23 @@ export function useOtbGameController(): OtbGameController {
           });
         }
 
-        // Verify game state did not already advance or exit play while waiting for AI
+        // Verify camera/engine and game state did not already advance or exit play while waiting for AI
+        if (
+          !streamRef.current ||
+          cameraReqIdRef.current !== startCameraReqId ||
+          engineIdRef.current === 'simulated' ||
+          visionEngineRef.current instanceof SimulatedCameraEngine
+        ) {
+          return;
+        }
+
         const latestSnap = sm.getSnapshot();
         if (
           latestSnap.gameId !== snap.gameId ||
           latestSnap.currentFen !== snap.currentFen ||
           (latestSnap.pendingOpponent?.move.uci ?? null) !==
             (snap.pendingOpponent?.move.uci ?? null) ||
+          latestSnap.phase === 'PENDING_SEND' ||
           latestSnap.phase === 'TIME_SCRAMBLE' ||
           latestSnap.phase === 'GAME_OVER' ||
           latestSnap.phase === 'IDLE'
@@ -2571,6 +2950,7 @@ export function useOtbGameController(): OtbGameController {
             const eng = visionEngineRef.current;
             eng?.setReferenceFrame?.(frameImg, latestSnap.currentFen);
             referenceFrameImageDataRef.current = frameImg;
+            referenceFrameFenRef.current = latestSnap.currentFen;
             sm.acknowledgeReferenceFrame();
             captureRefNextFrameRef.current = false;
             consecutiveUnchangedRef.current = 0;
@@ -2614,6 +2994,7 @@ export function useOtbGameController(): OtbGameController {
             const eng = visionEngineRef.current;
             eng?.setReferenceFrame?.(frameImg, latestSnap.currentFen);
             referenceFrameImageDataRef.current = frameImg;
+            referenceFrameFenRef.current = latestSnap.currentFen;
             sm.acknowledgeReferenceFrame();
             captureRefNextFrameRef.current = false;
           }
@@ -2641,6 +3022,8 @@ export function useOtbGameController(): OtbGameController {
           fallbackUsed: Boolean(resp.fallbackUsed),
           fallbackFromModel: resp.fallbackFromModel ?? null,
           shadowComparison: resp.shadowComparison ?? null,
+          fen: snap.currentFen,
+          gameId: snap.gameId,
         });
       } catch (err) {
         // Fallback: if AI escalation fails while in MISMATCH_RECOVERY, unblock local mismatch cue & banner
@@ -2668,7 +3051,11 @@ export function useOtbGameController(): OtbGameController {
       const sm = stateMachineRef.current!;
       const snap = sm.getSnapshot();
       const obs = lastObservationRef.current;
-      const fp = computeFrameFingerprint(img);
+      const fp = computeFrameFingerprint(
+        img,
+        16,
+        isBoardCalibratedRef.current ? cornersRef.current : null
+      );
       const frameDiff = computeFingerprintDiff(lastAiFingerprintRef.current, fp);
 
       const gate = shouldTriggerPeriodicVlmSync({
@@ -2705,6 +3092,10 @@ export function useOtbGameController(): OtbGameController {
 
   // Platform controls
   const setPlatformId = useCallback((id: PlatformId) => {
+    if (platformIdRef.current === 'lichess' && id !== 'lichess') {
+      lichessAdapterRef.current?.cancelSeek();
+      setIsSeeking(false);
+    }
     platformIdRef.current = id;
     setPlatformIdState(id);
     setPlatformError(null);
@@ -2880,6 +3271,13 @@ export function useOtbGameController(): OtbGameController {
         await adapter.startGame(config);
       } catch (err) {
         setIsSeeking(false);
+        const errCode =
+          typeof err === 'object' && err !== null && 'code' in err
+            ? String((err as { code?: unknown }).code ?? '')
+            : '';
+        if (errCode === 'SEEK_CANCELED') {
+          return;
+        }
         const msg = err instanceof Error ? err.message : String(err);
         setPlatformError(msg);
         speakSystemError(`Could not start game. ${msg}`);
@@ -2942,6 +3340,9 @@ export function useOtbGameController(): OtbGameController {
     setIsSeeking(false);
     setPlatformError(null);
     captureRefNextFrameRef.current = false;
+    preCommitRefRef.current = null;
+    referenceFrameImageDataRef.current = null;
+    referenceFrameFenRef.current = null;
     uncertainSinceMsRef.current = null;
     lastEscalatedAtRef.current = 0;
     lastEscalatedFingerprintRef.current = null;
@@ -3013,7 +3414,10 @@ export function useOtbGameController(): OtbGameController {
     }
     const nowImg = captureCurrentFrameImageData();
     if (nowImg) {
-      lastEscalatedFingerprintRef.current = computeBoardFingerprint(nowImg, cornersRef.current);
+      lastEscalatedFingerprintRef.current = computeBoardFingerprint(
+        nowImg,
+        isBoardCalibratedRef.current ? cornersRef.current : null
+      );
     }
     lastEscalatedAtRef.current = Date.now();
     uncertainSinceMsRef.current = null;

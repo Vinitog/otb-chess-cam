@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   DEFAULT_BOARD_CORNERS,
   SYNTHETIC_TEST_PRESETS,
+  alignQuadRotationForInterpolation,
   buildPgnFromHistory,
   buildZoomPresets,
   checkCameraPermissionGranted,
@@ -24,6 +25,7 @@ import {
   syncEngineOrientationAndCorners,
   transitionCanonicalCorners,
 } from '../cameraUtils.ts';
+import { isConvexQuad } from '../../cv/homography.ts';
 import { ClassicalDiffEngine } from '../../cv/classicalDiffEngine.ts';
 import { NeuralWasmEngine } from '../../cv/neuralWasmEngine.ts';
 import { RemotePythonEngine, type WebSocketLike } from '../../cv/remotePythonEngine.ts';
@@ -652,5 +654,212 @@ describe('UI & Camera Utilities', () => {
     expect(isFreshHandPresent({ ...baseObs, timestamp: Number.NaN }, now)).toBe(false);
     expect(isFreshHandPresent(null, now)).toBe(false);
     expect(isFreshHandPresent(undefined, now)).toBe(false);
+  });
+
+  it('picks nearest cyclic viewfinder rotation for 180° Black-at-bottom and sideways boards without collinear bowties (C2)', () => {
+    const viewfinder: BoardCorners = [
+      [0.08, 0.08],
+      [0.92, 0.08],
+      [0.92, 0.92],
+      [0.08, 0.92],
+    ];
+
+    // Black-at-bottom (180° rotated canonical [a8, h8, h1, a1])
+    const blackTarget: BoardCorners = [
+      [0.85, 0.86],
+      [0.15, 0.85],
+      [0.16, 0.14],
+      [0.84, 0.15],
+    ];
+    const alignedBlack = alignQuadRotationForInterpolation(viewfinder, blackTarget);
+    expect(alignedBlack[0]).toEqual([0.92, 0.92]);
+    // Mid-spring quad (t=0.5) must stay strictly convex and never collapse into a bowtie
+    const midBlack = interpolateCorners(alignedBlack, blackTarget, 0.5);
+    expect(isConvexQuad(midBlack, 0.05)).toBe(true);
+
+    // 90° clockwise sideways board
+    const side90Target: BoardCorners = [
+      [0.86, 0.14],
+      [0.85, 0.86],
+      [0.14, 0.85],
+      [0.15, 0.15],
+    ];
+    const aligned90 = alignQuadRotationForInterpolation(viewfinder, side90Target);
+    expect(aligned90[0]).toEqual([0.92, 0.08]);
+    expect(isConvexQuad(interpolateCorners(aligned90, side90Target, 0.5), 0.05)).toBe(true);
+
+    // 270° counter-clockwise sideways board
+    const side270Target: BoardCorners = [
+      [0.15, 0.85],
+      [0.14, 0.15],
+      [0.85, 0.14],
+      [0.86, 0.86],
+    ];
+    const aligned270 = alignQuadRotationForInterpolation(viewfinder, side270Target);
+    expect(aligned270[0]).toEqual([0.08, 0.92]);
+    expect(isConvexQuad(interpolateCorners(aligned270, side270Target, 0.5), 0.05)).toBe(true);
+  });
+
+  it('guards drawPerspectiveGridOverlay against degenerate/collinear quads without throwing (C2)', () => {
+    const mockCtx = {
+      clearRect: vi.fn(),
+      save: vi.fn(),
+      restore: vi.fn(),
+      beginPath: vi.fn(),
+      moveTo: vi.fn(),
+      lineTo: vi.fn(),
+      closePath: vi.fn(),
+      stroke: vi.fn(),
+      fill: vi.fn(),
+      arc: vi.fn(),
+      roundRect: vi.fn(),
+      fillText: vi.fn(),
+      strokeStyle: '',
+      fillStyle: '',
+      lineWidth: 1,
+      shadowColor: '',
+      shadowBlur: 0,
+      globalAlpha: 1,
+      font: '',
+      textAlign: 'center',
+      textBaseline: 'middle',
+    } as unknown as CanvasRenderingContext2D;
+
+    const collinearQuad: BoardCorners = [
+      [0.5, 0.5],
+      [0.5, 0.5],
+      [0.5, 0.5],
+      [0.5, 0.5],
+    ];
+    expect(() => drawPerspectiveGridOverlay(mockCtx, 400, 300, collinearQuad)).not.toThrow();
+    expect(mockCtx.clearRect).toHaveBeenCalledWith(0, 0, 400, 300);
+  });
+
+  it('hardens public/sw.js against HTML cache poisoning, preserves immutable asset cache, and returns 503 offline Response (H5/L4)', async () => {
+    const swPath = resolve(process.cwd(), 'public/sw.js');
+    const swCode = readFileSync(swPath, 'utf8');
+
+    // Minimal in-memory CacheStorage + ServiceWorkerGlobalScope harness
+    const store = new Map<string, Map<string, Response>>();
+    const getOrCreateCache = (name: string) => {
+      let bucket = store.get(name);
+      if (!bucket) {
+        bucket = new Map<string, Response>();
+        store.set(name, bucket);
+      }
+      return {
+        put: async (req: Request | string, res: Response) => {
+          const key = typeof req === 'string' ? req : new URL(req.url).pathname;
+          bucket!.set(key, res);
+        },
+        addAll: async (urls: string[]) => {
+          for (const u of urls) {
+            bucket!.set(u, new Response(`shell:${u}`, { status: 200 }));
+          }
+        },
+        match: async (req: Request | string) => {
+          const key = typeof req === 'string' ? req : new URL(req.url).pathname;
+          return bucket!.get(key);
+        },
+      };
+    };
+
+    const cachesMock = {
+      open: async (name: string) => getOrCreateCache(name),
+      keys: async () => Array.from(store.keys()),
+      delete: async (name: string) => store.delete(name),
+      match: async (req: Request | string) => {
+        const key = typeof req === 'string' ? req : new URL(req.url).pathname;
+        for (const bucket of store.values()) {
+          if (bucket.has(key)) return bucket.get(key);
+        }
+        return undefined;
+      },
+    };
+
+    const listeners = new Map<string, (ev: unknown) => void>();
+    const fetchMock = vi.fn();
+    const selfMock = {
+      location: { origin: 'https://overboard.example' },
+      skipWaiting: vi.fn(async () => {}),
+      clients: { claim: vi.fn(async () => {}) },
+      addEventListener: (type: string, cb: (ev: unknown) => void) => {
+        listeners.set(type, cb);
+      },
+    };
+
+    const runSw = new Function('self', 'caches', 'fetch', 'Response', 'URL', swCode);
+    runSw(selfMock, cachesMock, fetchMock, Response, URL);
+
+    const dispatchFetch = async (url: string, mode = 'cors'): Promise<Response | undefined> => {
+      let respPromise: Promise<Response> | undefined;
+      const req = { url, method: 'GET', mode } as Request;
+      listeners.get('fetch')?.({
+        request: req,
+        respondWith: (p: Promise<Response>) => {
+          respPromise = p;
+        },
+      });
+      return respPromise ? await respPromise : undefined;
+    };
+
+    // 1. Navigation to '/' updates BOTH '/' and '/index.html'
+    const navHtml = new Response('<html>v10</html>', {
+      status: 200,
+      headers: { 'content-type': 'text/html; charset=utf-8' },
+    });
+    Object.defineProperty(navHtml, 'type', { value: 'basic' });
+    fetchMock.mockResolvedValueOnce(navHtml);
+    const navRes = await dispatchFetch('https://overboard.example/', 'navigate');
+    expect(navRes?.status).toBe(200);
+    // Allow microtask cache.put to settle
+    await new Promise((r) => setTimeout(r, 0));
+    const shellCacheName = Array.from(store.keys()).find((k) => /^otb-chess-cam-v\d+$/.test(k))!;
+    expect(store.get(shellCacheName)?.has('/')).toBe(true);
+    expect(store.get(shellCacheName)?.has('/index.html')).toBe(true);
+
+    // 2. Non-navigation /assets/* request returning SPA fallback text/html MUST NOT be cached
+    const htmlFallback = new Response('<html>404 fallback</html>', {
+      status: 200,
+      headers: { 'content-type': 'text/html' },
+    });
+    Object.defineProperty(htmlFallback, 'type', { value: 'basic' });
+    fetchMock.mockResolvedValueOnce(htmlFallback);
+    await dispatchFetch('https://overboard.example/assets/chunk-old.js');
+    await new Promise((r) => setTimeout(r, 0));
+    expect(store.get('otb-chess-cam-assets-v1')?.has('/assets/chunk-old.js')).toBeFalsy();
+
+    // 3. Valid JS /assets/* chunk is cached and subsequent hit is strict cache-first (zero network fetch)
+    const validChunk = new Response('console.log(1);', {
+      status: 200,
+      headers: { 'content-type': 'application/javascript' },
+    });
+    Object.defineProperty(validChunk, 'type', { value: 'basic' });
+    fetchMock.mockResolvedValueOnce(validChunk);
+    const firstChunk = await dispatchFetch('https://overboard.example/assets/chunk-abc.js');
+    expect(firstChunk?.status).toBe(200);
+    await new Promise((r) => setTimeout(r, 0));
+    const callsBeforeHit = fetchMock.mock.calls.length;
+    const hitChunk = await dispatchFetch('https://overboard.example/assets/chunk-abc.js');
+    expect(hitChunk?.status).toBe(200);
+    expect(fetchMock.mock.calls.length).toBe(callsBeforeHit);
+
+    // 4. Offline cache miss returns a valid 503 Response (never undefined)
+    fetchMock.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    const offlineAsset = await dispatchFetch('https://overboard.example/assets/missing.js');
+    expect(offlineAsset).toBeInstanceOf(Response);
+    expect(offlineAsset?.status).toBe(503);
+
+    // 5. Activate cleans old shell cache (v9) while preserving immutable asset cache
+    store.set('otb-chess-cam-v9', new Map([['/', new Response('old')]]));
+    let activatePromise: Promise<unknown> | undefined;
+    listeners.get('activate')?.({
+      waitUntil: (p: Promise<unknown>) => {
+        activatePromise = p;
+      },
+    });
+    await activatePromise;
+    expect(store.has('otb-chess-cam-v9')).toBe(false);
+    expect(store.has('otb-chess-cam-assets-v1')).toBe(true);
   });
 });

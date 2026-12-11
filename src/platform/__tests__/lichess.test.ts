@@ -1065,3 +1065,694 @@ describe('Strict HTTP 429 Rate-Limit Cooldown', () => {
     await adapter.disconnect();
   });
 });
+
+/* ============================================================================
+ * 7. Adversarial Review Fixes (C3, C4, C6, H13, H14, H15, H16, M12, M15, L9)
+ * ========================================================================== */
+
+describe('LichessPlatformAdapter hardening & edge cases', () => {
+  it('C3: submitMove emits moveRejected on 429, 401/403 (with AUTH_FAILED), 5xx, and network errors', async () => {
+    const eventStream = createControlledStream();
+    const gameStream = createControlledStream();
+    let step = 0;
+
+    const mockFetch: typeof fetch = async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/api/account') return jsonResponse({ id: 'alice', username: 'Alice' });
+      if (url.pathname === '/api/stream/event') return streamResponse(eventStream.stream);
+      if (url.pathname === '/api/challenge/ai') return jsonResponse({ id: 'gFail' });
+      if (url.pathname === '/api/board/game/stream/gFail') return streamResponse(gameStream.stream);
+      if (url.pathname.includes('/move/')) {
+        step += 1;
+        if (step === 1) return jsonResponse({ error: 'Unauthorized' }, 401);
+        if (step === 2) return jsonResponse({ error: 'Forbidden' }, 403);
+        if (step === 3) return jsonResponse({ error: 'Server exploded' }, 502);
+        if (step === 4) throw new TypeError('Network disconnected');
+        if (step === 5) return jsonResponse({ error: 'Too many requests' }, 429);
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    };
+
+    const events: PlatformEvent[] = [];
+    const adapter = new LichessPlatformAdapter({ fetchFn: mockFetch, storage: new MemoryStorage() });
+    adapter.onEvent((e) => events.push(e));
+    await adapter.connect({ token: 'lip_test' });
+    await adapter.startGame({ mode: 'ai', aiLevel: 1 });
+
+    // 401 -> AUTH_FAILED + moveRejected
+    await expect(adapter.submitMove('e2e4')).rejects.toMatchObject({
+      status: 401,
+      code: 'AUTH_FAILED',
+    });
+    // 403 -> AUTH_FAILED + moveRejected
+    await expect(adapter.submitMove('d2d4')).rejects.toMatchObject({
+      status: 403,
+      code: 'AUTH_FAILED',
+    });
+    // 502 -> MOVE_REQUEST_FAILED + moveRejected
+    await expect(adapter.submitMove('c2c4')).rejects.toMatchObject({
+      status: 502,
+      code: 'MOVE_REQUEST_FAILED',
+    });
+    // Network exception -> moveRejected
+    await expect(adapter.submitMove('g1f3')).rejects.toThrow(/Network disconnected/);
+    // 429 -> LichessRateLimitError + moveRejected
+    await expect(adapter.submitMove('b1c3')).rejects.toBeInstanceOf(LichessRateLimitError);
+
+    const rejected = events.filter(
+      (e): e is Extract<PlatformEvent, { type: 'moveRejected' }> => e.type === 'moveRejected'
+    );
+    expect(rejected.map((r) => r.uci)).toEqual(['e2e4', 'd2d4', 'c2c4', 'g1f3', 'b1c3']);
+
+    await adapter.disconnect();
+  });
+
+  it('C4: gameFull on game stream reconnect does NOT re-emit gameStart and reconciles missed moves via gameState', async () => {
+    const eventStream = createControlledStream();
+    const gameStream1 = createControlledStream();
+    const gameStream2 = createControlledStream();
+    let gameStreamCount = 0;
+
+    const mockFetch: typeof fetch = async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/api/account') return jsonResponse({ id: 'alice', username: 'Alice' });
+      if (url.pathname === '/api/stream/event') return streamResponse(eventStream.stream);
+      if (url.pathname === '/api/challenge/ai') return jsonResponse({ id: 'gRecon' });
+      if (url.pathname === '/api/board/game/stream/gRecon') {
+        gameStreamCount += 1;
+        return streamResponse(gameStreamCount === 1 ? gameStream1.stream : gameStream2.stream);
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    };
+
+    const events: PlatformEvent[] = [];
+    const rich: LichessRichEvent[] = [];
+    const adapter = new LichessPlatformAdapter({
+      fetchFn: mockFetch,
+      storage: new MemoryStorage(),
+      sleep: async () => {},
+    });
+    adapter.onEvent((e) => events.push(e));
+    adapter.onLichessEvent((e) => rich.push(e));
+
+    await adapter.connect({ token: 'lip_test' });
+    await adapter.startGame({ mode: 'ai', aiLevel: 2 });
+
+    // Initial gameFull
+    gameStream1.pushJsonLine({
+      type: 'gameFull',
+      id: 'gRecon',
+      white: { id: 'alice', name: 'Alice' },
+      black: { aiLevel: 2 },
+      initialFen: 'startpos',
+      clock: { initial: 600000, increment: 5000 },
+      state: {
+        type: 'gameState',
+        moves: 'e2e4',
+        wtime: 595000,
+        btime: 600000,
+        status: 'started',
+      },
+    });
+    await flushAsync();
+    expect(events.filter((e) => e.type === 'gameStart')).toHaveLength(1);
+
+    // Drop game stream -> reconnect opens gameStream2
+    gameStream1.close();
+    await flushAsync(5);
+    expect(gameStreamCount).toBe(2);
+
+    // Reconnect sends gameFull with a missed opponent move (e7e5) and a draw offer
+    gameStream2.pushJsonLine({
+      type: 'gameFull',
+      id: 'gRecon',
+      white: { id: 'alice', name: 'Alice' },
+      black: { aiLevel: 2 },
+      initialFen: 'startpos',
+      clock: { initial: 600000, increment: 5000 },
+      state: {
+        type: 'gameState',
+        moves: 'e2e4 e7e5',
+        wtime: 595000,
+        btime: 591000,
+        status: 'started',
+        bdraw: true,
+      },
+    });
+    await flushAsync();
+
+    // Must NOT emit a second gameStart!
+    expect(events.filter((e) => e.type === 'gameStart')).toHaveLength(1);
+
+    // Must emit gameState and rich opponentMove for the missed move
+    const states = events.filter((e) => e.type === 'gameState');
+    expect(states).toHaveLength(1);
+    expect(states[0]).toMatchObject({
+      gameId: 'gRecon',
+      moves: ['e2e4', 'e7e5'],
+      drawOfferBy: 'b',
+      clock: { wtimeMs: 595000, btimeMs: 591000, wincMs: 5000, bincMs: 5000 },
+    });
+    expect(rich.filter((e) => e.type === 'opponentMove')).toEqual([
+      {
+        type: 'opponentMove',
+        gameId: 'gRecon',
+        uci: 'e7e5',
+        moveIndex: 1,
+        moves: ['e2e4', 'e7e5'],
+      },
+    ]);
+
+    await adapter.disconnect();
+  });
+
+  it('C6: connect() recovers cleanly after initial event stream failure (5xx, 429, network error) without bricking itself', async () => {
+    const eventStreamOk = createControlledStream();
+    let eventStreamAttempts = 0;
+
+    const mockFetch: typeof fetch = async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/api/account') return jsonResponse({ id: 'alice', username: 'Alice' });
+      if (url.pathname === '/api/stream/event') {
+        eventStreamAttempts += 1;
+        if (eventStreamAttempts === 1) return jsonResponse({ error: 'Upstream 503' }, 503);
+        if (eventStreamAttempts === 2) throw new Error('ECONNRESET');
+        return streamResponse(eventStreamOk.stream);
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    };
+
+    const adapter = new LichessPlatformAdapter({ fetchFn: mockFetch, storage: new MemoryStorage() });
+
+    await expect(adapter.connect({ token: 'lip_test' })).rejects.toThrow(/503/);
+    expect(adapter.isConnected()).toBe(false);
+
+    await expect(adapter.connect()).rejects.toThrow(/ECONNRESET/);
+    expect(adapter.isConnected()).toBe(false);
+
+    // Third attempt succeeds cleanly
+    await expect(adapter.connect()).resolves.toBeUndefined();
+    expect(adapter.isConnected()).toBe(true);
+    expect(eventStreamAttempts).toBe(3);
+
+    await adapter.disconnect();
+  });
+
+  it('H13: parseNdjsonStream resets idle timeout on keepalive newlines and throws STREAM_IDLE_TIMEOUT when silent; adapter auto-reconnects', async () => {
+    // 1. Keepalive newline resets idle timer, then silence triggers STREAM_IDLE_TIMEOUT
+    const ctrl = createControlledStream();
+    const received: unknown[] = [];
+
+    const consumePromise = (async () => {
+      for await (const item of parseNdjsonStream(ctrl.stream, { idleTimeoutMs: 60 })) {
+        received.push(item);
+      }
+    })();
+
+    // Wait 30ms, push keepalive '\n' (resets timer), wait 30ms, push JSON, then let it time out
+    await new Promise((r) => setTimeout(r, 30));
+    ctrl.pushText('\n');
+    await new Promise((r) => setTimeout(r, 30));
+    ctrl.pushJsonLine({ ok: true });
+
+    await expect(consumePromise).rejects.toMatchObject({ code: 'STREAM_IDLE_TIMEOUT' });
+    expect(received).toEqual([{ ok: true }]);
+    expect(ctrl.isCanceled()).toBe(true);
+
+    // 2. Adapter reconnects automatically when /api/stream/event goes silent past streamIdleTimeoutMs
+    const createdStreams: ControlledStream[] = [];
+    let opens = 0;
+
+    const adapter = new LichessPlatformAdapter({
+      storage: new MemoryStorage(),
+      streamIdleTimeoutMs: 40,
+      reconnectBaseDelayMs: 5,
+      sleep: async () => {},
+      fetchFn: async (input) => {
+        const url = new URL(String(input));
+        if (url.pathname === '/api/account') return jsonResponse({ id: 'alice', username: 'Alice' });
+        if (url.pathname === '/api/stream/event') {
+          opens += 1;
+          const next = createControlledStream();
+          createdStreams.push(next);
+          return streamResponse(next.stream);
+        }
+        throw new Error(`Unexpected: ${url}`);
+      },
+    });
+
+    await adapter.connect({ token: 'lip_test' });
+    expect(opens).toBe(1);
+
+    await new Promise((r) => setTimeout(r, 70));
+    expect(opens).toBeGreaterThanOrEqual(2);
+    expect(createdStreams[0]!.isCanceled()).toBe(true);
+
+    await adapter.disconnect();
+  });
+
+  it('H14: gameFinish defers gameOver while game stream is active so final gameState wins, and parses winner in fallback', async () => {
+    const eventStream = createControlledStream();
+    const gameStream1 = createControlledStream();
+    const gameStream2 = createControlledStream();
+
+    const mockFetch: typeof fetch = async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/api/account') return jsonResponse({ id: 'alice', username: 'Alice' });
+      if (url.pathname === '/api/stream/event') return streamResponse(eventStream.stream);
+      if (url.pathname === '/api/board/game/stream/gRace1') return streamResponse(gameStream1.stream);
+      if (url.pathname === '/api/board/game/stream/gRace2') return streamResponse(gameStream2.stream);
+      throw new Error(`Unexpected: ${url}`);
+    };
+
+    const events: PlatformEvent[] = [];
+    const adapter = new LichessPlatformAdapter({
+      fetchFn: mockFetch,
+      storage: new MemoryStorage(),
+      autoAttachOngoingGames: false,
+      gameFinishFallbackDelayMs: 50,
+    });
+    adapter.onEvent((e) => events.push(e));
+
+    await adapter.connect({ token: 'lip_test' });
+
+    // Case 1: gameFinish arrives BEFORE final gameState -> final gameState delivers moves & winner cleanly
+    adapter.openGameStream('gRace1');
+    await flushAsync();
+    gameStream1.pushJsonLine({
+      type: 'gameFull',
+      id: 'gRace1',
+      white: { id: 'alice', name: 'Alice' },
+      black: { id: 'bob', name: 'Bob' },
+      initialFen: 'startpos',
+      state: { type: 'gameState', moves: 'e2e4', status: 'started' },
+    });
+    await flushAsync();
+
+    // Event stream delivers gameFinish first
+    eventStream.pushJsonLine({
+      type: 'gameFinish',
+      game: { gameId: 'gRace1', status: { name: 'mate' }, winner: 'black' },
+    });
+    await flushAsync();
+
+    // Not emitted yet because game stream is still active!
+    expect(events.filter((e) => e.type === 'gameOver')).toHaveLength(0);
+    expect(gameStream1.isCanceled()).toBe(false);
+
+    // Final gameState arrives 10ms later with the checkmate move
+    gameStream1.pushJsonLine({
+      type: 'gameState',
+      moves: 'e2e4 f7f6 d2d4 g7g5 d1h5',
+      status: 'mate',
+      winner: 'white',
+    });
+    await flushAsync();
+
+    const over1 = events.filter((e) => e.type === 'gameOver');
+    expect(over1).toHaveLength(1);
+    expect(over1[0]).toMatchObject({ gameId: 'gRace1', status: 'mate', winner: 'w' });
+
+    // Wait past fallback delay to ensure no duplicate gameOver fires
+    await new Promise((r) => setTimeout(r, 80));
+    expect(events.filter((e) => e.type === 'gameOver')).toHaveLength(1);
+
+    // Case 2: gameFinish arrives and game stream never sends terminal gameState -> fallback fires with parsed winner!
+    adapter.openGameStream('gRace2');
+    await flushAsync();
+    gameStream2.pushJsonLine({
+      type: 'gameFull',
+      id: 'gRace2',
+      white: { id: 'alice', name: 'Alice' },
+      black: { id: 'bob', name: 'Bob' },
+      initialFen: 'startpos',
+      state: { type: 'gameState', moves: 'e2e4', status: 'started' },
+    });
+    await flushAsync();
+
+    eventStream.pushJsonLine({
+      type: 'gameFinish',
+      game: { gameId: 'gRace2', status: { name: 'resign' }, winner: 'black' },
+    });
+    await new Promise((r) => setTimeout(r, 90));
+
+    const over2 = events.filter((e) => e.type === 'gameOver' && e.gameId === 'gRace2');
+    expect(over2).toHaveLength(1);
+    expect(over2[0]).toMatchObject({ gameId: 'gRace2', status: 'resign', winner: 'b' });
+
+    await adapter.disconnect();
+  });
+
+  it('H15: startPublicSeek cancels reader on abort, ignores pre-existing ongoing gameStart, and rejects with SEEK_ENDED if stream closes cleanly', async () => {
+    const eventStream = createControlledStream();
+    const seekStream1 = createControlledStream();
+    const seekStream2 = createControlledStream();
+    const newGameStream = createControlledStream();
+    let seekCount = 0;
+
+    const mockFetch: typeof fetch = async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/api/account') return jsonResponse({ id: 'alice', username: 'Alice' });
+      if (url.pathname === '/api/stream/event') return streamResponse(eventStream.stream);
+      if (url.pathname === '/api/board/seek') {
+        seekCount += 1;
+        return streamResponse(seekCount === 1 ? seekStream1.stream : seekStream2.stream);
+      }
+      if (url.pathname === '/api/board/game/stream/freshSeekGame') {
+        return streamResponse(newGameStream.stream);
+      }
+      throw new Error(`Unexpected: ${url}`);
+    };
+
+    const adapter = new LichessPlatformAdapter({
+      fetchFn: mockFetch,
+      storage: new MemoryStorage(),
+      autoAttachOngoingGames: false,
+      seekEndGraceMs: 40,
+    });
+    await adapter.connect({ token: 'lip_test' });
+
+    // Pre-existing ongoing game is in snapshot before seek starts
+    eventStream.pushJsonLine({
+      type: 'gameStart',
+      game: { gameId: 'preExistingCorr', compat: { board: true } },
+    });
+    await flushAsync();
+    expect(adapter.getOngoingGames().map((g) => g.gameId)).toEqual(['preExistingCorr']);
+
+    // Start seek 1
+    const seek1 = adapter.startGame({
+      mode: 'seek',
+      timeControl: { initialSeconds: 600, incrementSeconds: 5 },
+    });
+    await flushAsync();
+
+    // Re-emitted gameStart for preExistingCorr MUST be ignored by the seek waiter!
+    eventStream.pushJsonLine({
+      type: 'gameStart',
+      game: { gameId: 'preExistingCorr', compat: { board: true } },
+    });
+    await flushAsync();
+    expect(seekStream1.isCanceled()).toBe(false);
+
+    // Genuine new game resolves seek 1 AND cancels the seek stream reader!
+    eventStream.pushJsonLine({
+      type: 'gameStart',
+      game: { gameId: 'freshSeekGame', compat: { board: true } },
+    });
+    await expect(seek1).resolves.toEqual({ gameId: 'freshSeekGame' });
+    await flushAsync();
+    expect(seekStream1.isCanceled()).toBe(true);
+
+    // Start seek 2: server closes seek stream cleanly without matching -> SEEK_ENDED after grace window
+    const seek2 = adapter.startGame({
+      mode: 'seek',
+      timeControl: { initialSeconds: 900, incrementSeconds: 10 },
+    });
+    await flushAsync();
+    seekStream2.close();
+
+    await expect(seek2).rejects.toMatchObject({ code: 'SEEK_ENDED' });
+
+    await adapter.disconnect();
+  });
+
+  it('H16: skips unsupported variants (Chess960) on auto-attach, emits UNSUPPORTED_VARIANT on explicit attach, and handles takebacks via LCP diff', async () => {
+    const eventStream = createControlledStream();
+    const variantStream = createControlledStream();
+    const takebackStream = createControlledStream();
+
+    const mockFetch: typeof fetch = async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/api/account') return jsonResponse({ id: 'alice', username: 'Alice' });
+      if (url.pathname === '/api/stream/event') return streamResponse(eventStream.stream);
+      if (url.pathname === '/api/board/game/stream/g960Direct') {
+        return streamResponse(variantStream.stream);
+      }
+      if (url.pathname === '/api/board/game/stream/gTakeback') {
+        return streamResponse(takebackStream.stream);
+      }
+      throw new Error(`Unexpected: ${url}`);
+    };
+
+    const events: PlatformEvent[] = [];
+    const rich: LichessRichEvent[] = [];
+    const adapter = new LichessPlatformAdapter({
+      fetchFn: mockFetch,
+      storage: new MemoryStorage(),
+      autoAttachOngoingGames: true,
+    });
+    adapter.onEvent((e) => events.push(e));
+    adapter.onLichessEvent((e) => rich.push(e));
+
+    await adapter.connect({ token: 'lip_test' });
+
+    // Chess960 game in event stream must NOT auto-attach
+    eventStream.pushJsonLine({
+      type: 'gameStart',
+      game: {
+        gameId: 'g960Snap',
+        variant: { key: 'chess960', name: 'Chess960' },
+        compat: { board: true },
+      },
+    });
+    await flushAsync();
+    expect(adapter.getActiveGameId()).toBeNull();
+
+    // Explicit reconnect to known Chess960 game rejects with UNSUPPORTED_VARIANT
+    await expect(adapter.reconnectToOngoingGame('g960Snap')).rejects.toMatchObject({
+      code: 'UNSUPPORTED_VARIANT',
+    });
+
+    // Explicit openGameStream where gameFull reports Chess960 emits UNSUPPORTED_VARIANT and closes stream
+    adapter.openGameStream('g960Direct');
+    await flushAsync();
+    variantStream.pushJsonLine({
+      type: 'gameFull',
+      id: 'g960Direct',
+      variant: { key: 'chess960', name: 'Chess960' },
+      white: { id: 'alice', name: 'Alice' },
+      black: { id: 'bob', name: 'Bob' },
+      initialFen: 'startpos',
+      state: { type: 'gameState', moves: '', status: 'started' },
+    });
+    await flushAsync();
+    expect(events.some((e) => e.type === 'error' && e.code === 'UNSUPPORTED_VARIANT')).toBe(true);
+    expect(adapter.getActiveGameId()).toBeNull();
+    expect(variantStream.isCanceled()).toBe(true);
+
+    // Takeback LCP diff on standard game
+    adapter.openGameStream('gTakeback');
+    await flushAsync();
+    takebackStream.pushJsonLine({
+      type: 'gameFull',
+      id: 'gTakeback',
+      variant: { key: 'standard', name: 'Standard' },
+      white: { id: 'alice', name: 'Alice' },
+      black: { id: 'bob', name: 'Bob' },
+      initialFen: 'startpos',
+      state: { type: 'gameState', moves: 'e2e4 e7e5 g1f3', status: 'started' },
+    });
+    await flushAsync();
+
+    // Takeback shortens moves from 3 -> 1 (no bogus opponentMove!)
+    rich.length = 0;
+    takebackStream.pushJsonLine({
+      type: 'gameState',
+      moves: 'e2e4',
+      status: 'started',
+    });
+    await flushAsync();
+    expect(rich.filter((e) => e.type === 'opponentMove')).toEqual([]);
+    expect(events.filter((e) => e.type === 'gameState').at(-1)).toMatchObject({
+      moves: ['e2e4'],
+    });
+
+    // Opponent plays replacement move c7c5 -> emits opponentMove at index 1!
+    takebackStream.pushJsonLine({
+      type: 'gameState',
+      moves: 'e2e4 c7c5',
+      status: 'started',
+    });
+    await flushAsync();
+    expect(rich.filter((e) => e.type === 'opponentMove')).toEqual([
+      {
+        type: 'opponentMove',
+        gameId: 'gTakeback',
+        uci: 'c7c5',
+        moveIndex: 1,
+        moves: ['e2e4', 'c7c5'],
+      },
+    ]);
+
+    // Simultaneous takeback + replacement in a single gameState (diverged move at index 1)
+    rich.length = 0;
+    takebackStream.pushJsonLine({
+      type: 'gameState',
+      moves: 'e2e4 d7d5',
+      status: 'started',
+    });
+    await flushAsync();
+    expect(rich.filter((e) => e.type === 'opponentMove')).toEqual([
+      {
+        type: 'opponentMove',
+        gameId: 'gTakeback',
+        uci: 'd7d5',
+        moveIndex: 1,
+        moves: ['e2e4', 'd7d5'],
+      },
+    ]);
+
+    await adapter.disconnect();
+  });
+
+  it('M12: fails closed on missing OAuth state, uses sessionStorage by default when available, and catches storage exceptions', async () => {
+    // 1. Missing storedState or returnedState -> OAUTH_STATE_MISMATCH (fail-closed)
+    const storage = new MemoryStorage();
+    const adapter1 = new LichessPlatformAdapter({ storage });
+
+    // No startOAuthLogin called (storedState is null)
+    await expect(
+      adapter1.handleOAuthCallback('https://app.test/cb?code=abc&state=some-state')
+    ).rejects.toMatchObject({ code: 'OAUTH_STATE_MISMATCH' });
+
+    // startOAuthLogin called, but callback omits `state` param
+    await adapter1.startOAuthLogin('client-1', 'https://app.test/cb');
+    await expect(
+      adapter1.handleOAuthCallback('https://app.test/cb?code=abc')
+    ).rejects.toMatchObject({ code: 'OAUTH_STATE_MISMATCH' });
+
+    // 2. When no storage is explicitly passed, uses sessionStorage for PKCE/state & localStorage for token
+    const fakeLocal = new MemoryStorage();
+    const fakeSession = new MemoryStorage();
+    const origLocal = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+    const origSession = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
+    Object.defineProperty(globalThis, 'localStorage', { value: fakeLocal, configurable: true });
+    Object.defineProperty(globalThis, 'sessionStorage', { value: fakeSession, configurable: true });
+    try {
+      const adapter2 = new LichessPlatformAdapter({
+        fetchFn: async () => jsonResponse({ access_token: 'lip_tok_session', token_type: 'Bearer' }),
+      });
+      const started = await adapter2.startOAuthLogin('c2', 'https://app.test/cb');
+      expect(fakeSession.getItem(LICHESS_STORAGE_KEYS.pkceVerifier)).toBe(started.codeVerifier);
+      expect(fakeSession.getItem(LICHESS_STORAGE_KEYS.oauthState)).toBe(started.state);
+      expect(fakeLocal.getItem(LICHESS_STORAGE_KEYS.pkceVerifier)).toBeNull();
+      expect(fakeLocal.getItem(LICHESS_STORAGE_KEYS.oauthState)).toBeNull();
+
+      await adapter2.handleOAuthCallback(
+        `https://app.test/cb?code=xyz&state=${encodeURIComponent(started.state)}`
+      );
+      expect(fakeLocal.getItem(LICHESS_STORAGE_KEYS.token)).toBe('lip_tok_session');
+      expect(fakeSession.getItem(LICHESS_STORAGE_KEYS.oauthState)).toBeNull();
+    } finally {
+      if (origLocal) Object.defineProperty(globalThis, 'localStorage', origLocal);
+      else delete (globalThis as { localStorage?: unknown }).localStorage;
+      if (origSession) Object.defineProperty(globalThis, 'sessionStorage', origSession);
+      else delete (globalThis as { sessionStorage?: unknown }).sessionStorage;
+    }
+
+    // 3. Throwing storage never crashes adapter methods
+    const throwingStorage: StorageLike = {
+      getItem: () => {
+        throw new Error('Quota / Private mode blocked');
+      },
+      setItem: () => {
+        throw new Error('Quota / Private mode blocked');
+      },
+      removeItem: () => {
+        throw new Error('Quota / Private mode blocked');
+      },
+    };
+    expect(() => {
+      const a = new LichessPlatformAdapter({ storage: throwingStorage });
+      a.setPersonalToken('lip_ok');
+      expect(a.isAuthenticated()).toBe(true);
+      a.setPersonalToken(null);
+      expect(a.isAuthenticated()).toBe(false);
+    }).not.toThrow();
+  });
+
+  it('M15 & L9: deduplicates concurrent connect(), disconnects on token swap, clears state on fatal 4xx & disconnect, and emits disconnected on mid-session 401', async () => {
+    const eventStream1 = createControlledStream();
+    const eventStream2 = createControlledStream();
+    const gameStream = createControlledStream();
+    let accountCalls = 0;
+    let eventCalls = 0;
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = new URL(String(input));
+      const auth = new Headers(init?.headers).get('Authorization');
+      if (url.pathname === '/api/account') {
+        accountCalls += 1;
+        await new Promise((r) => setTimeout(r, 10));
+        return jsonResponse({
+          id: auth === 'Bearer tok_b' ? 'bob' : 'alice',
+          username: auth === 'Bearer tok_b' ? 'Bob' : 'Alice',
+        });
+      }
+      if (url.pathname === '/api/stream/event') {
+        eventCalls += 1;
+        if (auth === 'Bearer tok_a') return streamResponse(eventStream1.stream);
+        if (eventCalls === 2) return streamResponse(eventStream2.stream);
+        // Mid-session 401 after eventStream2 drops!
+        return jsonResponse({ error: 'Token revoked' }, 401);
+      }
+      if (url.pathname === '/api/board/game/stream/g401') {
+        return jsonResponse({ error: 'Invalid token' }, 401);
+      }
+      if (url.pathname === '/api/board/game/stream/gLive') {
+        return streamResponse(gameStream.stream);
+      }
+      throw new Error(`Unexpected: ${url}`);
+    };
+
+    const events: PlatformEvent[] = [];
+    const adapter = new LichessPlatformAdapter({
+      fetchFn: mockFetch,
+      storage: new MemoryStorage(),
+      autoAttachOngoingGames: false,
+      sleep: async () => {},
+    });
+    adapter.onEvent((e) => events.push(e));
+
+    // Concurrent connect() calls deduplicate into a single /api/account + /api/stream/event
+    await Promise.all([adapter.connect({ token: 'tok_a' }), adapter.connect({ token: 'tok_a' })]);
+    expect(accountCalls).toBe(1);
+    expect(eventCalls).toBe(1);
+
+    // Populate ongoingGames & incomingChallenges for Account A
+    eventStream1.pushJsonLine({ type: 'gameStart', game: { gameId: 'aliceGame', compat: { board: true } } });
+    eventStream1.pushJsonLine({ type: 'challenge', challenge: { id: 'aliceChal' } });
+    await flushAsync();
+    expect(adapter.getOngoingGames()).toHaveLength(1);
+    expect(adapter.getIncomingChallenges()).toHaveLength(1);
+
+    // Fatal 401 on game stream clears activeGameId and emits AUTH_FAILED
+    adapter.openGameStream('g401');
+    await flushAsync();
+    expect(adapter.getActiveGameId()).toBeNull();
+    expect(events.some((e) => e.type === 'error' && e.code === 'AUTH_FAILED')).toBe(true);
+
+    // Token swap via connect({ token: 'tok_b' }) disconnects tok_a and clears Alice's games/challenges
+    await adapter.connect({ token: 'tok_b' });
+    expect(eventStream1.isCanceled()).toBe(true);
+    expect(adapter.getOngoingGames()).toEqual([]);
+    expect(adapter.getIncomingChallenges()).toEqual([]);
+    expect(events.some((e) => e.type === 'connected' && e.username === 'Bob')).toBe(true);
+
+    // Open a live game stream, then drop eventStream2 so reconnect hits mid-session 401 (L9)
+    adapter.openGameStream('gLive');
+    await flushAsync();
+    expect(adapter.getActiveGameId()).toBe('gLive');
+
+    const disconnectEventsBefore = events.filter((e) => e.type === 'disconnected').length;
+    eventStream2.close();
+    await flushAsync(6);
+
+    expect(adapter.isConnected()).toBe(false);
+    expect(adapter.getActiveGameId()).toBeNull();
+    expect(gameStream.isCanceled()).toBe(true);
+    expect(events.filter((e) => e.type === 'disconnected').length).toBe(disconnectEventsBefore + 1);
+  });
+});
+

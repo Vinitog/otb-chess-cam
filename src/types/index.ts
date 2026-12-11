@@ -152,6 +152,10 @@ export interface BoardObservation {
   latencyMs: number;
   /** Identifier of the BoardVisionEngine that produced this observation. */
   engineId: string;
+  /** True when `probs` were reused from cache rather than freshly inferred on this frame. */
+  isCached?: boolean;
+  /** Optional raw median square shift before background noise-floor subtraction (for bump/drift detection). */
+  rawGlobalDrift?: number;
   /** Optional base64 data URL of a debug visualization overlay (e.g. warped board / diff heatmap). */
   debugOverlayDataUrl?: string;
 }
@@ -540,6 +544,8 @@ export interface PendingOpponentMove {
   receivedAtMs: number;
   lastAnnouncedAtMs: number;
   announceCount: number;
+  /** Next scheduled repeat announcement timestamp (accounts for exponential backoff). */
+  nextRepeatAtMs?: number;
 }
 
 export interface GameSyncSnapshot {

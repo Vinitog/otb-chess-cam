@@ -155,11 +155,70 @@ export function downsampleGrayscaleRoi(
   return { gray, meanLuma: sum / count, size };
 }
 
+const HAND_HOLD_MAX_STILL_MS = 5000;
+
+interface FrameDiffMetrics {
+  motionScore: number;
+  changedAreaRatio: number;
+  borderRatio: number;
+}
+
+function computeFrameDiffMetrics(
+  curGray: Uint8Array,
+  curMeanLuma: number,
+  refGray: Uint8Array,
+  refMeanLuma: number,
+  size: number,
+  thresh: number
+): FrameDiffMetrics {
+  const meanShift = curMeanLuma - refMeanLuma;
+  const n = curGray.length;
+  let absDiffSum = 0;
+  let changedCount = 0;
+  let borderChangedCount = 0;
+  let borderTotal = 0;
+  const borderBand = Math.max(4, Math.floor(size * 0.08));
+
+  for (let i = 0; i < n; i++) {
+    const diff = Math.abs(curGray[i] - refGray[i] - meanShift);
+    absDiffSum += diff;
+    const isChanged = diff >= thresh;
+    if (isChanged) {
+      changedCount++;
+    }
+    const row = (i / size) | 0;
+    const col = i - row * size;
+    if (
+      row < borderBand ||
+      row >= size - borderBand ||
+      col < borderBand ||
+      col >= size - borderBand
+    ) {
+      borderTotal++;
+      if (isChanged) borderChangedCount++;
+    }
+  }
+
+  const meanAbsDiff = absDiffSum / n;
+  const changedAreaRatio = changedCount / n;
+  const borderRatio = borderTotal > 0 ? borderChangedCount / borderTotal : 0;
+
+  // Combine mean diff magnitude and active changed area into normalized [0, 1] motionScore.
+  // A localized piece move changes ~2-4% of the ROI (moderate motion), whereas a hand/arm
+  // sweeping across the board changes 15-45% of pixels and/or border pixels strongly.
+  const intensityEnergy = clamp01(meanAbsDiff / 36);
+  const areaEnergy = clamp01(changedAreaRatio / 0.35);
+  const motionScore = clamp01(0.45 * intensityEnergy + 0.55 * areaEnergy);
+
+  return { motionScore, changedAreaRatio, borderRatio };
+}
+
 /**
  * Ultra-cheap Wake-on-Motion stillness gate for event-driven neural inference.
  *
  * - Compares 160x160 illumination-compensated grayscale ROI frames.
- * - Flags active motion and hand-in-frame intrusion.
+ * - Flags active motion and hand-in-frame intrusion (preserving the pre-hand baseline so
+ *   a motionless hovering hand never clears `isHandPresent` prematurely).
  * - Suppresses expensive neural inference while static (>85-90% of a typical game),
  *   waking inference once motion settles for `settleMs` (350-500ms) plus a low-rate
  *   `heartbeatMs` (2s) recovery pulse.
@@ -169,6 +228,11 @@ export class WakeOnMotionGate {
   private prevGray: Uint8Array | null = null;
   private prevMeanLuma = 0;
   private prevRoi: NormalizedRect | null = null;
+
+  /** Snapshot of the last clean pre-hand frame so hovering hands keep `isHandPresent = true`. */
+  private preHandGray: Uint8Array | null = null;
+  private preHandMeanLuma = 0;
+  private handStillSinceMs: number | null = null;
 
   private pendingPostMotionInference = false;
   private stillSinceMs: number | null = null;
@@ -196,6 +260,9 @@ export class WakeOnMotionGate {
     this.prevGray = null;
     this.prevMeanLuma = 0;
     this.prevRoi = null;
+    this.preHandGray = null;
+    this.preHandMeanLuma = 0;
+    this.handStillSinceMs = null;
     this.pendingPostMotionInference = false;
     this.stillSinceMs = null;
     this.lastInferenceAtMs = null;
@@ -229,6 +296,9 @@ export class WakeOnMotionGate {
     this.prevGray = gray;
     this.prevMeanLuma = meanLuma;
     this.prevRoi = roi;
+    this.preHandGray = null;
+    this.preHandMeanLuma = 0;
+    this.handStillSinceMs = null;
   }
 
   getStats(): WakeOnMotionStats {
@@ -280,6 +350,9 @@ export class WakeOnMotionGate {
       this.prevGray = gray;
       this.prevMeanLuma = meanLuma;
       this.prevRoi = activeRoi;
+      this.preHandGray = null;
+      this.preHandMeanLuma = 0;
+      this.handStillSinceMs = null;
       this.stillSinceMs = timestampMs;
       this.lastInferenceAtMs = timestampMs;
       this.pendingPostMotionInference = false;
@@ -298,57 +371,85 @@ export class WakeOnMotionGate {
       };
     }
 
-    // Illumination-compensated frame diff (removes global auto-exposure flicker)
-    const meanShift = meanLuma - this.prevMeanLuma;
-    const n = gray.length;
+    const size = this.config.sampleSize;
     const thresh = this.config.pixelDeltaThreshold;
 
-    let absDiffSum = 0;
-    let changedCount = 0;
-    let borderChangedCount = 0;
-    let borderTotal = 0;
-    const size = this.config.sampleSize;
-    const borderBand = Math.max(4, Math.floor(size * 0.08));
+    // Illumination-compensated inter-frame diff (removes global auto-exposure flicker)
+    const inter = computeFrameDiffMetrics(
+      gray,
+      meanLuma,
+      this.prevGray,
+      this.prevMeanLuma,
+      size,
+      thresh
+    );
 
-    for (let i = 0; i < n; i++) {
-      const diff = Math.abs(gray[i] - this.prevGray[i] - meanShift);
-      absDiffSum += diff;
-      const isChanged = diff >= thresh;
-      if (isChanged) {
-        changedCount++;
+    const interIsMoving = inter.motionScore >= this.config.motionThreshold;
+    const interIsHand =
+      inter.motionScore >= this.config.handMotionThreshold ||
+      inter.changedAreaRatio >= this.config.handAreaThreshold ||
+      (interIsMoving && inter.borderRatio >= 0.25);
+
+    let isHandPresent = false;
+    let motionScore = inter.motionScore;
+    let changedAreaRatio = inter.changedAreaRatio;
+
+    if (this.preHandGray !== null) {
+      // Compare against the clean pre-hand frame so a hovering motionless hand stays flagged
+      const vsPre = computeFrameDiffMetrics(
+        gray,
+        meanLuma,
+        this.preHandGray,
+        this.preHandMeanLuma,
+        size,
+        thresh
+      );
+      const stillOccluded =
+        vsPre.motionScore >= this.config.handMotionThreshold ||
+        vsPre.changedAreaRatio >= this.config.handAreaThreshold ||
+        vsPre.borderRatio >= 0.25;
+
+      if (stillOccluded) {
+        if (!interIsMoving) {
+          if (this.handStillSinceMs === null) {
+            this.handStillSinceMs = timestampMs;
+          }
+          if (timestampMs - this.handStillSinceMs >= HAND_HOLD_MAX_STILL_MS) {
+            // Permanent scene shift (e.g., bumped tripod) -> release hand lock so tracking recovers
+            this.preHandGray = null;
+            this.preHandMeanLuma = 0;
+            this.handStillSinceMs = null;
+            isHandPresent = false;
+          } else {
+            isHandPresent = true;
+            motionScore = Math.max(motionScore, vsPre.motionScore);
+            changedAreaRatio = Math.max(changedAreaRatio, vsPre.changedAreaRatio);
+          }
+        } else {
+          this.handStillSinceMs = null;
+          isHandPresent = true;
+          motionScore = Math.max(motionScore, vsPre.motionScore);
+          changedAreaRatio = Math.max(changedAreaRatio, vsPre.changedAreaRatio);
+        }
+      } else {
+        // Board returned close to pre-hand baseline (or cleanly changed by a small chess move) -> hand exited
+        this.preHandGray = null;
+        this.preHandMeanLuma = 0;
+        this.handStillSinceMs = null;
+        isHandPresent = false;
       }
-      const row = (i / size) | 0;
-      const col = i - row * size;
-      if (
-        row < borderBand ||
-        row >= size - borderBand ||
-        col < borderBand ||
-        col >= size - borderBand
-      ) {
-        borderTotal++;
-        if (isChanged) borderChangedCount++;
-      }
+    } else if (interIsHand) {
+      // Hand just entered -> freeze pre-hand clean baseline (do not overwrite it while hand is present)
+      this.preHandGray = this.prevGray;
+      this.preHandMeanLuma = this.prevMeanLuma;
+      this.handStillSinceMs = null;
+      isHandPresent = true;
     }
 
     this.prevGray = gray;
     this.prevMeanLuma = meanLuma;
 
-    const meanAbsDiff = absDiffSum / n;
-    const changedAreaRatio = changedCount / n;
-    const borderRatio = borderTotal > 0 ? borderChangedCount / borderTotal : 0;
-
-    // Combine mean diff magnitude and active changed area into normalized [0, 1] motionScore.
-    // A localized piece move changes ~2-4% of the ROI (moderate motion), whereas a hand/arm
-    // sweeping across the board changes 15-45% of pixels and/or border pixels strongly.
-    const intensityEnergy = clamp01(meanAbsDiff / 36);
-    const areaEnergy = clamp01(changedAreaRatio / 0.35);
-    const motionScore = clamp01(0.45 * intensityEnergy + 0.55 * areaEnergy);
-
-    const isMoving = motionScore >= this.config.motionThreshold;
-    const isHandPresent =
-      motionScore >= this.config.handMotionThreshold ||
-      changedAreaRatio >= this.config.handAreaThreshold ||
-      (isMoving && borderRatio >= 0.25);
+    const isMoving = interIsMoving || isHandPresent;
 
     if (isMoving || isHandPresent) {
       this.pendingPostMotionInference = true;

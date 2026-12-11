@@ -34,15 +34,8 @@ def create_engine(
 
 
 def probe_all_engines() -> list[EngineStatus]:
-    """Return status descriptors for every registered engine."""
-    statuses: list[EngineStatus] = []
-    for cls in ENGINE_REGISTRY.values():
-        engine = cls()
-        try:
-            statuses.append(engine.get_status())
-        finally:
-            engine.dispose()
-    return statuses
+    """Return status descriptors for every registered engine without reloading ML models."""
+    return [cls.probe_status() for cls in ENGINE_REGISTRY.values()]
 
 
 __all__ = [

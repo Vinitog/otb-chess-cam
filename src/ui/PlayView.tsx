@@ -291,11 +291,18 @@ export function PlayView({
   }, [showCameraModal, showLeaveGameConfirm, modalManualAdjust]);
 
   // Auto-dismiss non-error, non-actionable transient AI sync feedback after 3.8s
+  const rawAiSyncResult = controller.aiVisionLastResult;
+  const isStaleAiSyncResult = Boolean(
+    rawAiSyncResult &&
+      ((rawAiSyncResult.fen !== undefined && rawAiSyncResult.fen !== snapshot.currentFen) ||
+        (rawAiSyncResult.gameId !== undefined && rawAiSyncResult.gameId !== snapshot.gameId))
+  );
   const activeAiSyncResult =
-    controller.aiVisionLastResult &&
-    controller.aiVisionLastResult.mode !== 'calibrate' &&
-    controller.aiVisionLastResult.hint
-      ? controller.aiVisionLastResult
+    rawAiSyncResult &&
+    rawAiSyncResult.mode !== 'calibrate' &&
+    rawAiSyncResult.hint &&
+    !isStaleAiSyncResult
+      ? rawAiSyncResult
       : null;
 
   const isActionableAiSync = Boolean(
@@ -1732,7 +1739,7 @@ export function PlayView({
                       >
                         <Handshake size={14} /> Offer Draw
                       </button>
-                      {snapshot.moveHistory.length < 2 ? (
+                      {snapshot.moveHistory.length + (snapshot.pendingOpponent ? 1 : 0) < 2 ? (
                         <button
                           type="button"
                           className="btn btn-ghost btn-sm"

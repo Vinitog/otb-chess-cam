@@ -378,8 +378,14 @@ export function computeHomographyWeightedDLT(
 
 /**
  * Check whether 4 ordered corners form a non-degenerate convex quadrilateral.
+ * When `requireClockwise` is true, also requires positive signed area (clockwise in
+ * image coordinates where +Y points downward).
  */
-export function isConvexQuad(corners: BoardCorners, minArea = 1e-4): boolean {
+export function isConvexQuad(
+  corners: BoardCorners,
+  minArea = 1e-4,
+  requireClockwise = false
+): boolean {
   let sign = 0;
   let area2 = 0;
   for (let i = 0; i < 4; i++) {
@@ -404,6 +410,9 @@ export function isConvexQuad(corners: BoardCorners, minArea = 1e-4): boolean {
     if (sign === 0) sign = s;
     else if (sign !== s) return false;
     area2 += p0[0] * p1[1] - p1[0] * p0[1];
+  }
+  if (requireClockwise && area2 <= 0) {
+    return false;
   }
   return Math.abs(area2) * 0.5 >= minArea;
 }
@@ -586,10 +595,17 @@ export function inferUprightPanelOrientation(
  */
 export function computePerspectiveBleedDir(
   corners: BoardCorners | null | undefined,
-  minForeshortening = 0.15
+  minForeshortening = 0.15,
+  frameWidth = 1,
+  frameHeight = 1
 ): [number, number] | null {
   if (!corners || !isConvexQuad(corners)) return null;
-  const [a8, h8, h1, a1] = corners;
+  const sx = frameWidth > 0 && Number.isFinite(frameWidth) ? frameWidth : 1;
+  const sy = frameHeight > 0 && Number.isFinite(frameHeight) ? frameHeight : 1;
+  const a8: Point2D = [corners[0][0] * sx, corners[0][1] * sy];
+  const h8: Point2D = [corners[1][0] * sx, corners[1][1] * sy];
+  const h1: Point2D = [corners[2][0] * sx, corners[2][1] * sy];
+  const a1: Point2D = [corners[3][0] * sx, corners[3][1] * sy];
 
   const lenA = Math.hypot(a1[0] - a8[0], a1[1] - a8[1]);
   const lenH = Math.hypot(h1[0] - h8[0], h1[1] - h8[1]);
@@ -621,7 +637,7 @@ export function warpBoardGrid(
   const { data: src, width, height } = imageData;
   const out = new Uint8ClampedArray(gridSize * gridSize * 4);
 
-  if (width <= 0 || height <= 0 || gridSize <= 0) {
+  if (width <= 0 || height <= 0 || gridSize <= 0 || !isConvexQuad(corners, 1e-6)) {
     return { data: out, width: gridSize, height: gridSize };
   }
 
@@ -634,7 +650,12 @@ export function warpBoardGrid(
   ];
 
   // Direct destination-to-source homography avoids inversion per warp
-  const H = computeHomography(dstQuad, pixelCorners);
+  let H: Matrix3x3;
+  try {
+    H = computeHomography(dstQuad, pixelCorners);
+  } catch {
+    return { data: out, width: gridSize, height: gridSize };
+  }
   const maxX = width - 1;
   const maxY = height - 1;
 
@@ -872,11 +893,15 @@ export function fitBoardFromSquareCenters(
       H = nextH;
       if (nextEval.score > bestScore) {
         bestScore = nextEval.score;
+        bestH = nextH;
       }
     } else {
       break;
     }
   }
+
+  // Always finalize with the highest-scoring homography discovered across RANSAC + IRLS
+  H = bestH;
 
   // Step 3: Compute final inliers, reprojection error, and outer board corners [a8, h8, h1, a1]
   const Hinv = invertHomography(H);
@@ -890,6 +915,30 @@ export function fitBoardFromSquareCenters(
         inliers++;
         inlierErrSum += err;
       }
+    }
+  }
+
+  // Cheirality guard: verify projective scale w has a consistent non-zero sign across board center & all 4 outer corners
+  const cheiralityPts: readonly Point2D[] = [
+    [4, 4],
+    [0, 0],
+    [8, 0],
+    [8, 8],
+    [0, 8],
+  ];
+  let wSign = 0;
+  let cheiralityValid = true;
+  for (const [bx, by] of cheiralityPts) {
+    const w = H[6] * bx + H[7] * by + H[8];
+    if (!Number.isFinite(w) || Math.abs(w) < 1e-6) {
+      cheiralityValid = false;
+      break;
+    }
+    const s = w > 0 ? 1 : -1;
+    if (wSign === 0) wSign = s;
+    else if (wSign !== s) {
+      cheiralityValid = false;
+      break;
     }
   }
 
@@ -910,13 +959,18 @@ export function fitBoardFromSquareCenters(
       y <= 1.35
   );
 
-  const convex = isConvexQuad(corners, 0.01);
+  // Require positive signed area (clockwise in image coordinates) to reject mirrored/inverted fits
+  const convex = isConvexQuad(corners, 0.01, true);
   const valid =
-    inliers >= minInliers && medianSigma <= maxMedianSigma && convex && cornersInRange;
+    inliers >= minInliers &&
+    medianSigma <= maxMedianSigma &&
+    convex &&
+    cornersInRange &&
+    cheiralityValid;
 
   return {
     valid,
-    corners: convex ? corners : null,
+    corners: convex && cheiralityValid ? corners : null,
     inliers,
     medianSigma,
     meanReprojErrorSq: inliers > 0 ? inlierErrSum / inliers : Infinity,

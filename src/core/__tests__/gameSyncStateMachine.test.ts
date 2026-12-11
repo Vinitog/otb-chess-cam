@@ -551,8 +551,12 @@ describe('GameSyncStateMachine — Calm repeats & fast back-to-back play', () =>
     const cancelActions = sm4.cancelPendingSend(2000);
     expect(sm4.getSnapshot().phase).toBe('YOUR_TURN');
     expect(sm4.getSnapshot().currentFen).toBe(nf6.fenAfter);
+    // Must NOT snapshot physical S_2 board as reference for S_1 before user undoes their reply!
+    expect(cancelActions.some((a) => a.type === 'REQUEST_REFERENCE_FRAME')).toBe(false);
+    // Once physical board returns to S_1 (nf6.fenAfter), reference frame IS requested cleanly
+    const afterReturnActions = sm4.onObservation(obs(2300, nf6.fenAfter));
     expect(
-      cancelActions.some(
+      afterReturnActions.some(
         (a) => a.type === 'REQUEST_REFERENCE_FRAME' && a.fen === nf6.fenAfter
       )
     ).toBe(true);
@@ -622,7 +626,7 @@ describe('GameSyncStateMachine — Calm repeats & fast back-to-back play', () =>
     expect(cues.filter((c) => c.type === 'MISMATCH_WARNING')).toHaveLength(3);
   });
 
-  it('routes VLM-detected player moves through spoken cancelable PENDING_SEND without local STAY auto-cancel', () => {
+  it('routes VLM-detected player moves through spoken cancelable PENDING_SEND and allows physical STAY undo', () => {
     const cues: AudioCue[] = [];
     const submitted: string[] = [];
     const fen = 'rn1q1rk1/pp3ppp/2pbpn2/6B1/3PN3/3Q1N2/PPP2PPP/R4RK1 b - - 5 11';
@@ -653,26 +657,62 @@ describe('GameSyncStateMachine — Calm repeats & fast back-to-back play', () =>
       cues.some((c) => c.type === 'PENDING_SEND_READOUT' && c.text.includes('Bishop e7'))
     ).toBe(true);
 
-    // Local CV STAY observation (zero diff / unchanged probs) must NOT auto-cancel VLM PENDING_SEND
-    sm.onObservation(obs(1500, fen));
+    // Uncertain/ambiguous local CV observation (the reason VLM escalated) still advances VLM countdown
+    const uncertainMovedObs = (ts: number, extra: Partial<BoardObservation> = {}): BoardObservation => ({
+      timestamp: ts,
+      isHandPresent: false,
+      motionScore: 0.01,
+      probs: probsFromFen(fen, 0.96, {
+        d6: { [PieceClassIndex.Empty]: 0.95 },
+        e7: { [PieceClassIndex.bQ]: 0.52, [PieceClassIndex.bB]: 0.45 },
+      }),
+      confidence: 0.85,
+      latencyMs: 10,
+      engineId: 'hybrid-neural',
+      ...extra,
+    });
+
+    sm.onObservation(uncertainMovedObs(1500));
     expect(sm.getSnapshot().phase).toBe('PENDING_SEND');
     expect(sm.getSnapshot().pendingOutgoing?.remainingUndoMs).toBe(1000);
 
-    // Hand entering frame still pauses the countdown
-    sm.onObservation(obs(2000, fen, { isHandPresent: true }));
+    // Hand entering frame pauses the countdown
+    sm.onObservation(uncertainMovedObs(2000, { isHandPresent: true }));
     expect(sm.getSnapshot().pendingOutgoing?.pausedByHand).toBe(true);
     sm.tick(4000);
     expect(sm.getSnapshot().phase).toBe('PENDING_SEND');
     expect(submitted).toHaveLength(0);
 
     // Hand clears and remaining 1000ms elapses -> commits cleanly with REQUEST_REFERENCE_FRAME
-    sm.onObservation(obs(4100, fen, { isHandPresent: false }));
+    sm.onObservation(uncertainMovedObs(4100, { isHandPresent: false }));
     const commitActions = sm.tick(5200);
     expect(sm.getSnapshot().phase).toBe('WAITING_OPPONENT_ONLINE');
     expect(submitted).toEqual(['d6e7']);
     expect(commitActions.some((a) => a.type === 'REQUEST_REFERENCE_FRAME')).toBe(true);
 
-    // Second scenario: user hears wrong VLM move ("Sending Knight d7") and cancels manually
+    // Second scenario: user physically undoes a VLM-detected move (board returns to STAY) -> cancels!
+    const submittedUndo: string[] = [];
+    const smUndo = new GameSyncStateMachine(
+      { undoWindowMs: 1500 },
+      { onSubmitMove: (uci) => submittedUndo.push(uci) }
+    );
+    smUndo.startGame({
+      gameId: 'g-vlm-stay-undo',
+      playerColor: 'b',
+      initialFen: fen,
+      moves: [],
+      nowMs: 0,
+    });
+    expect(smUndo.startPendingSendFromVlm('d6e7', 1000).result.ok).toBe(true);
+    const undoActions = smUndo.onObservation(obs(1400, fen));
+    expect(smUndo.getSnapshot().phase).toBe('YOUR_TURN');
+    expect(smUndo.getSnapshot().pendingOutgoing).toBeNull();
+    expect(submittedUndo).toHaveLength(0);
+    expect(
+      undoActions.some((a) => a.type === 'AUDIO_CUE' && a.cue.type === 'SEND_CANCELED')
+    ).toBe(true);
+
+    // Third scenario: user hears wrong VLM move ("Sending Knight d7") and cancels manually
     const submitted2: string[] = [];
     const sm2 = new GameSyncStateMachine(
       { undoWindowMs: 1500 },
@@ -758,6 +798,7 @@ describe('GameSyncStateMachine — Calm repeats & fast back-to-back play', () =>
 
     // Initial announcement must still fire once
     expect(cues.filter((c) => c.type === 'ANNOUNCE_OPPONENT_MOVE')).toHaveLength(1);
+    expect(sm.getSnapshot().pendingOpponent?.nextRepeatAtMs).toBeUndefined();
 
     // Long ticks, untouched observations, and hand occlusion must NEVER emit REPEAT_OPPONENT_MOVE
     sm.tick(15_000);
@@ -782,5 +823,230 @@ describe('GameSyncStateMachine — Calm repeats & fast back-to-back play', () =>
     sm.onObservation(obs(501_000, nf6.fenAfter));
     sm.onObservation(obs(501_400, nf6.fenAfter));
     expect(sm.getSnapshot().phase).toBe('YOUR_TURN');
+  });
+});
+
+describe('GameSyncStateMachine — Adversarial review regressions (C3/M2, C5, M1, L2)', () => {
+  it('guards moveRejected against stale/mismatched UCIs and rolls back optimistic GAME_OVER without poisoning reference', () => {
+    const sm = new GameSyncStateMachine();
+    sm.startGame({ gameId: 'g-c3', playerColor: 'w', nowMs: 0 });
+    const e4 = resolveUciMove(STARTING_FEN, 'e2e4')!;
+
+    sm.submitManualMove('e2e4', 100);
+    expect(sm.getSnapshot().phase).toBe('WAITING_OPPONENT_ONLINE');
+
+    // Mismatched UCI must NOT roll back e2e4
+    sm.onPlatformEvent(
+      { type: 'moveRejected', gameId: 'g-c3', uci: 'd2d4', reason: 'stale other move' },
+      150
+    );
+    expect(sm.getSnapshot().currentFen).toBe(e4.fenAfter);
+    expect(sm.getSnapshot().moveHistory.map((m) => m.uci)).toEqual(['e2e4']);
+
+    // Server confirms e2e4 via gameState -> clears lastCommittedBeforeFen/lastCommittedUci
+    sm.onPlatformEvent(
+      { type: 'gameState', gameId: 'g-c3', moves: ['e2e4'], status: 'started' },
+      200
+    );
+    // Late duplicate moveRejected for already-confirmed e2e4 must NOT corrupt state
+    sm.onPlatformEvent(
+      { type: 'moveRejected', gameId: 'g-c3', uci: 'e2e4', reason: 'late error' },
+      250
+    );
+    expect(sm.getSnapshot().currentFen).toBe(e4.fenAfter);
+    expect(sm.getSnapshot().moveHistory.map((m) => m.uci)).toEqual(['e2e4']);
+
+    // Optimistic mating move rejected -> MUST roll back out of GAME_OVER cleanly without REQUEST_REFERENCE_FRAME
+    const smMate = new GameSyncStateMachine();
+    smMate.startGame({
+      gameId: 'g-mate-reject',
+      playerColor: 'b',
+      moves: ['f2f3', 'e7e5', 'g2g4'],
+      nowMs: 0,
+    });
+    const preMateFen = smMate.getSnapshot().currentFen;
+    smMate.submitManualMove('d8h4', 100);
+    expect(smMate.getSnapshot().phase).toBe('GAME_OVER');
+    expect(smMate.getSnapshot().status).toBe('mate');
+
+    const rejectActions = smMate.onPlatformEvent(
+      { type: 'moveRejected', gameId: 'g-mate-reject', uci: 'd8h4', reason: '503 service unavailable' },
+      200
+    );
+    expect(smMate.getSnapshot().phase).toBe('YOUR_TURN');
+    expect(smMate.getSnapshot().status).toBe('started');
+    expect(smMate.getSnapshot().winner).toBeUndefined();
+    expect(smMate.getSnapshot().currentFen).toBe(preMateFen);
+    expect(smMate.getSnapshot().needsReferenceRefresh).toBe(false);
+    expect(rejectActions.some((a) => a.type === 'REQUEST_REFERENCE_FRAME')).toBe(false);
+  });
+
+  it('flushes active pendingOpponent on multi-ply gameState, own-move echo, game end, and handles takebacks', () => {
+    const sm = new GameSyncStateMachine();
+    sm.startGame({ gameId: 'g-c5', playerColor: 'w', moves: ['e2e4'], nowMs: 0 });
+    sm.receiveOpponentMove('e7e5', 100);
+    expect(sm.getSnapshot().phase).toBe('AWAITING_OPPONENT_EXECUTION');
+
+    // Own move g1f3 arrives from another client while e7e5 is still pendingOpponent
+    sm.onPlatformEvent(
+      {
+        type: 'gameState',
+        gameId: 'g-c5',
+        moves: ['e2e4', 'e7e5', 'g1f3'],
+        status: 'started',
+      },
+      200
+    );
+    expect(sm.getSnapshot().phase).toBe('WAITING_OPPONENT_ONLINE');
+    expect(sm.getSnapshot().pendingOpponent).toBeNull();
+    expect(sm.getSnapshot().moveHistory.map((m) => m.uci)).toEqual(['e2e4', 'e7e5', 'g1f3']);
+
+    // Multi-ply catch-up while another opponent move is pending
+    sm.receiveOpponentMove('b8c6', 300);
+    expect(sm.getSnapshot().phase).toBe('AWAITING_OPPONENT_EXECUTION');
+    sm.onPlatformEvent(
+      {
+        type: 'gameState',
+        gameId: 'g-c5',
+        moves: ['e2e4', 'e7e5', 'g1f3', 'b8c6', 'f1c4', 'g8f6'],
+        status: 'started',
+      },
+      400
+    );
+    expect(sm.getSnapshot().phase).toBe('AWAITING_OPPONENT_EXECUTION');
+    expect(sm.getSnapshot().pendingOpponent?.move.uci).toBe('g8f6');
+    expect(sm.getSnapshot().moveHistory.map((m) => m.uci)).toEqual([
+      'e2e4',
+      'e7e5',
+      'g1f3',
+      'b8c6',
+      'f1c4',
+    ]);
+
+    // Takeback shortens event.moves -> rebuilds from initialFen, clears pendingOpponent, requests ref frame
+    const tbActions = sm.onPlatformEvent(
+      {
+        type: 'gameState',
+        gameId: 'g-c5',
+        moves: ['e2e4', 'e7e5'],
+        status: 'started',
+      },
+      500
+    );
+    expect(sm.getSnapshot().phase).toBe('YOUR_TURN');
+    expect(sm.getSnapshot().pendingOpponent).toBeNull();
+    expect(sm.getSnapshot().moveHistory.map((m) => m.uci)).toEqual(['e2e4', 'e7e5']);
+    expect(tbActions.some((a) => a.type === 'REQUEST_REFERENCE_FRAME')).toBe(true);
+
+    // Terminal gameState while pendingOpponent active flushes opponent move into moveHistory
+    sm.submitManualMove('g1f3', 600);
+    sm.receiveOpponentMove('b8c6', 700);
+    sm.onPlatformEvent(
+      {
+        type: 'gameState',
+        gameId: 'g-c5',
+        moves: ['e2e4', 'e7e5', 'g1f3', 'b8c6'],
+        status: 'resign',
+        winner: 'b',
+      },
+      800
+    );
+    expect(sm.getSnapshot().phase).toBe('GAME_OVER');
+    expect(sm.getSnapshot().moveHistory.map((m) => m.uci)).toEqual([
+      'e2e4',
+      'e7e5',
+      'g1f3',
+      'b8c6',
+    ]);
+  });
+
+  it('pauses local PENDING_SEND countdown on MISMATCH/PARTIAL_CASTLE and requires stability on combo reply switch', () => {
+    const submitted: string[] = [];
+    const sm = new GameSyncStateMachine(
+      { outgoingStabilityMs: 600, undoWindowMs: 1000 },
+      { onSubmitMove: (uci) => submitted.push(uci) }
+    );
+    sm.startGame({ gameId: 'g-m1', playerColor: 'w', nowMs: 0 });
+    const e4 = resolveUciMove(STARTING_FEN, 'e2e4')!;
+
+    // Enter PENDING_SEND for e2e4
+    sm.onObservation(obs(100, e4.fenAfter));
+    sm.onObservation(obs(750, e4.fenAfter));
+    expect(sm.getSnapshot().phase).toBe('PENDING_SEND');
+
+    // Board becomes MISMATCH during undo window -> countdown must NOT advance or commit even across ticks
+    const illegalProbs = probsFromFen(STARTING_FEN, 0.96, {
+      e2: { [PieceClassIndex.Empty]: 0.96 },
+      e5: { [PieceClassIndex.wP]: 0.96 },
+    });
+    sm.onObservation({
+      timestamp: 1000,
+      isHandPresent: false,
+      motionScore: 0.01,
+      probs: illegalProbs,
+      confidence: 0.95,
+      latencyMs: 10,
+      engineId: 'sim',
+    });
+    sm.tick(5000);
+    expect(sm.getSnapshot().phase).toBe('PENDING_SEND');
+    expect(submitted).toEqual([]);
+
+    // Combo reply switch: d2d4 -> g1f3 must return to YOUR_TURN and require full stability (not 0ms instant PENDING_SEND)
+    const smCombo = new GameSyncStateMachine(
+      { outgoingStabilityMs: 600, undoWindowMs: 1000 },
+      { onSubmitMove: (uci) => submitted.push(uci) }
+    );
+    smCombo.startGame({ gameId: 'g-m1-combo', playerColor: 'w', moves: ['e2e4'], nowMs: 0 });
+    const fenAfterE4 = smCombo.getSnapshot().currentFen;
+    const nf6 = resolveUciMove(fenAfterE4, 'g8f6')!;
+    const d4 = resolveUciMove(nf6.fenAfter, 'd2d4')!;
+    const nf3 = resolveUciMove(nf6.fenAfter, 'g1f3')!;
+
+    smCombo.receiveOpponentMove('g8f6', 100);
+    smCombo.onObservation(obs(200, d4.fenAfter));
+    smCombo.onObservation(obs(850, d4.fenAfter));
+    expect(smCombo.getSnapshot().phase).toBe('PENDING_SEND');
+    expect(smCombo.getSnapshot().pendingOutgoing?.move.uci).toBe('d2d4');
+
+    // If board reverts all the way to S_0 (MATCH_PREV), combo countdown pauses and never commits
+    smCombo.onObservation(obs(1100, fenAfterE4));
+    smCombo.tick(5000);
+    expect(smCombo.getSnapshot().phase).toBe('PENDING_SEND');
+    expect(submitted).toEqual([]);
+
+    // Player switches reply from d2d4 to g1f3 -> returns to YOUR_TURN (not instant PENDING_SEND)
+    smCombo.onObservation(obs(5200, nf3.fenAfter));
+    expect(smCombo.getSnapshot().phase).toBe('YOUR_TURN');
+    expect(smCombo.getSnapshot().pendingOutgoing).toBeNull();
+    // Requires full 600ms stability before entering PENDING_SEND for g1f3
+    smCombo.onObservation(obs(5400, nf3.fenAfter));
+    expect(smCombo.getSnapshot().phase).toBe('YOUR_TURN');
+    smCombo.onObservation(obs(6050, nf3.fenAfter));
+    expect(smCombo.getSnapshot().phase).toBe('PENDING_SEND');
+    expect(smCombo.getSnapshot().pendingOutgoing?.move.uci).toBe('g1f3');
+  });
+
+  it('tracks exponential-backoff nextRepeatAtMs accurately on PendingOpponentMove (L2)', () => {
+    const sm = new GameSyncStateMachine({ repeatOpponentMoveMs: 10_000 });
+    sm.startGame({ gameId: 'g-l2', playerColor: 'w', moves: ['e2e4'], nowMs: 0 });
+    sm.receiveOpponentMove('g8f6', 1000);
+
+    // 1st repeat scheduled at 1000 + 10000 = 11000
+    expect(sm.getSnapshot().pendingOpponent?.nextRepeatAtMs).toBe(11_000);
+
+    // Deferring to 5000 pushes nextRepeatAtMs to 15000
+    sm.deferOpponentRepeat(5000);
+    expect(sm.getSnapshot().pendingOpponent?.nextRepeatAtMs).toBe(15_000);
+
+    // After 1st repeat fires at 15000, announceCount becomes 2 -> 2x backoff (20000) -> 35000
+    sm.tick(15_000);
+    expect(sm.getSnapshot().pendingOpponent?.announceCount).toBe(2);
+    expect(sm.getSnapshot().pendingOpponent?.nextRepeatAtMs).toBe(35_000);
+
+    // After 2nd repeat fires at 35000, announceCount becomes 3 -> 4x backoff (40000) -> 75000
+    sm.tick(35_000);
+    expect(sm.getSnapshot().pendingOpponent?.announceCount).toBe(3);
+    expect(sm.getSnapshot().pendingOpponent?.nextRepeatAtMs).toBe(75_000);
   });
 });

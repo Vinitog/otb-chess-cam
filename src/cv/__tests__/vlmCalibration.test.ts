@@ -29,6 +29,7 @@ import {
 import { fenToSyntheticProbs } from '../simulatedEngine.ts';
 import { renderSyntheticChessboardFrame } from '../../ui/cameraUtils.ts';
 import { resolveUciMove, squareToIndex, STARTING_FEN } from '../../core/legalMoveTracker.ts';
+import { getAppCheckTokenHeader } from '../../platform/firebaseAppCheck.ts';
 import type { BoardCorners } from '../../types/index.ts';
 
 describe('VLM Calibration & Sync Client', () => {
@@ -808,4 +809,177 @@ describe('VLM Calibration & Sync Client', () => {
     expect(resMoved.status).toBe('ok');
     expect(resMoved.alreadyMoved).toBe(true);
   });
+
+  it('breaks same_frame on a localized 2-square piece move (C8) and scopes to board corners when provided', () => {
+    const f1 = renderSyntheticChessboardFrame(STARTING_FEN, { width: 240, height: 240 });
+    const e4 = resolveUciMove(STARTING_FEN, 'e2e4')!;
+    const f2 = renderSyntheticChessboardFrame(e4.fenAfter, { width: 240, height: 240 });
+
+    // Both uncropped and corner-scoped area-averaged fingerprints MUST exceed the 0.015 same_frame gate
+    const fp1NoCorners = computeFrameFingerprint(f1.imageData);
+    const fp2NoCorners = computeFrameFingerprint(f2.imageData);
+    const diffNoCorners = computeFingerprintDiff(fp1NoCorners, fp2NoCorners);
+    expect(diffNoCorners).toBeGreaterThanOrEqual(0.015);
+
+    const fp1Board = computeFrameFingerprint(f1.imageData, 16, f1.corners);
+    const fp2Board = computeFrameFingerprint(f2.imageData, 16, f1.corners);
+    const diffBoard = computeFingerprintDiff(fp1Board, fp2Board);
+    expect(diffBoard).toBeGreaterThanOrEqual(0.015);
+
+    // Confirm this breaks same_frame in shouldAutoEscalateToVlm
+    const gate = shouldAutoEscalateToVlm({
+      enabled: true,
+      cameraActive: true,
+      tabVisible: true,
+      isBusy: false,
+      isHandPresent: false,
+      phase: 'YOUR_TURN',
+      uncertainDurationMs: 2000,
+      nowMs: 30_000,
+      lastEscalatedAtMs: 10_000,
+      frameDiffSinceLastEscalation: diffBoard,
+    });
+    expect(gate.shouldRun).toBe(true);
+
+    // Table clutter strictly outside calibrated board corners must NOT pollute corner-scoped fingerprint
+    const cluttered = {
+      width: f1.imageData.width,
+      height: f1.imageData.height,
+      data: new Uint8ClampedArray(f1.imageData.data),
+    };
+    for (let y = 0; y < 12; y++) {
+      for (let x = 0; x < cluttered.width; x++) {
+        const p = (y * cluttered.width + x) * 4;
+        cluttered.data[p] = 255;
+        cluttered.data[p + 1] = 255;
+        cluttered.data[p + 2] = 255;
+      }
+    }
+    const fpClutteredBoard = computeFrameFingerprint(cluttered, 16, f1.corners);
+    expect(computeFingerprintDiff(fp1Board, fpClutteredBoard)).toBeLessThan(0.005);
+  });
+
+  it('checks BOTH diffScores and neural probs in hasObservationBoardChange so stale zeroed diffs never blind escalation (C9)', () => {
+    const e4 = resolveUciMove(STARTING_FEN, 'e2e4')!;
+    const e4Probs = fenToSyntheticProbs(e4.fenAfter, 0.03);
+    const zeroDiffs = new Array<number>(64).fill(0);
+
+    // Zeroed/stale diffScores + moved neural probs -> MUST return true!
+    expect(
+      hasObservationBoardChange({ diffScores: zeroDiffs, probs: e4Probs }, STARTING_FEN)
+    ).toBe(true);
+
+    // Matching startProbs + zeroed diffScores -> still false
+    const startProbs = fenToSyntheticProbs(STARTING_FEN, 0.03);
+    expect(
+      hasObservationBoardChange({ diffScores: zeroDiffs, probs: startProbs }, STARTING_FEN)
+    ).toBe(false);
+  });
+
+  it('verifies en passant captured-pawn square in verifyVlmMoveAgainstLocalDiff (M11)', () => {
+    // White pawn on e5 captures Black pawn on d5 en passant (e5d6)
+    const epFen = 'rnbqkbnr/ppp1pppp/8/3pP3/8/8/PPPP1PPP/RNBQKBNR w KQkq d6 0 3';
+    const epMove = resolveUciMove(epFen, 'e5d6')!;
+    expect(epMove.flags).toContain('e');
+    expect(epMove.changedSquares).toHaveLength(3);
+
+    // Missing diff on captured pawn square d5 -> rejected!
+    const missingCaptured = new Array<number>(64).fill(0.02);
+    missingCaptured[squareToIndex('e5')] = 0.65;
+    missingCaptured[squareToIndex('d6')] = 0.58;
+    const resRejected = verifyVlmMoveAgainstLocalDiff(epMove, missingCaptured, null);
+    expect(resRejected.supported).toBe(false);
+    expect(resRejected.reason).toBe('en_passant_captured_unchanged');
+
+    // Diff on d5 >= 0.16 -> accepted!
+    const validEp = [...missingCaptured];
+    validEp[squareToIndex('d5')] = 0.42;
+    expect(verifyVlmMoveAgainstLocalDiff(epMove, validEp, null).supported).toBe(true);
+
+    // Oblique bleed support for low-contrast d5 (d5=0.10, bleed neighbor c5=0.35 with bleedDir=[-1, 0]) -> accepted!
+    const bleedEp = [...missingCaptured];
+    bleedEp[squareToIndex('d5')] = 0.1;
+    bleedEp[squareToIndex('c5')] = 0.35;
+    expect(verifyVlmMoveAgainstLocalDiff(epMove, bleedEp, [-1, 0]).supported).toBe(true);
+  });
+
+  it('enforces fetch timeouts, malformed JSON guards, and App Check header merging in vision proxy client (Item 1, H9)', async () => {
+    // Firebase App Check gracefully returns {} in non-browser/unconfigured test environments
+    await expect(getAppCheckTokenHeader()).resolves.toEqual({});
+
+    // Malformed JSON guarded in both health check and requestVisionProxy
+    const badJsonFetch = (async () =>
+      new Response('{not-valid-json', {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })) as unknown as typeof fetch;
+
+    const badHealth = await checkVisionProxyHealth('/api/vision', badJsonFetch);
+    expect(badHealth.available).toBe(false);
+    expect(badHealth.error).toMatch(/malformed JSON/i);
+
+    await expect(
+      requestVisionProxy(
+        { mode: 'calibrate', imageBase64: 'data:image/jpeg;base64,AAAA' },
+        { fetchFn: badJsonFetch }
+      )
+    ).rejects.toThrow(/malformed JSON/i);
+
+    // Timeout enforcement aborts hanging fetch cleanly
+    const hangingFetch = ((_url: RequestInfo | URL, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          reject(init.signal?.reason ?? new Error('Aborted'));
+        });
+      })) as unknown as typeof fetch;
+
+    const timedOutHealth = await checkVisionProxyHealth('/api/vision', hangingFetch, {
+      timeoutMs: 30,
+    });
+    expect(timedOutHealth.available).toBe(false);
+    expect(timedOutHealth.error).toMatch(/timed out/i);
+
+    await expect(
+      requestVisionProxy(
+        { mode: 'calibrate', imageBase64: 'data:image/jpeg;base64,AAAA' },
+        { fetchFn: hangingFetch, timeoutMs: 30 }
+      )
+    ).rejects.toThrow(/timed out/i);
+
+    // Caller-supplied X-Firebase-AppCheck header is merged & preserved on POST
+    let capturedHeaders: Record<string, string> = {};
+    const captureHeaderFetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      capturedHeaders = (init?.headers as Record<string, string>) ?? {};
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          mode: 'calibrate',
+          model: 'google/gemini-4-hydrogen',
+          boardVisible: true,
+          handPresent: false,
+          orientation: 'white',
+          corners: null,
+          fenPlacement: null,
+          matchesExpected: null,
+          discrepancies: [],
+          suggestedHint: null,
+          confidence: 0.9,
+          issues: [],
+          latencyMs: 100,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as unknown as typeof fetch;
+
+    await requestVisionProxy(
+      { mode: 'calibrate', imageBase64: 'data:image/jpeg;base64,AAAA' },
+      {
+        fetchFn: captureHeaderFetch,
+        headers: { 'X-Firebase-AppCheck': 'test-token-123' },
+      }
+    );
+    expect(capturedHeaders['X-Firebase-AppCheck']).toBe('test-token-123');
+    expect(capturedHeaders['Content-Type']).toBe('application/json');
+  });
 });
+

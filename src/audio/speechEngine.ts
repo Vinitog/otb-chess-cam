@@ -751,7 +751,17 @@ export class AudioFeedbackManager implements AudioCueHandler {
    * (e.g. silence stale repeats or mismatch warnings without interrupting initial move callouts).
    */
   public cancelSpeechForTypes(types: readonly AudioCueType[]): boolean {
-    if (!this.activeCueType || !types.includes(this.activeCueType)) {
+    const activeMatches = this.activeCueType !== null && types.includes(this.activeCueType);
+    let queuedMatches = false;
+    if (!activeMatches) {
+      for (const entry of this.activeUtterances.values()) {
+        if (entry.cueType !== null && types.includes(entry.cueType)) {
+          queuedMatches = true;
+          break;
+        }
+      }
+    }
+    if (!activeMatches && !queuedMatches) {
       return false;
     }
     this.cancelSpeech();

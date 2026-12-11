@@ -12,7 +12,12 @@ import {
   Square,
   Upload,
 } from 'lucide-react';
-import type { BoardCorners, BoardObservation, FrameEvaluation } from '../types/index.ts';
+import type {
+  BoardCorners,
+  BoardObservation,
+  BoardOrientation,
+  FrameEvaluation,
+} from '../types/index.ts';
 import { LegalMoveTracker, STARTING_FEN } from '../core/legalMoveTracker.ts';
 import {
   ClassicalDiffEngine,
@@ -26,6 +31,7 @@ import {
   SYNTHETIC_TEST_PRESETS,
   extractSquareHeatmap,
   renderSyntheticChessboardFrame,
+  syncEngineOrientationAndCorners,
   type ExtractedHeatmap,
 } from './cameraUtils.ts';
 import type { OtbGameController } from './useOtbGameController.ts';
@@ -81,6 +87,7 @@ export function CvLabView({ controller }: CvLabViewProps) {
   const uploadedImgRef = useRef<HTMLImageElement | null>(null);
   const uploadedVideoRef = useRef<HTMLVideoElement | null>(null);
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const cameraRefImageDataRef = useRef<ImageData | null>(null);
   const uploadedRefImageDataRef = useRef<ImageData | null>(null);
 
   // Persistent dedicated lab engine instances so benchmarking does not disturb Play mode
@@ -159,11 +166,12 @@ export function CvLabView({ controller }: CvLabViewProps) {
     ctx?.putImageData(imageData, 0, 0);
   }, [inputMode, activePreset, tilt, brightnessShift, simHand]);
 
-  // Grab active frame + reference frame + corners + reference FEN for the selected input mode
+  // Grab active frame + reference frame + corners + orientation + reference FEN for the selected input mode
   const resolveLabInput = useCallback((): {
     testFrame: ImageData;
     refFrame: ImageData | null;
     corners: BoardCorners;
+    orientation: BoardOrientation;
     refFen: string;
   } | null => {
     if (inputMode === 'synthetic') {
@@ -185,6 +193,7 @@ export function CvLabView({ controller }: CvLabViewProps) {
         testFrame: testRes.imageData,
         refFrame: refRes.imageData,
         corners: testRes.corners,
+        orientation: 'white',
         refFen: activePreset.referenceFen,
       };
     }
@@ -201,8 +210,9 @@ export function CvLabView({ controller }: CvLabViewProps) {
       }
       return {
         testFrame: img,
-        refFrame: uploadedRefImageDataRef.current,
+        refFrame: cameraRefImageDataRef.current,
         corners: ctrl.corners,
+        orientation: ctrl.boardOrientation,
         refFen: ctrl.snapshot.currentFen || STARTING_FEN,
       };
     }
@@ -233,6 +243,7 @@ export function CvLabView({ controller }: CvLabViewProps) {
       testFrame: frame,
       refFrame: uploadedRefImageDataRef.current,
       corners: controllerRef.current.corners ?? DEFAULT_BOARD_CORNERS,
+      orientation: 'white',
       refFen: STARTING_FEN,
     };
   }, [inputMode, activePreset, tilt, brightnessShift, simHand, uploadedIsVideo]);
@@ -263,18 +274,21 @@ export function CvLabView({ controller }: CvLabViewProps) {
         const frameCtx = {
           timestamp: now,
           fen: input.refFen,
-          playerColor: 'w' as const,
+          playerColor: (input.orientation === 'black' ? 'b' : 'w') as 'w' | 'b',
           corners: input.corners,
           captureReference: false,
         };
 
         if (key === 'classical') {
           if (!classicalRef.current) {
-            classicalRef.current = new ClassicalDiffEngine({ corners: input.corners });
+            classicalRef.current = new ClassicalDiffEngine({
+              corners: input.corners,
+              orientation: input.orientation,
+            });
             await classicalRef.current.init();
           }
           const eng = classicalRef.current;
-          eng.setCorners(input.corners);
+          syncEngineOrientationAndCorners(eng, input.corners, input.orientation);
           if (input.refFrame) {
             eng.setReferenceFrame(input.refFrame, input.refFen);
           } else if (!eng.hasReferenceFrame()) {
@@ -285,7 +299,7 @@ export function CvLabView({ controller }: CvLabViewProps) {
         } else if (key === 'neural') {
           if (!neuralRef.current) {
             neuralRef.current = new NeuralWasmEngine({
-              orientation: 'white',
+              orientation: input.orientation,
               corners: input.corners,
               onProgress: (p) => {
                 setResults((prev) => ({
@@ -296,6 +310,7 @@ export function CvLabView({ controller }: CvLabViewProps) {
             });
           }
           const eng = neuralRef.current;
+          syncEngineOrientationAndCorners(eng, input.corners, input.orientation);
           if (!eng.isReady()) {
             await eng.init();
           }
@@ -315,8 +330,7 @@ export function CvLabView({ controller }: CvLabViewProps) {
           }
           const eng = remoteRef.current;
           eng.setServerEngine(remoteSubEngine);
-          eng.setOrientation('white');
-          eng.setCorners(input.corners);
+          syncEngineOrientationAndCorners(eng, input.corners, input.orientation);
           eng.setIncludeDebugOverlay(true);
           if (!eng.isReady()) {
             await eng.init();
@@ -425,7 +439,11 @@ export function CvLabView({ controller }: CvLabViewProps) {
   const handleSetCurrentAsReference = () => {
     const input = resolveLabInput();
     if (!input) return;
-    uploadedRefImageDataRef.current = input.testFrame;
+    if (inputMode === 'camera') {
+      cameraRefImageDataRef.current = input.testFrame;
+    } else {
+      uploadedRefImageDataRef.current = input.testFrame;
+    }
     classicalRef.current?.setReferenceFrame(input.testFrame, input.refFen);
   };
 
@@ -668,7 +686,7 @@ export function CvLabView({ controller }: CvLabViewProps) {
                       remoteRef.current?.dispose();
                       remoteRef.current = null;
                     }}
-                    placeholder="ws://localhost:8000/ws/cv"
+                    placeholder="ws://localhost:8765/ws/cv"
                   />
                   <select
                     className="select-input"

@@ -52,6 +52,8 @@ export {
 };
 
 const STARTING_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
+const DEFAULT_INIT_TIMEOUT_MS = 120_000;
+const DEFAULT_PREDICT_TIMEOUT_MS = 30_000;
 
 /* ============================================================================
  * Public Configuration & Injection Interfaces
@@ -65,8 +67,12 @@ export interface Maia3WorkerLike {
     listener: (event: { data: Maia3WorkerResponse }) => void
   ): void;
   addEventListener(type: 'error', listener: (event: { message?: string; error?: unknown }) => void): void;
+  addEventListener(
+    type: 'messageerror',
+    listener: (event: { data?: unknown; message?: string }) => void
+  ): void;
   removeEventListener?(
-    type: 'message' | 'error',
+    type: 'message' | 'error' | 'messageerror',
     listener: (...args: never[]) => void
   ): void;
   terminate(): void;
@@ -108,6 +114,10 @@ export interface Maia3AdapterConfig {
   thinkingDelayMs?: number | [number, number];
   /** Local clock tick interval in ms while a timed game is active. Default: 500. */
   clockTickIntervalMs?: number;
+  /** Timeout in ms for worker model initialization requests. Default: 120000 (120s). */
+  initTimeoutMs?: number;
+  /** Timeout in ms for worker prediction requests. Default: 30000 (30s). */
+  predictTimeoutMs?: number;
   /**
    * If true, falls back to a lightweight local heuristic opponent when ONNX / network
    * loading fails (still emits a clear `MAIA3_LOAD_FAILED` error event). Default: false.
@@ -160,6 +170,8 @@ export class Maia3PlatformAdapter implements PlatformAdapter {
   private topP: number;
   private thinkingDelayMs: number | [number, number];
   private clockTickIntervalMs: number;
+  private initTimeoutMs: number;
+  private predictTimeoutMs: number;
   private allowHeuristicFallback: boolean;
 
   private readonly workerFactory?: () => Maia3WorkerLike;
@@ -175,6 +187,8 @@ export class Maia3PlatformAdapter implements PlatformAdapter {
   private nextRequestId = 1;
   private pendingRequests = new Map<number, PendingWorkerRequest>();
   private preloadPromise: Promise<void> | null = null;
+  private preloadTargetTier: Maia3ModelTier | null = null;
+  private preloadTargetUrl: string | undefined = undefined;
   private loadedTier: Maia3ModelTier | null = null;
   private loadedUrl: string | undefined = undefined;
   private connected = false;
@@ -209,6 +223,8 @@ export class Maia3PlatformAdapter implements PlatformAdapter {
     this.topP = config.topP ?? 0.95;
     this.thinkingDelayMs = config.thinkingDelayMs ?? [600, 1200];
     this.clockTickIntervalMs = Math.max(50, config.clockTickIntervalMs ?? 500);
+    this.initTimeoutMs = config.initTimeoutMs ?? DEFAULT_INIT_TIMEOUT_MS;
+    this.predictTimeoutMs = config.predictTimeoutMs ?? DEFAULT_PREDICT_TIMEOUT_MS;
     this.allowHeuristicFallback = config.allowHeuristicFallback ?? false;
 
     this.workerFactory = config.workerFactory;
@@ -353,6 +369,7 @@ export class Maia3PlatformAdapter implements PlatformAdapter {
     this.cancelPendingTurn();
     this.stopClockTicker();
     this.connected = false;
+    this.usingFallback = false;
     this.gameId = null;
     this.chess = null;
     this.moves = [];
@@ -360,6 +377,8 @@ export class Maia3PlatformAdapter implements PlatformAdapter {
     this.winner = undefined;
     this.clock = null;
     this.preloadPromise = null;
+    this.preloadTargetTier = null;
+    this.preloadTargetUrl = undefined;
 
     await this.disposeWorker();
 
@@ -401,7 +420,11 @@ export class Maia3PlatformAdapter implements PlatformAdapter {
       return;
     }
 
-    if (this.preloadPromise && this.loadProgress.modelTier === targetTier) {
+    if (
+      this.preloadPromise &&
+      this.preloadTargetTier === targetTier &&
+      this.preloadTargetUrl === targetUrl
+    ) {
       return this.preloadPromise;
     }
 
@@ -422,12 +445,16 @@ export class Maia3PlatformAdapter implements PlatformAdapter {
         const worker = this.ensureWorker();
         const readyMsg = await this.sendWorkerRequest<
           Extract<Maia3WorkerResponse, { type: 'ready' }>
-        >(worker, {
-          type: 'init',
-          requestId: this.nextRequestId++,
-          modelTier: targetTier,
-          modelUrl: targetUrl,
-        });
+        >(
+          worker,
+          {
+            type: 'init',
+            requestId: this.nextRequestId++,
+            modelTier: targetTier,
+            modelUrl: targetUrl,
+          },
+          this.initTimeoutMs
+        );
 
         this.loadedTier = readyMsg.modelTier;
         this.loadedUrl = targetUrl;
@@ -477,13 +504,21 @@ export class Maia3PlatformAdapter implements PlatformAdapter {
           error: clearMessage,
         });
         throw new Error(clearMessage);
-      } finally {
-        this.preloadPromise = null;
       }
     })();
 
+    this.preloadTargetTier = targetTier;
+    this.preloadTargetUrl = targetUrl;
     this.preloadPromise = loadTask;
-    return loadTask;
+    try {
+      await loadTask;
+    } finally {
+      if (this.preloadPromise === loadTask) {
+        this.preloadPromise = null;
+        this.preloadTargetTier = null;
+        this.preloadTargetUrl = undefined;
+      }
+    }
   }
 
   public async startGame(config: StartGameConfig): Promise<{ gameId: string }> {
@@ -495,9 +530,14 @@ export class Maia3PlatformAdapter implements PlatformAdapter {
       this.maiaElo = clampMaia3Elo(config.elo);
     }
 
-    // Ensure engine is ready (or fallback active) before playing
+    // Ensure engine is ready (or fallback active) AND matches current configured tier/URL
+    const needsReload =
+      !this.usingFallback &&
+      (this.loadedTier !== this.modelTier || this.loadedUrl !== this.modelUrl);
     if (!this.connected && this.loadProgress.status !== 'ready' && !this.usingFallback) {
       await this.connect();
+    } else if (needsReload) {
+      await this.preloadModel();
     }
 
     const initialFen =
@@ -753,34 +793,58 @@ export class Maia3PlatformAdapter implements PlatformAdapter {
     const startedAtMs = this.now();
 
     let result: Maia3InferenceResult;
-    try {
-      result = await this.runInference({
-        fen,
-        eloSelf: this.maiaElo,
-        eloOppo: this.playerElo,
-        temperature: this.temperature,
-        topP: this.topP,
-      });
-    } catch (err) {
-      if (myToken !== this.turnToken || this.gameId !== myGameId || this.status !== 'started') {
-        return;
-      }
-      const message = err instanceof Error ? err.message : String(err);
-      this.emit({
-        type: 'error',
-        code: 'MAIA3_INFERENCE_FAILED',
-        message: `Maia-3 inference failed: ${message}`,
-      });
+    let retriedAfterWorkerError = false;
+    while (true) {
+      try {
+        result = await this.runInference({
+          fen,
+          eloSelf: this.maiaElo,
+          eloOppo: this.playerElo,
+          temperature: this.temperature,
+          topP: this.topP,
+        });
+        break;
+      } catch (err) {
+        if (myToken !== this.turnToken || this.gameId !== myGameId || this.status !== 'started') {
+          return;
+        }
 
-      if (!this.allowHeuristicFallback) {
-        return;
+        if (!retriedAfterWorkerError && !this.predictor && !this.usingFallback) {
+          retriedAfterWorkerError = true;
+          await this.disposeWorker();
+          try {
+            await this.preloadModel();
+            if (
+              myToken !== this.turnToken ||
+              this.gameId !== myGameId ||
+              this.status !== 'started'
+            ) {
+              return;
+            }
+            continue;
+          } catch (reloadErr) {
+            err = reloadErr;
+          }
+        }
+
+        const message = err instanceof Error ? err.message : String(err);
+        this.emit({
+          type: 'error',
+          code: 'MAIA3_INFERENCE_FAILED',
+          message: `Maia-3 inference failed: ${message}`,
+        });
+
+        if (!this.allowHeuristicFallback) {
+          return;
+        }
+        this.usingFallback = true;
+        result = selectHeuristicFallbackMove(fen, this.maiaElo, {
+          temperature: this.temperature,
+          topP: this.topP,
+          rng: this.rng,
+        });
+        break;
       }
-      this.usingFallback = true;
-      result = selectHeuristicFallbackMove(fen, this.maiaElo, {
-        temperature: this.temperature,
-        topP: this.topP,
-        rng: this.rng,
-      });
     }
 
     if (myToken !== this.turnToken || this.gameId !== myGameId || this.status !== 'started') {
@@ -815,11 +879,16 @@ export class Maia3PlatformAdapter implements PlatformAdapter {
     }
 
     const chosenUci = result.move.uci;
-    const applied = this.chess.move({
-      from: chosenUci.slice(0, 2),
-      to: chosenUci.slice(2, 4),
-      promotion: chosenUci.length === 5 ? chosenUci[4] : undefined,
-    });
+    let applied;
+    try {
+      applied = this.chess.move({
+        from: chosenUci.slice(0, 2),
+        to: chosenUci.slice(2, 4),
+        promotion: chosenUci.length === 5 ? chosenUci[4] : undefined,
+      });
+    } catch {
+      applied = null;
+    }
 
     if (!applied) {
       this.emit({
@@ -862,7 +931,12 @@ export class Maia3PlatformAdapter implements PlatformAdapter {
       return res;
     }
 
-    if (!this.worker || this.loadProgress.status !== 'ready') {
+    if (
+      !this.worker ||
+      this.loadProgress.status !== 'ready' ||
+      this.loadedTier !== this.modelTier ||
+      this.loadedUrl !== this.modelUrl
+    ) {
       await this.preloadModel();
       if (this.usingFallback) {
         return selectHeuristicFallbackMove(params.fen, params.eloSelf, {
@@ -876,15 +950,19 @@ export class Maia3PlatformAdapter implements PlatformAdapter {
     const worker = this.ensureWorker();
     const response = await this.sendWorkerRequest<
       Extract<Maia3WorkerResponse, { type: 'prediction' }>
-    >(worker, {
-      type: 'predict',
-      requestId: this.nextRequestId++,
-      fen: params.fen,
-      eloSelf: params.eloSelf,
-      eloOppo: params.eloOppo,
-      temperature: params.temperature,
-      topP: params.topP,
-    });
+    >(
+      worker,
+      {
+        type: 'predict',
+        requestId: this.nextRequestId++,
+        fen: params.fen,
+        eloSelf: params.eloSelf,
+        eloOppo: params.eloOppo,
+        temperature: params.temperature,
+        topP: params.topP,
+      },
+      this.predictTimeoutMs
+    );
 
     this.lastLatencyMs = response.latencyMs;
     return response.result;
@@ -1082,15 +1160,43 @@ export class Maia3PlatformAdapter implements PlatformAdapter {
     }
 
     worker.addEventListener('message', (event) => {
+      if (this.worker !== worker) return;
       this.handleWorkerMessage(event.data);
     });
     worker.addEventListener('error', (event) => {
       const msg = event.message || 'Maia-3 worker crashed unexpectedly';
-      this.rejectAllPending(new Error(msg));
+      this.handleWorkerCrash(worker, msg);
+    });
+    worker.addEventListener('messageerror', (event) => {
+      const msg = event.message || 'Maia-3 worker message deserialization error';
+      this.handleWorkerCrash(worker, msg);
     });
 
     this.worker = worker;
     return worker;
+  }
+
+  private handleWorkerCrash(crashedWorker: Maia3WorkerLike, message: string): void {
+    if (this.worker === crashedWorker) {
+      this.worker = null;
+      this.loadedTier = null;
+      this.loadedUrl = undefined;
+    }
+
+    try {
+      crashedWorker.terminate();
+    } catch {
+      // Ignore worker termination errors
+    }
+
+    this.updateLoadProgress({
+      ...this.loadProgress,
+      status: 'error',
+      provider: null,
+      error: message,
+    });
+
+    this.rejectAllPending(new Error(message));
   }
 
   private handleWorkerMessage(msg: Maia3WorkerResponse): void {
@@ -1130,17 +1236,46 @@ export class Maia3PlatformAdapter implements PlatformAdapter {
 
   private sendWorkerRequest<T>(
     worker: Maia3WorkerLike,
-    request: Maia3WorkerRequest
+    request: Maia3WorkerRequest,
+    timeoutMs?: number
   ): Promise<T> {
+    const effectiveTimeoutMs =
+      timeoutMs ?? (request.type === 'init' ? this.initTimeoutMs : this.predictTimeoutMs);
+
     return new Promise<T>((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const clearTimer = () => {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+      };
+
       this.pendingRequests.set(request.requestId, {
-        resolve: resolve as (value: unknown) => void,
-        reject,
+        resolve: (value: unknown) => {
+          clearTimer();
+          resolve(value as T);
+        },
+        reject: (err: Error) => {
+          clearTimer();
+          reject(err);
+        },
       });
+
+      if (effectiveTimeoutMs > 0 && Number.isFinite(effectiveTimeoutMs)) {
+        timer = setTimeout(() => {
+          timer = null;
+          if (!this.pendingRequests.has(request.requestId)) return;
+          const timeoutMsg = `Maia-3 worker ${request.type} request timed out after ${effectiveTimeoutMs}ms`;
+          this.handleWorkerCrash(worker, timeoutMsg);
+        }, effectiveTimeoutMs);
+      }
+
       try {
         worker.postMessage(request);
       } catch (err) {
         this.pendingRequests.delete(request.requestId);
+        clearTimer();
         reject(err instanceof Error ? err : new Error(String(err)));
       }
     });
@@ -1158,13 +1293,25 @@ export class Maia3PlatformAdapter implements PlatformAdapter {
     this.worker = null;
     this.loadedTier = null;
     this.loadedUrl = undefined;
-    if (!worker) return;
 
-    this.rejectAllPending(new Error('Maia-3 worker disposed'));
-    try {
-      worker.terminate();
-    } catch {
-      // Ignore worker termination errors
+    if (worker) {
+      this.rejectAllPending(new Error('Maia-3 worker disposed'));
+      try {
+        worker.terminate();
+      } catch {
+        // Ignore worker termination errors
+      }
     }
+
+    const spec = MAIA3_MODELS[this.modelTier];
+    this.updateLoadProgress({
+      status: 'idle',
+      percent: 0,
+      loadedBytes: 0,
+      totalBytes: spec.approxBytes,
+      fromCache: false,
+      modelTier: this.modelTier,
+      provider: null,
+    });
   }
 }

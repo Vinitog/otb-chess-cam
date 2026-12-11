@@ -731,5 +731,26 @@ describe('LegalMoveTracker — Classical Diff-Map (64-square) mode', () => {
       e5.fenAfter
     );
     expect(mildLightingJitter.kind).toBe('MATCH_PREV');
+
+    // 9. M3 regression: Diff confirms MATCH_EXPECTED while Neural still sees piece on origin (pFromStillPrev >= 0.45)
+    //    must return MISMATCH with diagnostics (never NO_DATA which stalls offline recovery indefinitely)
+    tracker.resetStability();
+    const diffConfirmNeuralStillOnOrigin = tracker.verifyOpponentMove(
+      makeHybridObs(
+        900,
+        probsFromFen(e4.fenAfter, 0.96, {
+          e7: { [PieceClassIndex.bP]: 0.72, [PieceClassIndex.Empty]: 0.28 },
+          e5: { [PieceClassIndex.bP]: 0.55, [PieceClassIndex.Empty]: 0.45 },
+        }),
+        diffMapForSquares({ e7: 0.88, e5: 0.86 })
+      ),
+      e4.fenAfter,
+      e5,
+      e5.fenAfter
+    );
+    expect(diffConfirmNeuralStillOnOrigin.kind).toBe('MISMATCH');
+    expect(diffConfirmNeuralStillOnOrigin.mismatch).toBeDefined();
+    expect(diffConfirmNeuralStillOnOrigin.mismatch?.hint).toContain('e7');
+    expect(diffConfirmNeuralStillOnOrigin.mismatch?.wrongSquares).toContain('e7');
   });
 });

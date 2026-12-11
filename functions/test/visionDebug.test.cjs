@@ -323,6 +323,7 @@ test('visionDebug serves authenticated days/capture/frame requests and rejects t
     });
     assert.equal(frameRes.statusCode, 200);
     assert.equal(frameRes.headers['content-type'], 'image/jpeg');
+    assert.equal(frameRes.headers['content-security-policy'], "default-src 'none'; sandbox");
     assert.equal(frameRes.headers['cache-control'], 'no-store');
     assert.equal(Buffer.isBuffer(frameRes.body), true);
     assert.deepEqual(frameRes.body, fakeJpeg);
@@ -408,10 +409,15 @@ test('resync uses skeptical 2-pass audit with unpacked coordinates while calibra
   assert.match(oppDisambigPrompt, /NO EXTRA UNEXPLAINED CHANGES/i);
   assert.match(oppDisambigPrompt, /WRONG square/i);
 
+  const validJpegBase64 = Buffer.concat([
+    Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]),
+    Buffer.alloc(120, 0x11),
+  ]).toString('base64');
+
   const validReq = validateVisionRequest(
     {
       mode: 'resync',
-      imageBase64: 'data:image/jpeg;base64,' + 'A'.repeat(200),
+      imageBase64: `data:image/jpeg;base64,${validJpegBase64}`,
       hasGridOverlay: true,
       expectedFen: sampleFen,
     },

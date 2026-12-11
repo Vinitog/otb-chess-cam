@@ -801,7 +801,26 @@ export class LegalMoveTracker {
       if (pFromStillPrev < 0.45) {
         return diffRaw;
       }
-      return { kind: 'NO_DATA', mode: 'probabilistic', confidence: 0 };
+      const mismatch: MismatchDiagnostics = probRaw.mismatch ?? {
+        hint: `Check ${expectedMove.from}: piece may still be on ${expectedMove.from} for ${expectedMove.spokenFull}.`,
+        wrongSquares: [expectedMove.from],
+        discrepancies: [
+          {
+            square: expectedMove.from,
+            index: oppFromIdx,
+            expected: PIECE_CLASSES[PieceClassIndex.Empty],
+            observed: PIECE_CLASSES[prevClasses[oppFromIdx]],
+            observedProb: pFromStillPrev,
+          },
+        ],
+        isPartialCastle: false,
+      };
+      return {
+        kind: 'MISMATCH',
+        mode: 'probabilistic',
+        confidence: 0,
+        mismatch,
+      };
     }
 
     // 5. Partial castle from either engine when physical movement occurred

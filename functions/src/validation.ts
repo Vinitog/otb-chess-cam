@@ -113,9 +113,93 @@ const VALID_VERDICTS = new Set<string>([
   'hand_present',
 ]);
 const VALID_PIECE_CHARS = new Set<string>(['p', 'n', 'b', 'r', 'q', 'k', 'P', 'N', 'B', 'R', 'Q', 'K']);
+const LEGAL_MOVE_TOKEN_RE =
+  /^[a-h][1-8][a-h][1-8][qrbn]?(?: ?\((?:O-O(?:-O)?|[KQRBN]?[a-h]?[1-8]?x?[a-h][1-8](?:=[QRBN])?)[+#]?\))?$/;
+const LEADING_UCI_RE = /^([a-h][1-8][a-h][1-8][qrbn]?)(?:$|[ (])/;
 
 function clamp01(v: number): number {
   return v < 0 ? 0 : v > 1 ? 1 : v;
+}
+
+/**
+ * Parse a strictly finite number without JS coercions (never turns null, "", false, or [] into 0).
+ */
+export function parseStrictFiniteNumber(raw: unknown): number | null {
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) ? raw : null;
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+/**
+ * Detect actual image format from binary magic bytes (JPEG, PNG, WebP only).
+ */
+export function detectImageMimeFromBytes(
+  bytes: Buffer
+): 'image/jpeg' | 'image/png' | 'image/webp' | null {
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  if (
+    bytes.length >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  ) {
+    return 'image/png';
+  }
+  if (
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    return 'image/webp';
+  }
+  return null;
+}
+
+export function isValidChessMoveToken(raw: string): boolean {
+  return LEGAL_MOVE_TOKEN_RE.test(raw);
+}
+
+export function extractUciFromMoveToken(raw: string): string | null {
+  const m = LEADING_UCI_RE.exec(raw.trim());
+  return m ? m[1] : null;
+}
+
+export function extractAllowedUcis(
+  legalMoves?: readonly string[],
+  pendingOpponentMove?: string
+): Set<string> {
+  const allowed = new Set<string>();
+  if (pendingOpponentMove) {
+    const uci = extractUciFromMoveToken(pendingOpponentMove);
+    if (uci) allowed.add(uci);
+  }
+  if (legalMoves) {
+    for (const move of legalMoves) {
+      const uci = extractUciFromMoveToken(move);
+      if (uci) allowed.add(uci);
+    }
+  }
+  return allowed;
 }
 
 export function isConvexQuad(corners: BoardCorners, minArea = 0.005): boolean {
@@ -159,6 +243,33 @@ export function isValidFenPlacement(placement: string): boolean {
     }
     if (count !== 8) return false;
   }
+  return true;
+}
+
+/**
+ * Strictly validate a FEN placement or full FEN string (1 to 6 valid space-separated fields,
+ * no newlines or trailing arbitrary text).
+ */
+export function isValidFenString(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 128) return false;
+  if (/[\r\n\t]/.test(trimmed)) return false;
+
+  const parts = trimmed.split(' ');
+  if (parts.length < 1 || parts.length > 6) return false;
+  if (!isValidFenPlacement(parts[0])) return false;
+
+  if (parts.length >= 2 && parts[1] !== 'w' && parts[1] !== 'b') return false;
+  if (parts.length >= 3 && parts[2] !== '-') {
+    if (!/^[KQkq]{1,4}$/.test(parts[2])) return false;
+    if (new Set(parts[2]).size !== parts[2].length) return false;
+  }
+  if (parts.length >= 4 && parts[3] !== '-' && !/^[a-h][36]$/.test(parts[3])) {
+    return false;
+  }
+  if (parts.length >= 5 && !/^\d{1,4}$/.test(parts[4])) return false;
+  if (parts.length >= 6 && !/^[1-9]\d{0,3}$/.test(parts[5])) return false;
+
   return true;
 }
 
@@ -225,19 +336,32 @@ function normalizeImageDataUrl(raw: unknown): string | null {
   const trimmed = raw.trim();
   if (!trimmed || trimmed.length > MAX_IMAGE_BASE64_LENGTH) return null;
 
-  if (trimmed.startsWith('data:image/')) {
+  let declaredMime: 'image/jpeg' | 'image/png' | 'image/webp' | null = null;
+  let b64: string;
+
+  if (trimmed.startsWith('data:')) {
     const match = /^data:(image\/(?:jpeg|jpg|png|webp));base64,([A-Za-z0-9+/=\s]+)$/.exec(trimmed);
     if (!match) return null;
-    const mime = match[1] === 'image/jpg' ? 'image/jpeg' : match[1];
-    const b64 = match[2].replace(/\s+/g, '');
-    if (b64.length < 100) return null;
-    return `data:${mime};base64,${b64}`;
+    declaredMime = (match[1] === 'image/jpg' ? 'image/jpeg' : match[1]) as
+      | 'image/jpeg'
+      | 'image/png'
+      | 'image/webp';
+    b64 = match[2].replace(/\s+/g, '');
+  } else {
+    b64 = trimmed.replace(/\s+/g, '');
   }
 
-  // Raw base64 fallback — assume JPEG
-  const cleaned = trimmed.replace(/\s+/g, '');
-  if (!/^[A-Za-z0-9+/=]+$/.test(cleaned) || cleaned.length < 100) return null;
-  return `data:image/jpeg;base64,${cleaned}`;
+  if (b64.length < 100 || b64.length % 4 === 1 || !/^[A-Za-z0-9+/]+={0,2}$/.test(b64)) {
+    return null;
+  }
+
+  // Decode the first 24 base64 chars (18 bytes) to verify real image magic bytes
+  const headerBytes = Buffer.from(b64.slice(0, 24), 'base64');
+  const detectedMime = detectImageMimeFromBytes(headerBytes);
+  if (!detectedMime) return null;
+  if (declaredMime && declaredMime !== detectedMime) return null;
+
+  return `data:${detectedMime};base64,${b64}`;
 }
 
 function parseHintCorners(raw: unknown): BoardCorners | undefined {
@@ -245,20 +369,26 @@ function parseHintCorners(raw: unknown): BoardCorners | undefined {
   const pts: NormalizedPoint[] = [];
   for (const item of raw) {
     if (!Array.isArray(item) || item.length !== 2) return undefined;
-    const x = Number(item[0]);
-    const y = Number(item[1]);
-    if (!Number.isFinite(x) || !Number.isFinite(y)) return undefined;
+    const x = parseStrictFiniteNumber(item[0]);
+    const y = parseStrictFiniteNumber(item[1]);
+    if (x === null || y === null) return undefined;
+    if (x < -0.05 || x > 1.05 || y < -0.05 || y > 1.05) return undefined;
     pts.push([clamp01(x), clamp01(y)]);
   }
   const quad = pts as BoardCorners;
   return isConvexQuad(quad) ? quad : undefined;
 }
 
+export interface ValidateVisionRequestOptions {
+  allowModelOverride?: boolean;
+}
+
 export function validateVisionRequest(
   body: unknown,
-  defaultModel: string
+  defaultModel: string,
+  options?: ValidateVisionRequestOptions
 ): { ok: true; value: ValidatedVisionRequest } | { ok: false; error: string; status: number } {
-  if (!body || typeof body !== 'object') {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
     return { ok: false, error: 'Request body must be a JSON object.', status: 400 };
   }
   const rec = body as Record<string, unknown>;
@@ -267,7 +397,7 @@ export function validateVisionRequest(
   if (!VALID_MODES.has(modeRaw)) {
     return {
       ok: false,
-      error: `Invalid mode "${modeRaw}". Expected calibrate, resync, or calibrate_and_sync.`,
+      error: `Invalid mode "${modeRaw}". Expected calibrate, resync, calibrate_and_sync, or disambiguate.`,
       status: 400,
     };
   }
@@ -276,48 +406,57 @@ export function validateVisionRequest(
   if (!imageDataUrl) {
     return {
       ok: false,
-      error: 'Missing or invalid imageBase64 (JPEG/PNG/WebP base64 up to 1.8MB required).',
+      error: 'Missing or invalid imageBase64 (valid JPEG/PNG/WebP base64 up to 1.8MB required).',
       status: 400,
     };
   }
 
-  const requestedModel = typeof rec.model === 'string' ? rec.model.trim() : '';
+  const allowModelOverride = Boolean(options?.allowModelOverride);
   const fallbackModel = ALLOWED_OPENROUTER_MODELS.has(defaultModel)
     ? defaultModel
     : DEFAULT_OPENROUTER_MODEL;
-  const model = requestedModel
-    ? ALLOWED_OPENROUTER_MODELS.has(requestedModel)
-      ? requestedModel
-      : ''
-    : fallbackModel;
-  if (!model) {
-    return {
-      ok: false,
-      error: `Model "${requestedModel}" is not in the allowed vision model list.`,
-      status: 400,
-    };
-  }
 
+  let model = fallbackModel;
   let shadowModel: string | undefined;
-  if (typeof rec.shadowModel === 'string' && rec.shadowModel.trim()) {
-    const reqShadow = rec.shadowModel.trim();
-    if (!ALLOWED_OPENROUTER_MODELS.has(reqShadow)) {
-      return {
-        ok: false,
-        error: `Shadow model "${reqShadow}" is not in the allowed vision model list.`,
-        status: 400,
-      };
+
+  if (allowModelOverride) {
+    const requestedModel = typeof rec.model === 'string' ? rec.model.trim() : '';
+    if (requestedModel) {
+      if (!ALLOWED_OPENROUTER_MODELS.has(requestedModel)) {
+        return {
+          ok: false,
+          error: `Model "${requestedModel}" is not in the allowed vision model list.`,
+          status: 400,
+        };
+      }
+      model = requestedModel;
     }
-    if (reqShadow !== model) {
-      shadowModel = reqShadow;
+
+    if (typeof rec.shadowModel === 'string' && rec.shadowModel.trim()) {
+      const reqShadow = rec.shadowModel.trim();
+      if (!ALLOWED_OPENROUTER_MODELS.has(reqShadow)) {
+        return {
+          ok: false,
+          error: `Shadow model "${reqShadow}" is not in the allowed vision model list.`,
+          status: 400,
+        };
+      }
+      if (reqShadow !== model) {
+        shadowModel = reqShadow;
+      }
     }
   }
 
   let expectedFen: string | undefined;
-  if (typeof rec.expectedFen === 'string' && rec.expectedFen.trim()) {
-    const fenStr = rec.expectedFen.trim().slice(0, 128);
-    const placement = fenStr.split(/\s+/)[0];
-    if (isValidFenPlacement(placement)) {
+  if (rec.expectedFen !== undefined && rec.expectedFen !== null) {
+    if (typeof rec.expectedFen !== 'string') {
+      return { ok: false, error: 'Invalid expectedFen format.', status: 400 };
+    }
+    const fenStr = rec.expectedFen.trim();
+    if (fenStr) {
+      if (!isValidFenString(fenStr)) {
+        return { ok: false, error: 'Invalid expectedFen format.', status: 400 };
+      }
       expectedFen = fenStr;
     }
   }
@@ -330,22 +469,43 @@ export function validateVisionRequest(
   const hintCorners = parseHintCorners(rec.hintCorners);
 
   let legalMoves: string[] | undefined;
-  if (Array.isArray(rec.legalMoves)) {
-    const cleaned = rec.legalMoves
-      .filter((m): m is string => typeof m === 'string' && m.trim().length >= 4)
-      .map((m) => m.trim().slice(0, 24))
-      .slice(0, 120);
+  if (rec.legalMoves !== undefined && rec.legalMoves !== null) {
+    if (!Array.isArray(rec.legalMoves)) {
+      return { ok: false, error: 'Invalid legalMoves format.', status: 400 };
+    }
+    const bounded = rec.legalMoves.slice(0, 200);
+    const cleaned: string[] = [];
+    for (const item of bounded) {
+      if (typeof item !== 'string') {
+        return { ok: false, error: 'Invalid legalMoves entry.', status: 400 };
+      }
+      const trimmed = item.trim();
+      if (!isValidChessMoveToken(trimmed)) {
+        return { ok: false, error: 'Invalid legalMoves entry.', status: 400 };
+      }
+      cleaned.push(trimmed);
+    }
     if (cleaned.length > 0) legalMoves = cleaned;
   }
 
-  const pendingOpponentMove =
-    typeof rec.pendingOpponentMove === 'string' && rec.pendingOpponentMove.trim()
-      ? rec.pendingOpponentMove.trim().slice(0, 32)
-      : undefined;
+  let pendingOpponentMove: string | undefined;
+  if (rec.pendingOpponentMove !== undefined && rec.pendingOpponentMove !== null) {
+    if (typeof rec.pendingOpponentMove !== 'string') {
+      return { ok: false, error: 'Invalid pendingOpponentMove format.', status: 400 };
+    }
+    const trimmed = rec.pendingOpponentMove.trim();
+    if (trimmed) {
+      if (!isValidChessMoveToken(trimmed)) {
+        return { ok: false, error: 'Invalid pendingOpponentMove format.', status: 400 };
+      }
+      pendingOpponentMove = trimmed;
+    }
+  }
 
   let changedSquaresHint: string[] | undefined;
   if (Array.isArray(rec.changedSquaresHint)) {
     const cleaned = rec.changedSquaresHint
+      .slice(0, 32)
       .filter((s): s is string => typeof s === 'string' && /^[a-h][1-8]$/i.test(s.trim()))
       .map((s) => s.trim().toLowerCase())
       .slice(0, 12);
@@ -403,22 +563,22 @@ export function extractJsonFromModelOutput(rawText: string): Record<string, unkn
 
 function parseCornerPoint(raw: unknown): NormalizedPoint | null {
   if (Array.isArray(raw) && raw.length >= 2) {
-    const x = Number(raw[0]);
-    const y = Number(raw[1]);
-    if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+    const x = parseStrictFiniteNumber(raw[0]);
+    const y = parseStrictFiniteNumber(raw[1]);
+    if (x === null || y === null) return null;
     return [x, y];
   }
-  if (raw && typeof raw === 'object') {
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
     const obj = raw as Record<string, unknown>;
-    const x = Number(obj.x);
-    const y = Number(obj.y);
-    if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+    const x = parseStrictFiniteNumber(obj.x);
+    const y = parseStrictFiniteNumber(obj.y);
+    if (x === null || y === null) return null;
     return [x, y];
   }
   return null;
 }
 
-function normalizeModelCorners(rawCorners: unknown): BoardCorners | null {
+export function normalizeModelCorners(rawCorners: unknown): BoardCorners | null {
   let pts: (NormalizedPoint | null)[] = [];
 
   if (Array.isArray(rawCorners) && rawCorners.length === 4) {
@@ -441,6 +601,14 @@ function normalizeModelCorners(rawCorners: unknown): BoardCorners | null {
   // Determine coordinate scale: if any coordinate > 1.5, treat as 0..1000 scale
   const maxVal = Math.max(...validPts.flatMap(([x, y]) => [Math.abs(x), Math.abs(y)]));
   const scale = maxVal > 1.5 ? 1000 : 1;
+  const minAllowed = scale === 1000 ? -50 : -0.05;
+  const maxAllowed = scale === 1000 ? 1050 : 1.05;
+
+  for (const [x, y] of validPts) {
+    if (x < minAllowed || x > maxAllowed || y < minAllowed || y > maxAllowed) {
+      return null;
+    }
+  }
 
   const normalized = validPts.map(([x, y]): NormalizedPoint => [
     clamp01(x / scale),
@@ -450,16 +618,15 @@ function normalizeModelCorners(rawCorners: unknown): BoardCorners | null {
   if (!isConvexQuad(normalized, 0.01)) return null;
 
   // Enforce physically valid clockwise winding [a8 -> h8 -> h1 -> a1] in image coords (+x right, +y down).
-  // A rear camera never mirror-reflects a physical board; CCW winding means the model swapped a<->h files.
+  // Reject CCW quads cleanly instead of silently rotating/swapping corners.
   let signedArea2 = 0;
   for (let i = 0; i < 4; i++) {
     const p0 = normalized[i];
     const p1 = normalized[(i + 1) % 4];
     signedArea2 += p0[0] * p1[1] - p1[0] * p0[1];
   }
-  if (signedArea2 < 0) {
-    // Swap a8 <-> h8 and a1 <-> h1 to restore clockwise [a8, h8, h1, a1] while preserving rank 8 vs rank 1
-    return [normalized[1], normalized[0], normalized[3], normalized[2]];
+  if (signedArea2 <= 0) {
+    return null;
   }
   return normalized;
 }
@@ -472,9 +639,13 @@ export function normalizeModelResponse(
     latencyMs: number;
     fallbackOrientation: 'white' | 'black';
     usage?: VisionUsageMetrics | null;
+    allowedUcis?: ReadonlySet<string>;
   }
 ): NormalizedVisionResult {
   const obj = extractJsonFromModelOutput(rawText);
+  if (Object.keys(obj).length === 0) {
+    throw new Error('Model returned an empty JSON object.');
+  }
 
   const boardVisible = typeof obj.boardVisible === 'boolean' ? obj.boardVisible : true;
   const handPresent = typeof obj.handPresent === 'boolean' ? obj.handPresent : false;
@@ -528,14 +699,41 @@ export function normalizeModelResponse(
     : null;
 
   const rawUci = typeof obj.uci === 'string' ? obj.uci.trim().toLowerCase() : '';
-  const detectedUci = /^[a-h][1-8][a-h][1-8][qrbn]?$/.test(rawUci) ? rawUci : null;
+  let detectedUci = /^[a-h][1-8][a-h][1-8][qrbn]?$/.test(rawUci) ? rawUci : null;
 
-  const rawConf = Number(obj.confidence);
-  const confidence = Number.isFinite(rawConf)
-    ? clamp01(rawConf > 1 ? rawConf / 100 : rawConf)
-    : boardVisible
-      ? 0.75
-      : 0.2;
+  if (meta.mode === 'disambiguate') {
+    if (!verdict) {
+      throw new Error('Disambiguate response missing a valid verdict.');
+    }
+    if (
+      verdict === 'matched_legal_move' ||
+      verdict === 'matched_opponent_move' ||
+      verdict === 'matched_opponent_and_player_move'
+    ) {
+      if (!detectedUci) {
+        throw new Error(`Disambiguate verdict "${verdict}" requires a valid UCI move.`);
+      }
+      if (meta.allowedUcis && meta.allowedUcis.size > 0 && !meta.allowedUcis.has(detectedUci)) {
+        throw new Error(
+          `Disambiguate UCI "${detectedUci}" is not in the allowed legal move set.`
+        );
+      }
+    } else if (verdict === 'unchanged') {
+      if (detectedUci !== null) {
+        throw new Error('Contradictory disambiguate verdict: "unchanged" returned a UCI move.');
+      }
+    } else {
+      detectedUci = null;
+    }
+  }
+
+  const rawConf = parseStrictFiniteNumber(obj.confidence);
+  const confidence =
+    rawConf !== null
+      ? clamp01(rawConf > 1 ? rawConf / 100 : rawConf)
+      : boardVisible
+        ? 0.75
+        : 0.2;
 
   const issues: string[] = [];
   if (Array.isArray(obj.issues)) {
@@ -580,10 +778,34 @@ export class SlidingWindowRateLimiter {
   private readonly buckets = new Map<string, RateBucket>();
   private readonly maxPerMinute: number;
   private readonly maxPerHour: number;
+  private readonly maxBuckets: number;
+  private readonly sweepIntervalMs: number;
+  private lastSweepMs = 0;
 
-  constructor(maxPerMinute = 20, maxPerHour = 120) {
+  constructor(
+    maxPerMinute = 20,
+    maxPerHour = 120,
+    maxBuckets = 2000,
+    sweepIntervalMs = 30_000
+  ) {
     this.maxPerMinute = maxPerMinute;
     this.maxPerHour = maxPerHour;
+    this.maxBuckets = Math.max(1, maxBuckets);
+    this.sweepIntervalMs = Math.max(0, sweepIntervalMs);
+  }
+
+  get size(): number {
+    return this.buckets.size;
+  }
+
+  private sweepExpired(nowMs: number, oneHourAgo: number): void {
+    if (nowMs - this.lastSweepMs < this.sweepIntervalMs) return;
+    this.lastSweepMs = nowMs;
+    for (const [k, b] of this.buckets) {
+      if (b.hourHits.length === 0 || b.hourHits[b.hourHits.length - 1] <= oneHourAgo) {
+        this.buckets.delete(k);
+      }
+    }
   }
 
   peek(key: string, nowMs = Date.now()): { allowed: boolean; retryAfterSec?: number } {
@@ -618,6 +840,14 @@ export class SlidingWindowRateLimiter {
 
     let bucket = this.buckets.get(key);
     if (!bucket) {
+      if (this.buckets.size >= this.maxBuckets) {
+        this.sweepExpired(nowMs, oneHourAgo);
+        while (this.buckets.size >= this.maxBuckets) {
+          const oldestKey = this.buckets.keys().next().value;
+          if (oldestKey === undefined) break;
+          this.buckets.delete(oldestKey);
+        }
+      }
       bucket = { minuteHits: [], hourHits: [] };
       this.buckets.set(key, bucket);
     }
@@ -637,12 +867,8 @@ export class SlidingWindowRateLimiter {
     bucket.minuteHits.push(nowMs);
     bucket.hourHits.push(nowMs);
 
-    if (this.buckets.size > 500) {
-      for (const [k, b] of this.buckets) {
-        if (b.hourHits.length === 0 || b.hourHits[b.hourHits.length - 1] <= oneHourAgo) {
-          this.buckets.delete(k);
-        }
-      }
+    if (this.buckets.size > Math.min(500, this.maxBuckets)) {
+      this.sweepExpired(nowMs, oneHourAgo);
     }
 
     return { allowed: true };

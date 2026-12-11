@@ -342,6 +342,40 @@ export function interpolateCorners(
   ];
 }
 
+/**
+ * Pick the cyclic rotation of `from` (0°/90°/180°/270°) that minimizes total
+ * corner-to-corner Euclidean distance to `to`. Prevents 180° Black-at-bottom and
+ * 90°/270° sideways quads from crossing through a degenerate collinear bowtie
+ * during spring lock-on interpolation.
+ */
+export function alignQuadRotationForInterpolation(
+  from: BoardCorners,
+  to: BoardCorners
+): BoardCorners {
+  let bestShift = 0;
+  let bestDist = Infinity;
+
+  for (let shift = 0; shift < 4; shift++) {
+    let totalDist = 0;
+    for (let i = 0; i < 4; i++) {
+      const a = from[(i + shift) & 3];
+      const b = to[i];
+      totalDist += Math.hypot(a[0] - b[0], a[1] - b[1]);
+    }
+    if (totalDist < bestDist) {
+      bestDist = totalDist;
+      bestShift = shift;
+    }
+  }
+
+  return [
+    [from[bestShift & 3][0], from[bestShift & 3][1]],
+    [from[(bestShift + 1) & 3][0], from[(bestShift + 1) & 3][1]],
+    [from[(bestShift + 2) & 3][0], from[(bestShift + 2) & 3][1]],
+    [from[(bestShift + 3) & 3][0], from[(bestShift + 3) & 3][1]],
+  ];
+}
+
 export const STILLNESS_THUMB_WIDTH = 32;
 export const STILLNESS_THUMB_HEIGHT = 24;
 
@@ -468,7 +502,12 @@ export function drawPerspectiveGridOverlay(
     [vr.offsetX + corners[3][0] * vr.width, vr.offsetY + corners[3][1] * vr.height],
   ];
 
-  const H = computeHomography(srcBoard, dstImg);
+  let H: ReturnType<typeof computeHomography> | null = null;
+  try {
+    H = computeHomography(srcBoard, dstImg);
+  } catch {
+    H = null;
+  }
 
   // Outer board quad highlight
   ctx.save();

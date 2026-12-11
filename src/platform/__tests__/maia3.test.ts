@@ -40,6 +40,7 @@ class MockMaia3Worker implements Maia3WorkerLike {
 
   private messageListeners: Array<(event: { data: Maia3WorkerResponse }) => void> = [];
   private errorListeners: Array<(event: { message?: string; error?: unknown }) => void> = [];
+  private messageErrorListeners: Array<(event: { data?: unknown; message?: string }) => void> = [];
 
   private readonly onInit: (
     req: Extract<Maia3WorkerRequest, { type: 'init' }>,
@@ -130,15 +131,20 @@ class MockMaia3Worker implements Maia3WorkerLike {
   }
 
   public addEventListener(
-    type: 'message' | 'error',
+    type: 'message' | 'error' | 'messageerror',
     listener:
       | ((event: { data: Maia3WorkerResponse }) => void)
       | ((event: { message?: string; error?: unknown }) => void)
+      | ((event: { data?: unknown; message?: string }) => void)
   ): void {
     if (type === 'message') {
       this.messageListeners.push(listener as (event: { data: Maia3WorkerResponse }) => void);
-    } else {
+    } else if (type === 'error') {
       this.errorListeners.push(listener as (event: { message?: string; error?: unknown }) => void);
+    } else {
+      this.messageErrorListeners.push(
+        listener as (event: { data?: unknown; message?: string }) => void
+      );
     }
   }
 
@@ -165,6 +171,12 @@ class MockMaia3Worker implements Maia3WorkerLike {
 
   public triggerError(message: string): void {
     for (const listener of this.errorListeners) {
+      listener({ message });
+    }
+  }
+
+  public triggerMessageError(message?: string): void {
+    for (const listener of this.messageErrorListeners) {
       listener({ message });
     }
   }
@@ -863,4 +875,230 @@ describe('iOS Safari WebAssembly.Memory clamp', () => {
     }
   });
 });
+
+/* ============================================================================
+ * 6. Adversarial Review Fixes (C10, H12, M14, L9)
+ * ========================================================================== */
+
+describe('Maia3PlatformAdapter hardening & recovery', () => {
+  it('H12: terminates worker on error/messageerror, sets loadProgress to error, and respawns + retries once in scheduleMaiaMove', async () => {
+    const workers: MockMaia3Worker[] = [];
+    let workerNum = 0;
+
+    const adapter = new Maia3PlatformAdapter({
+      thinkingDelayMs: 0,
+      modelTier: '5m',
+      workerFactory: () => {
+        workerNum += 1;
+        const myNum = workerNum;
+        const w = new MockMaia3Worker({
+          onPredict: (req, emit) => {
+            if (myNum === 1) {
+              // First worker crashes mid-predict via worker error event
+              w.triggerError('WASM OOM crash');
+              return;
+            }
+            // Second (respawned) worker succeeds cleanly
+            const prepared = prepareMaia3Position(req.fen);
+            const logitsMove = new Float32Array(MAIA3_VOCAB_SIZE);
+            const preferred = prepared.legalMoves.find((m) => m.uci === 'e7e5') ?? prepared.legalMoves[0]!;
+            logitsMove[preferred.index] = 6.0;
+            const result = decodeMaia3Output(
+              req.fen,
+              logitsMove,
+              new Float32Array([0, 0, 0]),
+              { temperature: 0 },
+              prepared
+            );
+            emit({
+              type: 'prediction',
+              requestId: req.requestId,
+              result,
+              latencyMs: 8,
+              provider: 'wasm',
+            });
+          },
+        });
+        workers.push(w);
+        return w;
+      },
+    });
+
+    const events: PlatformEvent[] = [];
+    adapter.onEvent((e) => events.push(e));
+
+    await adapter.connect();
+    expect(workers).toHaveLength(1);
+
+    await adapter.startGame({ mode: 'local', color: 'white' });
+    await adapter.submitMove('e2e4');
+
+    // Wait for crash -> respawn -> reload -> retry -> move
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(workers).toHaveLength(2);
+    expect(workers[0]!.terminated).toBe(true);
+    expect(workers[1]!.terminated).toBe(false);
+    // Should NOT have emitted MAIA3_INFERENCE_FAILED because retry succeeded!
+    expect(events.some((e) => e.type === 'error' && e.code === 'MAIA3_INFERENCE_FAILED')).toBe(false);
+    const lastState = events.filter((e) => e.type === 'gameState').at(-1);
+    expect(lastState?.type === 'gameState' && lastState.moves).toEqual(['e2e4', 'e7e5']);
+
+    // Verify messageerror also terminates the worker and marks loadProgress status='error'
+    workers[1]!.triggerMessageError('Structured clone failure');
+    expect(workers[1]!.terminated).toBe(true);
+    expect(adapter.getLoadProgress().status).toBe('error');
+
+    await adapter.disconnect();
+  });
+
+  it('H12: times out wedged worker requests and terminates the stuck worker', async () => {
+    vi.useFakeTimers();
+    const workers: MockMaia3Worker[] = [];
+
+    const adapter = new Maia3PlatformAdapter({
+      thinkingDelayMs: 0,
+      initTimeoutMs: 500,
+      predictTimeoutMs: 100,
+      workerFactory: () => {
+        const w = new MockMaia3Worker({
+          onPredict: () => {
+            // Never responds (wedged worker)
+          },
+        });
+        workers.push(w);
+        return w;
+      },
+    });
+
+    await adapter.connect();
+    const evalPromise = adapter.evaluatePosition(START_FEN);
+    // Attach rejection handler before advancing timers to avoid unhandled rejection warning
+    const settled = expect(evalPromise).rejects.toThrow(/timed out after 100ms/);
+
+    await vi.advanceTimersByTimeAsync(150);
+    await settled;
+    expect(workers[0]!.terminated).toBe(true);
+    expect(adapter.getLoadProgress().status).toBe('error');
+
+    await adapter.disconnect();
+  });
+
+  it('M14 & C10: disconnect() resets loadProgress to idle, configure() tier/URL swap triggers reload, and preloadPromise finally guard is safe', async () => {
+    const worker = new MockMaia3Worker();
+    const adapter = new Maia3PlatformAdapter({
+      modelTier: '5m',
+      modelUrl: 'https://cdn.example/model-a.onnx',
+      thinkingDelayMs: 0,
+      workerFactory: () => worker,
+    });
+
+    await adapter.connect();
+    expect(adapter.getLoadProgress().status).toBe('ready');
+
+    // Change modelUrl while staying on same tier '5m' -> startGame() MUST reload!
+    adapter.configure({ modelUrl: 'https://cdn.example/model-b.onnx' });
+    await adapter.startGame({ mode: 'local', color: 'white' });
+
+    const initUrls = worker.sentMessages
+      .filter((m): m is Extract<Maia3WorkerRequest, { type: 'init' }> => m.type === 'init')
+      .map((m) => m.modelUrl);
+    expect(initUrls).toEqual([
+      'https://cdn.example/model-a.onnx',
+      'https://cdn.example/model-b.onnx',
+    ]);
+
+    // Change modelTier via configure() -> evaluatePosition()/runInference() MUST reload!
+    adapter.configure({ modelTier: '23m', modelUrl: undefined });
+    await adapter.evaluatePosition(START_FEN);
+
+    const initTiers = worker.sentMessages
+      .filter((m): m is Extract<Maia3WorkerRequest, { type: 'init' }> => m.type === 'init')
+      .map((m) => m.modelTier);
+    expect(initTiers).toEqual(['5m', '5m', '23m']);
+
+    // disconnect() resets loadProgress to 'idle'
+    await adapter.disconnect();
+    expect(adapter.getLoadProgress().status).toBe('idle');
+    expect(adapter.getLoadProgress().percent).toBe(0);
+    expect(adapter.getLoadProgress().provider).toBeNull();
+  });
+
+  it('C10: preloadModel finally guard does not clobber a newer overlapping preloadPromise', async () => {
+    const initResolvers: Array<() => void> = [];
+    const worker = new MockMaia3Worker({
+      onInit: (req, emit) => {
+        initResolvers.push(() => {
+          emit({
+            type: 'ready',
+            requestId: req.requestId,
+            modelTier: req.modelTier,
+            provider: 'wasm',
+            fromCache: false,
+          });
+        });
+      },
+    });
+
+    const adapter = new Maia3PlatformAdapter({
+      modelTier: '5m',
+      workerFactory: () => worker,
+    });
+
+    // Start preload for 5m (in-flight), then immediately switch to 23m
+    const p1 = adapter.preloadModel('5m');
+    await flushMicrotasks();
+    const p2 = adapter.preloadModel('23m');
+    await flushMicrotasks();
+    // Third call for 23m while 23m is still pending should deduplicate with p2 even after p1 finishes
+    initResolvers[0]!();
+    await p1;
+
+    const p3 = adapter.preloadModel('23m');
+    await flushMicrotasks();
+    // Deduplicated: still only 2 init messages sent (5m + 23m), NOT 3!
+    expect(worker.sentMessages.filter((m) => m.type === 'init')).toHaveLength(2);
+
+    initResolvers[1]!();
+    await Promise.all([p2, p3]);
+
+    expect(adapter.getLoadProgress().modelTier).toBe('23m');
+    await adapter.disconnect();
+  });
+
+  it('L9: scheduleMaiaMove catches chess.js v1.x thrown error on illegal output and emits MAIA3_ILLEGAL_OUTPUT', async () => {
+    const events: PlatformEvent[] = [];
+    const adapter = new Maia3PlatformAdapter({
+      thinkingDelayMs: 0,
+      predictor: async () => ({
+        move: {
+          uci: 'e1e8', // Illegal king teleport; chess.js v1.x throws on chess.move()
+          san: 'Ke8',
+          mirroredUci: 'e1e8',
+          index: 0,
+          logit: 10,
+          probability: 1,
+        },
+        topMoves: [],
+        value: {
+          lossProb: 0.3,
+          drawProb: 0.4,
+          winProb: 0.3,
+          expectedScore: 0.5,
+          whiteWinProb: 0.5,
+          turn: 'b',
+        },
+      }),
+    });
+    adapter.onEvent((e) => events.push(e));
+
+    await adapter.startGame({ mode: 'local', color: 'white' });
+    await adapter.submitMove('e2e4');
+    await flushMicrotasks(10);
+
+    expect(events.some((e) => e.type === 'error' && e.code === 'MAIA3_ILLEGAL_OUTPUT')).toBe(true);
+    await adapter.disconnect();
+  });
+});
+
 

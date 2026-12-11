@@ -72,7 +72,13 @@ const TERMINAL_GAME_STATUSES = new Set<GameStatus>([
   'variantEnd',
 ]);
 
+const SUPPORTED_VARIANTS = new Set<string>(['standard', 'fromPosition']);
+
 const VALID_UCI_REGEX = /^[a-h][1-8][a-h][1-8][qrbn]?$/i;
+
+export const LICHESS_DEFAULT_STREAM_IDLE_TIMEOUT_MS = 25_000;
+export const LICHESS_DEFAULT_GAME_FINISH_FALLBACK_MS = 750;
+export const LICHESS_DEFAULT_SEEK_END_GRACE_MS = 1_500;
 
 /* ============================================================================
  * Public Types & Errors
@@ -90,6 +96,8 @@ export interface LichessAdapterOptions {
   baseUrl?: string;
   fetchFn?: typeof fetch;
   storage?: StorageLike | null;
+  /** Optional dedicated storage for transient OAuth PKCE verifier & state (defaults to sessionStorage in browsers, or injected storage in tests). */
+  oauthStorage?: StorageLike | null;
   now?: () => number;
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   /** Automatically attach to board-compatible ongoing games reported by /api/stream/event. Default: true. */
@@ -98,6 +106,12 @@ export interface LichessAdapterOptions {
   reconnectBaseDelayMs?: number;
   /** Maximum reconnect delay (ms) for dropped streams. Default: 30000. */
   reconnectMaxDelayMs?: number;
+  /** Idle read timeout (ms) for NDJSON streams (resets on every chunk including keepalives). Default: 25000. Pass 0 to disable. */
+  streamIdleTimeoutMs?: number;
+  /** Fallback delay (ms) before emitting gameOver from /api/stream/event gameFinish while a game stream is active. Default: 750. */
+  gameFinishFallbackDelayMs?: number;
+  /** Grace window (ms) after a real-time seek stream closes cleanly before rejecting with SEEK_ENDED. Default: 1500. */
+  seekEndGraceMs?: number;
 }
 
 export interface LichessAccountInfo {
@@ -166,6 +180,8 @@ export interface LichessOngoingGame {
   source?: string;
   speed?: string;
   status?: { id?: number; name?: GameStatus };
+  winner?: 'white' | 'black';
+  variant?: { key?: string; name?: string };
   compat?: { bot?: boolean; board?: boolean };
 }
 
@@ -509,18 +525,24 @@ function formatMinutesParam(minutes: number): string {
  * Parse an NDJSON (newline-delimited JSON) `ReadableStream<Uint8Array>`.
  * - Handles arbitrary chunk boundaries (JSON split across chunks, multi-byte UTF-8).
  * - Gracefully ignores empty/whitespace-only keepalive lines (`\n`, `\r\n`).
- * - Supports cancellation via `AbortSignal`.
+ * - Supports cancellation via `AbortSignal` and optional idle read timeout (`idleTimeoutMs`).
  */
 export async function* parseNdjsonStream<T = unknown>(
   stream: ReadableStream<Uint8Array>,
   options?: {
     signal?: AbortSignal;
     onMalformedLine?: (line: string, error: unknown) => void;
+    /** Optional idle timeout in ms; resets on every received chunk (including keepalive `\n`). */
+    idleTimeoutMs?: number;
   }
 ): AsyncGenerator<T, void, void> {
   const reader = stream.getReader();
   const decoder = new TextDecoder('utf-8');
   let buffer = '';
+  const idleTimeoutMs =
+    options?.idleTimeoutMs !== undefined && options.idleTimeoutMs > 0
+      ? options.idleTimeoutMs
+      : undefined;
 
   const onAbort = () => {
     void reader.cancel().catch(() => {});
@@ -534,10 +556,53 @@ export async function* parseNdjsonStream<T = unknown>(
     options.signal.addEventListener('abort', onAbort, { once: true });
   }
 
+  const readChunk = async (): Promise<ReadableStreamReadResult<Uint8Array>> => {
+    if (!idleTimeoutMs) {
+      return reader.read();
+    }
+
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let timedOut = false;
+
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        void reader.cancel('Stream idle timeout').catch(() => {});
+        reject(
+          new LichessApiError(
+            `NDJSON stream idle timeout after ${idleTimeoutMs}ms`,
+            0,
+            'STREAM_IDLE_TIMEOUT'
+          )
+        );
+      }, idleTimeoutMs);
+    });
+
+    const readPromise = reader.read();
+    // Prevent unhandled rejection if timeout fires first and reader.read() later rejects
+    void readPromise.catch(() => {});
+
+    try {
+      const result = await Promise.race([readPromise, timeoutPromise]);
+      if (timedOut) {
+        throw new LichessApiError(
+          `NDJSON stream idle timeout after ${idleTimeoutMs}ms`,
+          0,
+          'STREAM_IDLE_TIMEOUT'
+        );
+      }
+      return result;
+    } finally {
+      if (timer !== null) {
+        clearTimeout(timer);
+      }
+    }
+  };
+
   try {
     while (true) {
       if (options?.signal?.aborted) break;
-      const { value, done } = await reader.read();
+      const { value, done } = await readChunk();
       if (done) break;
       if (!value || value.byteLength === 0) continue;
 
@@ -615,6 +680,49 @@ function getDefaultStorage(): StorageLike | null {
   return null;
 }
 
+function getDefaultSessionStorage(): StorageLike | null {
+  try {
+    if (typeof globalThis.sessionStorage !== 'undefined') {
+      return globalThis.sessionStorage;
+    }
+  } catch {
+    // Restricted storage contexts
+  }
+  return null;
+}
+
+function safeStorageGet(storage: StorageLike | null, key: string): string | null {
+  if (!storage) return null;
+  try {
+    return storage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function safeStorageSet(storage: StorageLike | null, key: string, value: string): void {
+  if (!storage) return;
+  try {
+    storage.setItem(key, value);
+  } catch {
+    // Restricted or full storage contexts
+  }
+}
+
+function safeStorageRemove(storage: StorageLike | null, key: string): void {
+  if (!storage) return;
+  try {
+    storage.removeItem(key);
+  } catch {
+    // Restricted storage contexts
+  }
+}
+
+function isSupportedVariant(variant?: { key?: string; name?: string }): boolean {
+  if (!variant?.key) return true;
+  return SUPPORTED_VARIANTS.has(variant.key);
+}
+
 function normalizeFen(fen: string | undefined): string {
   if (!fen || fen === 'startpos') return LICHESS_STARTING_FEN;
   return fen;
@@ -670,6 +778,7 @@ interface ActiveGameContext {
 
 interface PendingGameStartWaiter {
   expectedChallengeId?: string;
+  ignoredGameIds?: ReadonlySet<string>;
   resolve: (gameId: string) => void;
   reject: (err: Error) => void;
 }
@@ -697,16 +806,22 @@ export class LichessPlatformAdapter implements PlatformAdapter {
   private readonly baseUrl: string;
   private readonly fetchFn: typeof fetch;
   private readonly storage: StorageLike | null;
+  private readonly oauthStorage: StorageLike | null;
   private readonly now: () => number;
   private readonly sleepFn: (ms: number, signal?: AbortSignal) => Promise<void>;
   private readonly autoAttachOngoingGames: boolean;
   private readonly reconnectBaseDelayMs: number;
   private readonly reconnectMaxDelayMs: number;
+  private readonly streamIdleTimeoutMs: number;
+  private readonly gameFinishFallbackDelayMs: number;
+  private readonly seekEndGraceMs: number;
 
   private token: string | null = null;
   private accountInfo: LichessAccountInfo | null = null;
 
   private connected = false;
+  private connectPromise: Promise<void> | null = null;
+  private connectEpoch = 0;
   private eventStreamController: AbortController | null = null;
   private eventStreamLoopPromise: Promise<void> | null = null;
   private eventStreamOpenPromise: Promise<void> | null = null;
@@ -715,6 +830,7 @@ export class LichessPlatformAdapter implements PlatformAdapter {
   private activeGame: ActiveGameContext | null = null;
   private gameStreamController: AbortController | null = null;
   private gameStreamLoopPromise: Promise<void> | null = null;
+  private gameFinishFallbackTimer: ReturnType<typeof setTimeout> | null = null;
 
   private seekController: AbortController | null = null;
   private activeChallengeId: string | null = null;
@@ -734,14 +850,28 @@ export class LichessPlatformAdapter implements PlatformAdapter {
     this.baseUrl = (options?.baseUrl ?? LICHESS_BASE_URL).replace(/\/+$/, '');
     this.fetchFn = options?.fetchFn ?? ((...args) => globalThis.fetch(...args));
     this.storage = options?.storage === undefined ? getDefaultStorage() : options.storage;
+    if (options?.oauthStorage !== undefined) {
+      this.oauthStorage = options.oauthStorage;
+    } else if (options?.storage !== undefined) {
+      // Respect explicitly injected storage (e.g. unit tests with MemoryStorage)
+      this.oauthStorage = options.storage;
+    } else {
+      // In browsers, keep transient PKCE verifier & OAuth CSRF state in sessionStorage
+      this.oauthStorage = getDefaultSessionStorage() ?? this.storage;
+    }
     this.now = options?.now ?? (() => Date.now());
     this.sleepFn = options?.sleep ?? defaultSleep;
     this.autoAttachOngoingGames = options?.autoAttachOngoingGames ?? true;
     this.reconnectBaseDelayMs = options?.reconnectBaseDelayMs ?? 1000;
     this.reconnectMaxDelayMs = options?.reconnectMaxDelayMs ?? 30_000;
+    this.streamIdleTimeoutMs =
+      options?.streamIdleTimeoutMs ?? LICHESS_DEFAULT_STREAM_IDLE_TIMEOUT_MS;
+    this.gameFinishFallbackDelayMs =
+      options?.gameFinishFallbackDelayMs ?? LICHESS_DEFAULT_GAME_FINISH_FALLBACK_MS;
+    this.seekEndGraceMs = options?.seekEndGraceMs ?? LICHESS_DEFAULT_SEEK_END_GRACE_MS;
 
     // Hydrate persisted token from storage if present
-    const stored = this.storage?.getItem(LICHESS_STORAGE_KEYS.token);
+    const stored = safeStorageGet(this.storage, LICHESS_STORAGE_KEYS.token);
     if (stored && stored.trim().length > 0) {
       this.token = stored.trim();
     }
@@ -802,19 +932,25 @@ export class LichessPlatformAdapter implements PlatformAdapter {
     if (trimmed.length === 0) {
       this.token = null;
       this.accountInfo = null;
-      this.storage?.removeItem(LICHESS_STORAGE_KEYS.token);
+      this.ongoingGames.clear();
+      this.incomingChallenges.clear();
+      this.detachedGameIds.clear();
+      safeStorageRemove(this.storage, LICHESS_STORAGE_KEYS.token);
       return;
     }
     if (this.token !== trimmed) {
       this.accountInfo = null;
+      this.ongoingGames.clear();
+      this.incomingChallenges.clear();
+      this.detachedGameIds.clear();
     }
     this.token = trimmed;
-    this.storage?.setItem(LICHESS_STORAGE_KEYS.token, trimmed);
+    safeStorageSet(this.storage, LICHESS_STORAGE_KEYS.token, trimmed);
   }
 
   /**
    * Initiate Lichess OAuth 2.0 Authorization Code + PKCE login.
-   * Stores PKCE verifier, CSRF state, clientId, and redirectUri in storage and returns the authorize URL.
+   * Stores PKCE verifier, CSRF state, clientId, and redirectUri in transient storage and returns the authorize URL.
    */
   public async startOAuthLogin(
     clientId: string,
@@ -833,10 +969,10 @@ export class LichessPlatformAdapter implements PlatformAdapter {
     const state = generateOAuthState();
     const scopes = options?.scopes ?? LICHESS_DEFAULT_SCOPES;
 
-    this.storage?.setItem(LICHESS_STORAGE_KEYS.pkceVerifier, codeVerifier);
-    this.storage?.setItem(LICHESS_STORAGE_KEYS.oauthState, state);
-    this.storage?.setItem(LICHESS_STORAGE_KEYS.oauthClientId, clientId);
-    this.storage?.setItem(LICHESS_STORAGE_KEYS.oauthRedirectUri, redirectUri);
+    safeStorageSet(this.oauthStorage, LICHESS_STORAGE_KEYS.pkceVerifier, codeVerifier);
+    safeStorageSet(this.oauthStorage, LICHESS_STORAGE_KEYS.oauthState, state);
+    safeStorageSet(this.oauthStorage, LICHESS_STORAGE_KEYS.oauthClientId, clientId);
+    safeStorageSet(this.oauthStorage, LICHESS_STORAGE_KEYS.oauthRedirectUri, redirectUri);
 
     const params = new URLSearchParams({
       response_type: 'code',
@@ -882,8 +1018,8 @@ export class LichessPlatformAdapter implements PlatformAdapter {
     }
 
     const returnedState = parsed.searchParams.get('state');
-    const storedState = this.storage?.getItem(LICHESS_STORAGE_KEYS.oauthState);
-    if (storedState && returnedState !== storedState) {
+    const storedState = safeStorageGet(this.oauthStorage, LICHESS_STORAGE_KEYS.oauthState);
+    if (!storedState || !returnedState || returnedState !== storedState) {
       this.clearTransientOAuthStorage();
       const err = new LichessApiError(
         'OAuth state mismatch (possible CSRF). Please retry login.',
@@ -895,12 +1031,12 @@ export class LichessPlatformAdapter implements PlatformAdapter {
     }
 
     const codeVerifier =
-      overrides?.codeVerifier ?? this.storage?.getItem(LICHESS_STORAGE_KEYS.pkceVerifier);
+      overrides?.codeVerifier ?? safeStorageGet(this.oauthStorage, LICHESS_STORAGE_KEYS.pkceVerifier);
     const clientId =
-      overrides?.clientId ?? this.storage?.getItem(LICHESS_STORAGE_KEYS.oauthClientId);
+      overrides?.clientId ?? safeStorageGet(this.oauthStorage, LICHESS_STORAGE_KEYS.oauthClientId);
     const redirectUri =
       overrides?.redirectUri ??
-      this.storage?.getItem(LICHESS_STORAGE_KEYS.oauthRedirectUri) ??
+      safeStorageGet(this.oauthStorage, LICHESS_STORAGE_KEYS.oauthRedirectUri) ??
       `${parsed.origin}${parsed.pathname}`;
 
     if (!codeVerifier) {
@@ -974,10 +1110,10 @@ export class LichessPlatformAdapter implements PlatformAdapter {
   }
 
   private clearTransientOAuthStorage(): void {
-    this.storage?.removeItem(LICHESS_STORAGE_KEYS.pkceVerifier);
-    this.storage?.removeItem(LICHESS_STORAGE_KEYS.oauthState);
-    this.storage?.removeItem(LICHESS_STORAGE_KEYS.oauthClientId);
-    this.storage?.removeItem(LICHESS_STORAGE_KEYS.oauthRedirectUri);
+    safeStorageRemove(this.oauthStorage, LICHESS_STORAGE_KEYS.pkceVerifier);
+    safeStorageRemove(this.oauthStorage, LICHESS_STORAGE_KEYS.oauthState);
+    safeStorageRemove(this.oauthStorage, LICHESS_STORAGE_KEYS.oauthClientId);
+    safeStorageRemove(this.oauthStorage, LICHESS_STORAGE_KEYS.oauthRedirectUri);
   }
 
   /**
@@ -1024,6 +1160,8 @@ export class LichessPlatformAdapter implements PlatformAdapter {
       }
     }
     this.setPersonalToken(null);
+    this.ongoingGames.clear();
+    this.incomingChallenges.clear();
     this.clearTransientOAuthStorage();
   }
 
@@ -1090,8 +1228,15 @@ export class LichessPlatformAdapter implements PlatformAdapter {
    * Connect to Lichess: verifies account info and opens the single `/api/stream/event` NDJSON stream.
    */
   public async connect(options?: PlatformConnectOptions): Promise<void> {
-    if (options?.token) {
-      this.setPersonalToken(options.token);
+    const incomingToken = options?.token?.trim();
+    const tokenChanged = Boolean(incomingToken && this.token && incomingToken !== this.token);
+
+    if (tokenChanged && (this.connected || this.connectPromise)) {
+      await this.disconnect();
+    }
+
+    if (incomingToken) {
+      this.setPersonalToken(incomingToken);
     }
     this.requireToken();
 
@@ -1102,32 +1247,61 @@ export class LichessPlatformAdapter implements PlatformAdapter {
       return;
     }
 
-    this.emitRich({
-      type: 'status',
-      status: 'connecting',
-      message: 'Connecting to Lichess Board API...',
-    });
+    if (this.connectPromise) {
+      return this.connectPromise;
+    }
 
-    const account = await this.getAccountInfo();
+    const epoch = this.connectEpoch;
+    const task = (async () => {
+      this.emitRich({
+        type: 'status',
+        status: 'connecting',
+        message: 'Connecting to Lichess Board API...',
+      });
 
-    // Enforce single active /api/stream/event per token
-    this.closeEventStream();
-    this.connected = true;
+      const account = await this.getAccountInfo();
+      if (epoch !== this.connectEpoch) {
+        throw new LichessApiError('Disconnected while connecting to Lichess.', 0, 'DISCONNECTED');
+      }
 
-    await this.startEventStream();
+      // Enforce single active /api/stream/event per token
+      this.closeEventStream();
 
-    this.emit({ type: 'connected', username: account.username });
-    this.emitRich({
-      type: 'status',
-      status: 'connected',
-      message: `Connected to Lichess as ${account.username}`,
-    });
+      await this.startEventStream();
+      if (
+        epoch !== this.connectEpoch ||
+        !this.eventStreamController ||
+        this.eventStreamController.signal.aborted
+      ) {
+        throw new LichessApiError('Disconnected while connecting to Lichess.', 0, 'DISCONNECTED');
+      }
+
+      this.connected = true;
+
+      this.emit({ type: 'connected', username: account.username });
+      this.emitRich({
+        type: 'status',
+        status: 'connected',
+        message: `Connected to Lichess as ${account.username}`,
+      });
+    })();
+
+    this.connectPromise = task;
+    try {
+      await task;
+    } finally {
+      if (this.connectPromise === task) {
+        this.connectPromise = null;
+      }
+    }
   }
 
   public async disconnect(): Promise<void> {
+    this.connectEpoch += 1;
     const wasConnected = this.connected;
     this.connected = false;
 
+    this.clearGameFinishFallbackTimer();
     this.cancelSeek();
     if (this.pendingStartWaiter) {
       this.pendingStartWaiter.reject(new LichessApiError('Disconnected from Lichess.', 0, 'DISCONNECTED'));
@@ -1148,6 +1322,8 @@ export class LichessPlatformAdapter implements PlatformAdapter {
     this.activeGameId = null;
     this.activeGame = null;
     this.activeChallengeId = null;
+    this.ongoingGames.clear();
+    this.incomingChallenges.clear();
     this.detachedGameIds.clear();
 
     if (wasConnected) {
@@ -1157,6 +1333,13 @@ export class LichessPlatformAdapter implements PlatformAdapter {
         status: 'disconnected',
         message: 'Disconnected from Lichess',
       });
+    }
+  }
+
+  private clearGameFinishFallbackTimer(): void {
+    if (this.gameFinishFallbackTimer !== null) {
+      clearTimeout(this.gameFinishFallbackTimer);
+      this.gameFinishFallbackTimer = null;
     }
   }
 
@@ -1186,6 +1369,7 @@ export class LichessPlatformAdapter implements PlatformAdapter {
     let resolveInitialOpen!: () => void;
     let rejectInitialOpen!: (err: unknown) => void;
     let initialSettled = false;
+    let initialSucceeded = false;
 
     const openPromise = new Promise<void>((resolve, reject) => {
       resolveInitialOpen = resolve;
@@ -1196,119 +1380,166 @@ export class LichessPlatformAdapter implements PlatformAdapter {
     const settleInitial = (err?: unknown) => {
       if (initialSettled) return;
       initialSettled = true;
-      if (err) rejectInitialOpen(err);
-      else resolveInitialOpen();
+      if (err) {
+        rejectInitialOpen(err);
+      } else {
+        initialSucceeded = true;
+        resolveInitialOpen();
+      }
     };
 
     const runLoop = async () => {
       let attempt = 0;
 
-      while (this.connected && !controller.signal.aborted) {
-        try {
-          if (this.isRateLimited()) {
-            const waitMs = this.getRateLimitRemainingMs();
-            if (!initialSettled) {
-              const err = new LichessRateLimitError(waitMs, this.rateLimitedUntilMs);
-              this.emit({ type: 'error', message: err.message, code: err.code });
-              settleInitial(err);
+      try {
+        while ((!initialSettled || this.connected) && !controller.signal.aborted) {
+          try {
+            if (this.isRateLimited()) {
+              const waitMs = this.getRateLimitRemainingMs();
+              if (!initialSettled) {
+                const err = new LichessRateLimitError(waitMs, this.rateLimitedUntilMs);
+                this.emit({ type: 'error', message: err.message, code: err.code });
+                settleInitial(err);
+                return;
+              }
+              await this.sleepFn(waitMs, controller.signal);
+              continue;
+            }
+
+            const response = await this.fetchFn(`${this.baseUrl}/api/stream/event`, {
+              method: 'GET',
+              headers: {
+                Authorization: `Bearer ${this.requireToken()}`,
+                Accept: 'application/x-ndjson',
+              },
+              signal: controller.signal,
+            });
+
+            if (response.status === 429) {
+              const rlErr = this.handleRateLimitResponse(response);
+              if (!initialSettled) {
+                settleInitial(rlErr);
+                return;
+              }
+              await this.sleepFn(rlErr.retryAfterMs, controller.signal);
+              continue;
+            }
+
+            if (response.status === 401 || response.status === 403) {
+              const msg = await this.safeReadErrorMessage(response);
+              const authErr = new LichessApiError(
+                `Lichess authentication failed (${response.status}): ${msg}`,
+                response.status,
+                'AUTH_FAILED'
+              );
+              this.emit({ type: 'error', message: authErr.message, code: authErr.code });
+              const wasConnected = this.connected;
+              this.connected = false;
+              if (wasConnected) {
+                this.clearGameFinishFallbackTimer();
+                this.abortActiveSeekStream();
+                if (this.pendingStartWaiter) {
+                  const waiter = this.pendingStartWaiter;
+                  this.pendingStartWaiter = null;
+                  waiter.reject(authErr);
+                }
+                this.closeGameStream();
+                this.activeGameId = null;
+                this.activeGame = null;
+                this.emit({ type: 'disconnected', reason: authErr.message });
+                this.emitRich({
+                  type: 'status',
+                  status: 'disconnected',
+                  message: authErr.message,
+                });
+              }
+              settleInitial(authErr);
               return;
             }
-            await this.sleepFn(waitMs, controller.signal);
-            continue;
+
+            if (!response.ok || !response.body) {
+              const msg = await this.safeReadErrorMessage(response);
+              throw new LichessApiError(
+                `Lichess event stream failed (${response.status}): ${msg}`,
+                response.status,
+                'EVENT_STREAM_ERROR'
+              );
+            }
+
+            attempt = 0;
+            if (!initialSettled) {
+              settleInitial();
+              // Yield so connect()'s continuation sets this.connected = true before streaming messages
+              await openPromise;
+              if (!this.connected || controller.signal.aborted) break;
+            }
+
+            for await (const msg of parseNdjsonStream<LichessEventStreamMessage>(response.body, {
+              signal: controller.signal,
+              idleTimeoutMs: this.streamIdleTimeoutMs,
+            })) {
+              this.handleEventStreamMessage(msg);
+            }
+
+            // Stream ended cleanly on server side; reconnect if still connected
+            if (!this.connected || controller.signal.aborted) break;
+          } catch (err) {
+            if (
+              controller.signal.aborted ||
+              isAbortError(err) ||
+              (initialSettled && !this.connected)
+            ) {
+              settleInitial(err);
+              break;
+            }
+            if (!initialSettled) {
+              const apiErr =
+                err instanceof Error
+                  ? err
+                  : new LichessApiError(String(err), 0, 'EVENT_STREAM_ERROR');
+              this.emit({ type: 'error', message: apiErr.message, code: 'EVENT_STREAM_ERROR' });
+              settleInitial(apiErr);
+              return;
+            }
+            this.emit({
+              type: 'error',
+              message: `Lichess event stream interrupted: ${err instanceof Error ? err.message : String(err)}`,
+              code: 'EVENT_STREAM_RECONNECTING',
+            });
           }
 
-          const response = await this.fetchFn(`${this.baseUrl}/api/stream/event`, {
-            method: 'GET',
-            headers: {
-              Authorization: `Bearer ${this.requireToken()}`,
-              Accept: 'application/x-ndjson',
-            },
-            signal: controller.signal,
+          if (!this.connected || controller.signal.aborted) break;
+
+          attempt += 1;
+          const backoffMs = Math.min(
+            this.reconnectMaxDelayMs,
+            this.reconnectBaseDelayMs * Math.pow(2, Math.min(attempt - 1, 6))
+          );
+          const waitMs = Math.max(backoffMs, this.getRateLimitRemainingMs());
+
+          this.emitRich({
+            type: 'status',
+            status: 'reconnecting',
+            message: `Reconnecting to Lichess event stream in ${Math.ceil(waitMs / 1000)}s...`,
           });
 
-          if (response.status === 429) {
-            const rlErr = this.handleRateLimitResponse(response);
-            if (!initialSettled) {
-              settleInitial(rlErr);
-              return;
-            }
-            await this.sleepFn(rlErr.retryAfterMs, controller.signal);
-            continue;
-          }
-
-          if (response.status === 401 || response.status === 403) {
-            const msg = await this.safeReadErrorMessage(response);
-            const authErr = new LichessApiError(
-              `Lichess authentication failed (${response.status}): ${msg}`,
-              response.status,
-              'AUTH_FAILED'
-            );
-            this.emit({ type: 'error', message: authErr.message, code: authErr.code });
-            this.connected = false;
-            settleInitial(authErr);
-            return;
-          }
-
-          if (!response.ok || !response.body) {
-            const msg = await this.safeReadErrorMessage(response);
-            throw new LichessApiError(
-              `Lichess event stream failed (${response.status}): ${msg}`,
-              response.status,
-              'EVENT_STREAM_ERROR'
-            );
-          }
-
-          attempt = 0;
-          settleInitial();
-
-          for await (const msg of parseNdjsonStream<LichessEventStreamMessage>(response.body, {
-            signal: controller.signal,
-          })) {
-            this.handleEventStreamMessage(msg);
-          }
-
-          // Stream ended cleanly on server side; reconnect if still connected
-          if (!this.connected || controller.signal.aborted) break;
-        } catch (err) {
-          if (controller.signal.aborted || isAbortError(err) || !this.connected) {
-            settleInitial(err);
+          try {
+            await this.sleepFn(waitMs, controller.signal);
+          } catch {
             break;
           }
-          if (!initialSettled) {
-            const apiErr =
-              err instanceof Error
-                ? err
-                : new LichessApiError(String(err), 0, 'EVENT_STREAM_ERROR');
-            this.emit({ type: 'error', message: apiErr.message, code: 'EVENT_STREAM_ERROR' });
-            settleInitial(apiErr);
-            return;
-          }
-          this.emit({
-            type: 'error',
-            message: `Lichess event stream interrupted: ${err instanceof Error ? err.message : String(err)}`,
-            code: 'EVENT_STREAM_RECONNECTING',
-          });
         }
-
-        if (!this.connected || controller.signal.aborted) break;
-
-        attempt += 1;
-        const backoffMs = Math.min(
-          this.reconnectMaxDelayMs,
-          this.reconnectBaseDelayMs * Math.pow(2, Math.min(attempt - 1, 6))
-        );
-        const waitMs = Math.max(backoffMs, this.getRateLimitRemainingMs());
-
-        this.emitRich({
-          type: 'status',
-          status: 'reconnecting',
-          message: `Reconnecting to Lichess event stream in ${Math.ceil(waitMs / 1000)}s...`,
-        });
-
-        try {
-          await this.sleepFn(waitMs, controller.signal);
-        } catch {
-          break;
+      } finally {
+        if (!initialSucceeded) {
+          this.connected = false;
+          if (this.eventStreamController === controller) {
+            this.eventStreamController = null;
+          }
+          if (this.eventStreamOpenPromise === openPromise) {
+            this.eventStreamOpenPromise = null;
+          }
+        } else if (this.eventStreamController === controller) {
+          this.eventStreamController = null;
         }
       }
     };
@@ -1338,10 +1569,34 @@ export class LichessPlatformAdapter implements PlatformAdapter {
           return;
         }
 
+        // Reject / skip auto-attach for unsupported chess variants (e.g. Chess960, Crazyhouse, Antichess)
+        if (!isSupportedVariant(normalized.variant)) {
+          if (
+            this.pendingStartWaiter &&
+            this.pendingStartWaiter.expectedChallengeId === gameId
+          ) {
+            const waiter = this.pendingStartWaiter;
+            this.pendingStartWaiter = null;
+            this.activeChallengeId = null;
+            const err = new LichessApiError(
+              `Game ${gameId} uses unsupported variant "${normalized.variant?.name ?? normalized.variant?.key}". Only Standard and From Position are supported.`,
+              400,
+              'UNSUPPORTED_VARIANT'
+            );
+            this.emit({ type: 'error', message: err.message, code: err.code });
+            waiter.reject(err);
+          }
+          return;
+        }
+
         // If we were waiting for a seek or direct challenge to start, resolve it!
         if (this.pendingStartWaiter) {
           const waiter = this.pendingStartWaiter;
-          if (!waiter.expectedChallengeId || waiter.expectedChallengeId === gameId) {
+          const matchesWaiter =
+            waiter.expectedChallengeId !== undefined
+              ? waiter.expectedChallengeId === gameId
+              : !waiter.ignoredGameIds?.has(gameId);
+          if (matchesWaiter) {
             this.pendingStartWaiter = null;
             this.activeChallengeId = null;
             this.abortActiveSeekStream();
@@ -1374,14 +1629,45 @@ export class LichessPlatformAdapter implements PlatformAdapter {
             !this.activeGame.gameOverEmitted
           ) {
             const status: GameStatus = rawGame?.status?.name ?? 'unknownFinish';
-            this.activeGame.gameOverEmitted = true;
-            this.activeGame.status = status;
-            this.emit({
-              type: 'gameOver',
-              gameId,
-              status,
-              reason: status,
-            });
+            const winner = mapLichessWinner(rawGame?.winner);
+            const hasActiveGameStream =
+              this.activeGameId === gameId &&
+              this.gameStreamController !== null &&
+              !this.gameStreamController.signal.aborted;
+
+            if (hasActiveGameStream) {
+              // Defer briefly so the game stream's authoritative terminal gameState
+              // (with final moves, exact status, and winner) arrives first without being cut off.
+              this.clearGameFinishFallbackTimer();
+              this.gameFinishFallbackTimer = setTimeout(() => {
+                this.gameFinishFallbackTimer = null;
+                if (
+                  this.activeGame &&
+                  this.activeGame.gameId === gameId &&
+                  !this.activeGame.gameOverEmitted
+                ) {
+                  this.activeGame.gameOverEmitted = true;
+                  this.activeGame.status = status;
+                  this.emit({
+                    type: 'gameOver',
+                    gameId,
+                    status,
+                    winner,
+                    reason: status,
+                  });
+                }
+              }, this.gameFinishFallbackDelayMs);
+            } else {
+              this.activeGame.gameOverEmitted = true;
+              this.activeGame.status = status;
+              this.emit({
+                type: 'gameOver',
+                gameId,
+                status,
+                winner,
+                reason: status,
+              });
+            }
           }
         }
         break;
@@ -1451,7 +1737,7 @@ export class LichessPlatformAdapter implements PlatformAdapter {
     let targetId = gameId;
     if (!targetId) {
       const boardCompatible = Array.from(this.ongoingGames.values()).find(
-        (g) => g.compat?.board !== false
+        (g) => g.compat?.board !== false && isSupportedVariant(g.variant)
       );
       if (!boardCompatible) {
         throw new LichessApiError(
@@ -1461,6 +1747,17 @@ export class LichessPlatformAdapter implements PlatformAdapter {
         );
       }
       targetId = boardCompatible.gameId;
+    } else {
+      const known = this.ongoingGames.get(targetId);
+      if (known && !isSupportedVariant(known.variant)) {
+        const err = new LichessApiError(
+          `Game ${targetId} uses unsupported variant "${known.variant?.name ?? known.variant?.key}". Only Standard and From Position are supported.`,
+          400,
+          'UNSUPPORTED_VARIANT'
+        );
+        this.emit({ type: 'error', message: err.message, code: err.code });
+        throw err;
+      }
     }
 
     this.openGameStream(targetId);
@@ -1476,6 +1773,7 @@ export class LichessPlatformAdapter implements PlatformAdapter {
     if (this.activeGameId) {
       this.detachedGameIds.add(this.activeGameId);
     }
+    this.clearGameFinishFallbackTimer();
     this.closeGameStream();
     this.cancelSeek();
     this.activeGameId = null;
@@ -1497,6 +1795,7 @@ export class LichessPlatformAdapter implements PlatformAdapter {
       return;
     }
 
+    this.clearGameFinishFallbackTimer();
     this.closeGameStream();
     this.activeGameId = gameId;
     this.activeGame = null;
@@ -1514,107 +1813,123 @@ export class LichessPlatformAdapter implements PlatformAdapter {
     const runGameLoop = async () => {
       let attempt = 0;
 
-      while (
-        this.connected &&
-        this.activeGameId === gameId &&
-        !controller.signal.aborted
-      ) {
-        try {
-          if (this.isRateLimited()) {
-            await this.sleepFn(this.getRateLimitRemainingMs(), controller.signal);
-            continue;
-          }
-
-          const response = await this.fetchFn(
-            `${this.baseUrl}/api/board/game/stream/${encodeURIComponent(gameId)}`,
-            {
-              method: 'GET',
-              headers: {
-                Authorization: `Bearer ${this.requireToken()}`,
-                Accept: 'application/x-ndjson',
-              },
-              signal: controller.signal,
+      try {
+        while (
+          this.connected &&
+          this.activeGameId === gameId &&
+          !controller.signal.aborted
+        ) {
+          try {
+            if (this.isRateLimited()) {
+              await this.sleepFn(this.getRateLimitRemainingMs(), controller.signal);
+              continue;
             }
-          );
 
-          if (response.status === 429) {
-            const rlErr = this.handleRateLimitResponse(response);
-            await this.sleepFn(rlErr.retryAfterMs, controller.signal);
-            continue;
-          }
-
-          if (!response.ok || !response.body) {
-            const msg = await this.safeReadErrorMessage(response);
-            const err = new LichessApiError(
-              `Game stream ${gameId} failed (${response.status}): ${msg}`,
-              response.status,
-              'GAME_STREAM_ERROR'
+            const response = await this.fetchFn(
+              `${this.baseUrl}/api/board/game/stream/${encodeURIComponent(gameId)}`,
+              {
+                method: 'GET',
+                headers: {
+                  Authorization: `Bearer ${this.requireToken()}`,
+                  Accept: 'application/x-ndjson',
+                },
+                signal: controller.signal,
+              }
             );
-            this.emit({ type: 'error', message: err.message, code: err.code });
-            // Fatal 4xx errors should not spin forever
-            if (response.status >= 400 && response.status < 500) {
+
+            if (response.status === 429) {
+              const rlErr = this.handleRateLimitResponse(response);
+              await this.sleepFn(rlErr.retryAfterMs, controller.signal);
+              continue;
+            }
+
+            if (!response.ok || !response.body) {
+              const msg = await this.safeReadErrorMessage(response);
+              const isAuthErr = response.status === 401 || response.status === 403;
+              const err = new LichessApiError(
+                isAuthErr
+                  ? `Lichess authentication failed (${response.status}): ${msg}`
+                  : `Game stream ${gameId} failed (${response.status}): ${msg}`,
+                response.status,
+                isAuthErr ? 'AUTH_FAILED' : 'GAME_STREAM_ERROR'
+              );
+              this.emit({ type: 'error', message: err.message, code: err.code });
+              // Fatal 4xx errors should not spin forever
+              if (response.status >= 400 && response.status < 500) {
+                if (this.activeGameId === gameId) {
+                  this.activeGameId = null;
+                  this.activeGame = null;
+                }
+                return;
+              }
+              throw err;
+            }
+
+            attempt = 0;
+
+            let gameStreamTerminal = false;
+            for await (const msg of parseNdjsonStream<LichessGameStreamMessage>(response.body, {
+              signal: controller.signal,
+              idleTimeoutMs: this.streamIdleTimeoutMs,
+            })) {
+              if (controller.signal.aborted || this.activeGameId !== gameId) {
+                return;
+              }
+              const isTerminalMsg = this.handleGameStreamMessage(gameId, msg);
+              if (isTerminalMsg) {
+                gameStreamTerminal = true;
+                return;
+              }
+            }
+
+            // Stream closed naturally; stop if game stream delivered terminal state or gameOver already fired
+            if (gameStreamTerminal || this.activeGame?.gameOverEmitted) {
               return;
             }
-            throw err;
-          }
-
-          attempt = 0;
-
-          for await (const msg of parseNdjsonStream<LichessGameStreamMessage>(response.body, {
-            signal: controller.signal,
-          })) {
-            if (controller.signal.aborted || this.activeGameId !== gameId) {
+            if (!this.connected || controller.signal.aborted || this.activeGameId !== gameId) {
               return;
             }
-            this.handleGameStreamMessage(gameId, msg);
-            if (this.activeGame?.gameOverEmitted) {
+          } catch (err) {
+            if (
+              controller.signal.aborted ||
+              isAbortError(err) ||
+              !this.connected ||
+              this.activeGameId !== gameId
+            ) {
               return;
             }
+            this.emit({
+              type: 'error',
+              message: `Game stream ${gameId} interrupted: ${err instanceof Error ? err.message : String(err)}`,
+              code: 'GAME_STREAM_RECONNECTING',
+            });
           }
 
-          // Stream closed naturally; stop if game is already finished
-          if (this.activeGame?.gameOverEmitted) {
-            return;
-          }
-          if (!this.connected || controller.signal.aborted || this.activeGameId !== gameId) {
-            return;
-          }
-        } catch (err) {
           if (
-            controller.signal.aborted ||
-            isAbortError(err) ||
             !this.connected ||
-            this.activeGameId !== gameId
+            controller.signal.aborted ||
+            this.activeGameId !== gameId ||
+            this.activeGame?.gameOverEmitted
           ) {
             return;
           }
-          this.emit({
-            type: 'error',
-            message: `Game stream ${gameId} interrupted: ${err instanceof Error ? err.message : String(err)}`,
-            code: 'GAME_STREAM_RECONNECTING',
-          });
+
+          attempt += 1;
+          const backoffMs = Math.min(
+            this.reconnectMaxDelayMs,
+            this.reconnectBaseDelayMs * Math.pow(2, Math.min(attempt - 1, 6))
+          );
+          const waitMs = Math.max(backoffMs, this.getRateLimitRemainingMs());
+
+          try {
+            await this.sleepFn(waitMs, controller.signal);
+          } catch {
+            return;
+          }
         }
-
-        if (
-          !this.connected ||
-          controller.signal.aborted ||
-          this.activeGameId !== gameId ||
-          this.activeGame?.gameOverEmitted
-        ) {
-          return;
-        }
-
-        attempt += 1;
-        const backoffMs = Math.min(
-          this.reconnectMaxDelayMs,
-          this.reconnectBaseDelayMs * Math.pow(2, Math.min(attempt - 1, 6))
-        );
-        const waitMs = Math.max(backoffMs, this.getRateLimitRemainingMs());
-
-        try {
-          await this.sleepFn(waitMs, controller.signal);
-        } catch {
-          return;
+      } finally {
+        if (this.gameStreamController === controller) {
+          this.gameStreamController = null;
         }
       }
     };
@@ -1622,16 +1937,51 @@ export class LichessPlatformAdapter implements PlatformAdapter {
     this.gameStreamLoopPromise = runGameLoop();
   }
 
-  private handleGameStreamMessage(gameId: string, msg: LichessGameStreamMessage): void {
+  /**
+   * Handle a single message from `/api/board/game/stream/{gameId}`.
+   * Returns `true` when this message indicates the game stream should terminate
+   * (authoritative terminal status or unsupported variant).
+   */
+  private handleGameStreamMessage(gameId: string, msg: LichessGameStreamMessage): boolean {
     switch (msg.type) {
       case 'gameFull': {
+        if (!isSupportedVariant(msg.variant)) {
+          const err = new LichessApiError(
+            `Game ${gameId} uses unsupported variant "${msg.variant?.name ?? msg.variant?.key}". Only Standard and From Position are supported.`,
+            400,
+            'UNSUPPORTED_VARIANT'
+          );
+          this.emit({ type: 'error', message: err.message, code: err.code });
+          this.clearGameFinishFallbackTimer();
+          this.closeGameStream();
+          if (this.activeGameId === gameId) {
+            this.activeGameId = null;
+            this.activeGame = null;
+          }
+          return true;
+        }
+
         const playerColor = this.resolvePlayerColor(gameId, msg);
+        const initialFen = normalizeFen(msg.initialFen);
+
+        // If we already have activeGame for this gameId, this gameFull is a stream reconnect!
+        // Do NOT re-emit gameStart (which would reset OTB sync state); route msg.state through
+        // gameState handling so missed moves, clocks, offers, and terminal status reconcile cleanly.
+        if (this.activeGame && this.activeGame.gameId === gameId) {
+          this.activeGame.playerColor = playerColor;
+          this.activeGame.initialFen = initialFen;
+          return this.handleGameStateMessage(
+            gameId,
+            msg.state,
+            msg.clock?.increment ?? this.activeGame.clock?.wincMs
+          );
+        }
+
         const opponent = playerColor === 'w' ? msg.black : msg.white;
         const opponentName =
           opponent.name ??
           opponent.id ??
           (opponent.aiLevel !== undefined ? `Stockfish Level ${opponent.aiLevel}` : 'Opponent');
-        const initialFen = normalizeFen(msg.initialFen);
         const moves = splitMoves(msg.state.moves);
         const clock = this.extractClock(msg.state, msg.clock?.increment);
         const status = msg.state.status;
@@ -1664,6 +2014,7 @@ export class LichessPlatformAdapter implements PlatformAdapter {
         }
 
         if (isTerminal) {
+          this.clearGameFinishFallbackTimer();
           this.emit({
             type: 'gameOver',
             gameId,
@@ -1671,75 +2022,13 @@ export class LichessPlatformAdapter implements PlatformAdapter {
             winner,
             reason: status,
           });
+          return true;
         }
-        break;
+        return false;
       }
 
       case 'gameState': {
-        const moves = splitMoves(msg.moves);
-        const clock = this.extractClock(msg, this.activeGame?.clock?.wincMs);
-        const winner = mapLichessWinner(msg.winner);
-        const drawOfferBy: PlayerColor | null = msg.wdraw ? 'w' : msg.bdraw ? 'b' : null;
-        const takebackOfferBy: PlayerColor | null = msg.wtakeback
-          ? 'w'
-          : msg.btakeback
-            ? 'b'
-            : null;
-
-        // Detect newly played opponent moves and emit rich opponentMove events
-        if (this.activeGame) {
-          const prevCount = this.activeGame.moves.length;
-          const initialTurn: PlayerColor =
-            this.activeGame.initialFen.split(' ')[1] === 'b' ? 'b' : 'w';
-
-          for (let i = prevCount; i < moves.length; i++) {
-            const moverColor: PlayerColor =
-              i % 2 === 0 ? initialTurn : initialTurn === 'w' ? 'b' : 'w';
-            if (moverColor !== this.activeGame.playerColor) {
-              this.emitRich({
-                type: 'opponentMove',
-                gameId,
-                uci: moves[i]!,
-                moveIndex: i,
-                moves,
-              });
-            }
-          }
-
-          this.activeGame.moves = moves;
-          this.activeGame.status = msg.status;
-          if (clock) this.activeGame.clock = clock;
-        }
-
-        this.emit({
-          type: 'gameState',
-          gameId,
-          moves,
-          clock,
-          status: msg.status,
-          winner,
-          drawOfferBy,
-          takebackOfferBy,
-        });
-
-        if (clock) {
-          this.emitRich({ type: 'clockUpdate', gameId, clock });
-        }
-
-        if (TERMINAL_GAME_STATUSES.has(msg.status)) {
-          const alreadyEmitted = this.activeGame?.gameOverEmitted ?? false;
-          if (this.activeGame) this.activeGame.gameOverEmitted = true;
-          if (!alreadyEmitted) {
-            this.emit({
-              type: 'gameOver',
-              gameId,
-              status: msg.status,
-              winner,
-              reason: msg.status,
-            });
-          }
-        }
-        break;
+        return this.handleGameStateMessage(gameId, msg, this.activeGame?.clock?.wincMs);
       }
 
       case 'chatLine': {
@@ -1750,7 +2039,7 @@ export class LichessPlatformAdapter implements PlatformAdapter {
           text: msg.text,
           room: msg.room,
         });
-        break;
+        return false;
       }
 
       case 'opponentGone': {
@@ -1760,9 +2049,90 @@ export class LichessPlatformAdapter implements PlatformAdapter {
           gone: msg.gone,
           claimWinInSeconds: msg.claimWinInSeconds,
         });
-        break;
+        return false;
       }
     }
+  }
+
+  private handleGameStateMessage(
+    gameId: string,
+    msg: LichessGameStateMessage,
+    fallbackIncMs?: number
+  ): boolean {
+    const moves = splitMoves(msg.moves);
+    const clock = this.extractClock(msg, fallbackIncMs);
+    const winner = mapLichessWinner(msg.winner);
+    const drawOfferBy: PlayerColor | null = msg.wdraw ? 'w' : msg.bdraw ? 'b' : null;
+    const takebackOfferBy: PlayerColor | null = msg.wtakeback
+      ? 'w'
+      : msg.btakeback
+        ? 'b'
+        : null;
+
+    // Detect newly played / diverged opponent moves via longest-common-prefix diff
+    // so takebacks (shortened or replaced move lists) update accurately without mis-indexing.
+    if (this.activeGame) {
+      const prevMoves = this.activeGame.moves;
+      let commonPrefixLen = 0;
+      const minLen = Math.min(prevMoves.length, moves.length);
+      while (commonPrefixLen < minLen && prevMoves[commonPrefixLen] === moves[commonPrefixLen]) {
+        commonPrefixLen += 1;
+      }
+
+      const initialTurn: PlayerColor =
+        this.activeGame.initialFen.split(' ')[1] === 'b' ? 'b' : 'w';
+
+      for (let i = commonPrefixLen; i < moves.length; i++) {
+        const moverColor: PlayerColor =
+          i % 2 === 0 ? initialTurn : initialTurn === 'w' ? 'b' : 'w';
+        if (moverColor !== this.activeGame.playerColor) {
+          this.emitRich({
+            type: 'opponentMove',
+            gameId,
+            uci: moves[i]!,
+            moveIndex: i,
+            moves,
+          });
+        }
+      }
+
+      this.activeGame.moves = moves;
+      this.activeGame.status = msg.status;
+      if (clock) this.activeGame.clock = clock;
+    }
+
+    this.emit({
+      type: 'gameState',
+      gameId,
+      moves,
+      clock,
+      status: msg.status,
+      winner,
+      drawOfferBy,
+      takebackOfferBy,
+    });
+
+    if (clock) {
+      this.emitRich({ type: 'clockUpdate', gameId, clock });
+    }
+
+    if (TERMINAL_GAME_STATUSES.has(msg.status)) {
+      this.clearGameFinishFallbackTimer();
+      const alreadyEmitted = this.activeGame?.gameOverEmitted ?? false;
+      if (this.activeGame) this.activeGame.gameOverEmitted = true;
+      if (!alreadyEmitted) {
+        this.emit({
+          type: 'gameOver',
+          gameId,
+          status: msg.status,
+          winner,
+          reason: msg.status,
+        });
+      }
+      return true;
+    }
+
+    return false;
   }
 
   private resolvePlayerColor(gameId: string, msg: LichessGameFullMessage): PlayerColor {
@@ -1897,13 +2267,19 @@ export class LichessPlatformAdapter implements PlatformAdapter {
     const seekController = new AbortController();
     this.seekController = seekController;
 
+    // Snapshot pre-existing ongoing game IDs so reconnected snapshot gameStart events
+    // cannot hijack and prematurely resolve this seek waiter.
+    const preExistingGameIds = new Set(this.ongoingGames.keys());
+
+    let myWaiter!: PendingGameStartWaiter;
     const gameIdPromise = new Promise<string>((resolve, reject) => {
       if (this.pendingStartWaiter) {
         this.pendingStartWaiter.reject(
           new LichessApiError('Superseded by a new game request.', 0, 'SUPERSEDED')
         );
       }
-      this.pendingStartWaiter = { resolve, reject };
+      myWaiter = { resolve, reject, ignoredGameIds: preExistingGameIds };
+      this.pendingStartWaiter = myWaiter;
     });
 
     this.emitRich({
@@ -1933,43 +2309,86 @@ export class LichessPlatformAdapter implements PlatformAdapter {
 
         if (!response.ok) {
           const msg = await this.safeReadErrorMessage(response);
+          const isAuthErr = response.status === 401 || response.status === 403;
           const err = new LichessApiError(
-            `Lichess seek failed (${response.status}): ${msg}`,
+            isAuthErr
+              ? `Lichess authentication failed (${response.status}): ${msg}`
+              : `Lichess seek failed (${response.status}): ${msg}`,
             response.status,
-            'SEEK_FAILED'
+            isAuthErr ? 'AUTH_FAILED' : 'SEEK_FAILED'
           );
           this.emit({ type: 'error', message: err.message, code: err.code });
           throw err;
         }
 
+        let seekStreamEndedCleanly = false;
         // Hold stream open by reading keepalive chunks until matched or aborted
         if (response.body) {
           const reader = response.body.getReader();
+          const onSeekAbort = () => {
+            void reader.cancel().catch(() => {});
+          };
+          if (seekController.signal.aborted) {
+            void reader.cancel().catch(() => {});
+          } else {
+            seekController.signal.addEventListener('abort', onSeekAbort, { once: true });
+          }
+
           try {
             while (!seekController.signal.aborted) {
               const { done } = await reader.read();
-              if (done) break;
+              if (done) {
+                seekStreamEndedCleanly = true;
+                break;
+              }
             }
           } catch (readErr) {
             if (!seekController.signal.aborted && !isAbortError(readErr)) {
               throw readErr;
             }
           } finally {
+            seekController.signal.removeEventListener('abort', onSeekAbort);
             try {
               reader.releaseLock();
             } catch {
               // Ignore
             }
           }
+        } else {
+          seekStreamEndedCleanly = true;
+        }
+
+        // If a real-time seek stream closes cleanly without being aborted and no gameStart arrives
+        // within the grace window, reject the waiter so startGame() never hangs forever.
+        if (
+          !isCorrespondence &&
+          seekStreamEndedCleanly &&
+          !seekController.signal.aborted &&
+          this.pendingStartWaiter === myWaiter
+        ) {
+          try {
+            await this.sleepFn(this.seekEndGraceMs, seekController.signal);
+          } catch {
+            return;
+          }
+          if (!seekController.signal.aborted && this.pendingStartWaiter === myWaiter) {
+            this.pendingStartWaiter = null;
+            const err = new LichessApiError(
+              'Lichess seek stream closed without starting a game.',
+              0,
+              'SEEK_ENDED'
+            );
+            this.emit({ type: 'error', message: err.message, code: err.code });
+            myWaiter.reject(err);
+          }
         }
       } catch (err) {
         if (seekController.signal.aborted || isAbortError(err)) {
           return;
         }
-        if (this.pendingStartWaiter && !this.pendingStartWaiter.expectedChallengeId) {
-          const waiter = this.pendingStartWaiter;
+        if (this.pendingStartWaiter === myWaiter) {
           this.pendingStartWaiter = null;
-          waiter.reject(
+          myWaiter.reject(
             err instanceof Error ? err : new LichessApiError(String(err), 0, 'SEEK_FAILED')
           );
         }
@@ -2178,42 +2597,70 @@ export class LichessPlatformAdapter implements PlatformAdapter {
     const path = `/api/board/game/${encodeURIComponent(gameId)}/move/${encodeURIComponent(normalizedUci)}${query}`;
 
     await this.enqueueRequest(async () => {
-      this.assertNotRateLimited();
-      const response = await this.fetchFn(`${this.baseUrl}${path}`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${this.requireToken()}`,
-          Accept: 'application/json',
-        },
-      });
-
-      if (response.status === 429) {
-        throw this.handleRateLimitResponse(response);
-      }
-
-      if (response.status === 400) {
-        const reason = await this.safeReadErrorMessage(response);
+      let rejectedEmitted = false;
+      const emitMoveRejected = (reason: string) => {
+        if (rejectedEmitted) return;
+        rejectedEmitted = true;
         this.emit({
           type: 'moveRejected',
           gameId,
           uci: normalizedUci,
           reason,
         });
-        throw new LichessApiError(
-          `Move ${normalizedUci} rejected: ${reason}`,
-          400,
-          'MOVE_REJECTED'
-        );
-      }
+      };
 
-      if (!response.ok) {
-        const msg = await this.safeReadErrorMessage(response);
-        const err = new LichessApiError(
-          `Lichess move request failed (${response.status}): ${msg}`,
-          response.status,
-          'MOVE_REQUEST_FAILED'
-        );
-        this.emit({ type: 'error', message: err.message, code: err.code });
+      try {
+        this.assertNotRateLimited();
+        const response = await this.fetchFn(`${this.baseUrl}${path}`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${this.requireToken()}`,
+            Accept: 'application/json',
+          },
+        });
+
+        if (response.status === 429) {
+          const rlErr = this.handleRateLimitResponse(response);
+          emitMoveRejected(rlErr.message);
+          throw rlErr;
+        }
+
+        if (response.status === 400) {
+          const reason = await this.safeReadErrorMessage(response);
+          emitMoveRejected(reason);
+          throw new LichessApiError(
+            `Move ${normalizedUci} rejected: ${reason}`,
+            400,
+            'MOVE_REJECTED'
+          );
+        }
+
+        if (response.status === 401 || response.status === 403) {
+          const msg = await this.safeReadErrorMessage(response);
+          const err = new LichessApiError(
+            `Lichess authentication failed (${response.status}): ${msg}`,
+            response.status,
+            'AUTH_FAILED'
+          );
+          this.emit({ type: 'error', message: err.message, code: err.code });
+          emitMoveRejected(err.message);
+          throw err;
+        }
+
+        if (!response.ok) {
+          const msg = await this.safeReadErrorMessage(response);
+          const err = new LichessApiError(
+            `Lichess move request failed (${response.status}): ${msg}`,
+            response.status,
+            'MOVE_REQUEST_FAILED'
+          );
+          this.emit({ type: 'error', message: err.message, code: err.code });
+          emitMoveRejected(err.message);
+          throw err;
+        }
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        emitMoveRejected(reason);
         throw err;
       }
     });

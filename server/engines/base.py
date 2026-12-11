@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+import math
 import time
 from typing import Any, Optional
 
@@ -30,6 +31,11 @@ PIECE_CLASSES: tuple[str, ...] = (
 SQUARE_NAMES: tuple[str, ...] = tuple(
     f"{file_ch}{rank_ch}" for rank_ch in "87654321" for file_ch in "abcdefgh"
 )
+
+
+def _finite_float(val: float, default: float = 0.0) -> float:
+    f = float(val)
+    return f if math.isfinite(f) else default
 
 
 @dataclass
@@ -77,28 +83,34 @@ class VisionObservation:
 
     def to_wire_dict(self) -> dict[str, Any]:
         """Serialize to the camelCase WebSocket / REST protocol contract."""
+        motion_safe = _finite_float(self.motion_score, 0.0)
+        conf_safe = _finite_float(self.confidence, 0.0)
+        latency_safe = _finite_float(self.latency_ms, 0.0)
         payload: dict[str, Any] = {
             "engineId": self.engine_id,
             "timestamp": int(self.timestamp),
-            "latencyMs": round(float(self.latency_ms), 2),
-            "motionScore": round(float(np.clip(self.motion_score, 0.0, 1.0)), 4),
+            "latencyMs": round(max(0.0, latency_safe), 2),
+            "motionScore": round(float(np.clip(motion_safe, 0.0, 1.0)), 4),
             "isHandPresent": bool(self.is_hand_present),
             "diffScores": (
-                [round(float(x), 4) for x in self.diff_scores]
+                [round(_finite_float(x, 0.0), 4) for x in self.diff_scores]
                 if self.diff_scores is not None
                 else None
             ),
             "probs": (
-                [[round(float(p), 5) for p in row] for row in self.probs]
+                [[round(_finite_float(p, 0.0), 5) for p in row] for row in self.probs]
                 if self.probs is not None
                 else None
             ),
             "detectedCorners": (
-                [[round(float(pt[0]), 5), round(float(pt[1]), 5)] for pt in self.detected_corners]
+                [
+                    [round(_finite_float(pt[0], 0.0), 5), round(_finite_float(pt[1], 0.0), 5)]
+                    for pt in self.detected_corners
+                ]
                 if self.detected_corners is not None
                 else None
             ),
-            "confidence": round(float(np.clip(self.confidence, 0.0, 1.0)), 4),
+            "confidence": round(float(np.clip(conf_safe, 0.0, 1.0)), 4),
         }
         if self.debug_overlay_jpeg_b64 is not None:
             payload["debugOverlayJpegB64"] = self.debug_overlay_jpeg_b64
@@ -147,6 +159,15 @@ class BaseVisionEngine(ABC):
     @abstractmethod
     def get_status(self) -> EngineStatus:
         """Return current availability, runtime, and model weight status."""
+
+    @classmethod
+    def probe_status(cls) -> EngineStatus:
+        """Lightweight status probe for /api/health without instantiating heavy ML sessions."""
+        engine = cls()
+        try:
+            return engine.get_status()
+        finally:
+            engine.dispose()
 
     def dispose(self) -> None:
         """Release any engine resources."""

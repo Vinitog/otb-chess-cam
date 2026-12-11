@@ -65,7 +65,7 @@ export interface WebSocketLike {
 }
 
 export interface RemotePythonEngineOptions {
-  /** WebSocket endpoint (e.g. 'ws://localhost:8000/ws/cv' or 'wss://host/ws/cv'). */
+  /** WebSocket endpoint (e.g. 'ws://localhost:8765/ws/cv' or 'wss://host/ws/cv'). */
   wsUrl?: string;
   /** Optional explicit HTTP base URL for /api/health & /api/cv/auto-corners (derived from wsUrl if omitted). */
   baseUrl?: string;
@@ -87,6 +87,8 @@ export interface RemotePythonEngineOptions {
   requestTimeoutMs?: number;
   /** Automatically attempt reconnect on closed socket during processFrame. Default: true. */
   autoReconnect?: boolean;
+  /** Initial exponential reconnect backoff delay in ms (doubles up to 10s). Default: 500. */
+  reconnectBaseDelayMs?: number;
   /** Injectable WebSocket factory (for testing or custom transports). */
   webSocketFactory?: (url: string) => WebSocketLike;
   /** Injectable JPEG frame encoder returning binary JPEG bytes or base64 JPEG string. */
@@ -101,6 +103,9 @@ export interface RemotePythonEngineOptions {
 
 interface RawRemoteObservation {
   type?: string;
+  requestId?: number;
+  scope?: string;
+  forType?: string;
   engineId?: string;
   timestamp?: number;
   latencyMs?: number;
@@ -118,7 +123,38 @@ interface RawRemoteObservation {
 
 const WS_OPEN = 1;
 
-export const DEFAULT_REMOTE_WS_URL = 'ws://localhost:8000/ws/cv';
+export const DEFAULT_REMOTE_WS_URL = 'ws://localhost:8765/ws/cv';
+
+/** Reusable source/target canvas pool for zero-allocation JPEG encoding across frames. */
+export interface JpegEncoderCanvasCache {
+  offscreenSrc?: OffscreenCanvas | null;
+  offscreenDst?: OffscreenCanvas | null;
+  htmlSrc?: HTMLCanvasElement | null;
+  htmlDst?: HTMLCanvasElement | null;
+}
+
+export function disposeJpegCanvasCache(cache: JpegEncoderCanvasCache): void {
+  if (cache.offscreenSrc) {
+    cache.offscreenSrc.width = 0;
+    cache.offscreenSrc.height = 0;
+    cache.offscreenSrc = null;
+  }
+  if (cache.offscreenDst) {
+    cache.offscreenDst.width = 0;
+    cache.offscreenDst.height = 0;
+    cache.offscreenDst = null;
+  }
+  if (cache.htmlSrc) {
+    cache.htmlSrc.width = 0;
+    cache.htmlSrc.height = 0;
+    cache.htmlSrc = null;
+  }
+  if (cache.htmlDst) {
+    cache.htmlDst.width = 0;
+    cache.htmlDst.height = 0;
+    cache.htmlDst = null;
+  }
+}
 
 /** Convert a ws:// or http:// endpoint URL into its clean HTTP base URL (no trailing slash). */
 export function deriveHttpBaseUrl(url: string): string {
@@ -218,15 +254,36 @@ export function parseRemoteObservation(
   };
 }
 
+function toBrowserImageData(imageData: ImageDataLike): ImageData {
+  if (typeof ImageData !== 'undefined' && imageData instanceof ImageData) {
+    return imageData;
+  }
+  const { width, height, data } = imageData;
+  if (typeof ImageData !== 'undefined') {
+    if (data instanceof Uint8ClampedArray && data.buffer instanceof ArrayBuffer) {
+      return new ImageData(data as Uint8ClampedArray<ArrayBuffer>, width, height);
+    }
+    const clamped = new Uint8ClampedArray(data.byteLength);
+    clamped.set(data);
+    return new ImageData(clamped, width, height);
+  }
+  return imageData as unknown as ImageData;
+}
+
+const sharedEncoderCanvasCache: JpegEncoderCanvasCache = {};
+
 /**
  * Default browser JPEG frame encoder capping longest edge to `maxDimension` (640-720px).
+ * Reuses persistent source/target canvases across frames and avoids redundant pixel copies
+ * when `imageData.data` is already a `Uint8ClampedArray`.
  */
 export async function encodeImageDataToJpeg(
   imageData: ImageDataLike,
   maxDimension = 640,
-  quality = 0.8
+  quality = 0.8,
+  canvasCache: JpegEncoderCanvasCache = sharedEncoderCanvasCache
 ): Promise<Uint8Array> {
-  const { width, height, data } = imageData;
+  const { width, height } = imageData;
   const cappedMax = Math.min(720, Math.max(160, maxDimension));
   const scale = Math.min(1, cappedMax / Math.max(width, height));
   const outW = Math.max(1, Math.round(width * scale));
@@ -234,22 +291,31 @@ export async function encodeImageDataToJpeg(
 
   // Prefer OffscreenCanvas when available (works in Workers & modern browsers)
   if (typeof OffscreenCanvas !== 'undefined') {
-    const srcCanvas = new OffscreenCanvas(width, height);
+    let srcCanvas = canvasCache.offscreenSrc;
+    if (!srcCanvas) {
+      srcCanvas = new OffscreenCanvas(width, height);
+      canvasCache.offscreenSrc = srcCanvas;
+    } else if (srcCanvas.width !== width || srcCanvas.height !== height) {
+      srcCanvas.width = width;
+      srcCanvas.height = height;
+    }
     const srcCtx = srcCanvas.getContext('2d');
     if (srcCtx) {
-      const clamped =
-        data instanceof Uint8ClampedArray ? data : new Uint8ClampedArray(data.buffer, data.byteOffset, data.byteLength);
-      const browserImg =
-        typeof ImageData !== 'undefined'
-          ? new ImageData(new Uint8ClampedArray(clamped), width, height)
-          : (imageData as unknown as ImageData);
-      srcCtx.putImageData(browserImg, 0, 0);
+      srcCtx.putImageData(toBrowserImageData(imageData), 0, 0);
 
       let targetCanvas = srcCanvas;
       if (outW !== width || outH !== height) {
-        targetCanvas = new OffscreenCanvas(outW, outH);
-        const dstCtx = targetCanvas.getContext('2d');
+        let dstCanvas = canvasCache.offscreenDst;
+        if (!dstCanvas) {
+          dstCanvas = new OffscreenCanvas(outW, outH);
+          canvasCache.offscreenDst = dstCanvas;
+        } else if (dstCanvas.width !== outW || dstCanvas.height !== outH) {
+          dstCanvas.width = outW;
+          dstCanvas.height = outH;
+        }
+        const dstCtx = dstCanvas.getContext('2d');
         dstCtx?.drawImage(srcCanvas, 0, 0, outW, outH);
+        targetCanvas = dstCanvas;
       }
 
       const blob = await targetCanvas.convertToBlob({ type: 'image/jpeg', quality });
@@ -259,22 +325,39 @@ export async function encodeImageDataToJpeg(
 
   // Fallback to HTMLCanvasElement in older Safari/WebViews
   if (typeof document !== 'undefined') {
-    const srcCanvas = document.createElement('canvas');
-    srcCanvas.width = width;
-    srcCanvas.height = height;
+    let srcCanvas = canvasCache.htmlSrc;
+    if (!srcCanvas) {
+      srcCanvas = document.createElement('canvas');
+      canvasCache.htmlSrc = srcCanvas;
+    }
+    if (srcCanvas.width !== width || srcCanvas.height !== height) {
+      srcCanvas.width = width;
+      srcCanvas.height = height;
+    }
     const srcCtx = srcCanvas.getContext('2d');
     if (srcCtx) {
-      const browserImg = srcCtx.createImageData(width, height);
-      browserImg.data.set(data);
-      srcCtx.putImageData(browserImg, 0, 0);
+      if (typeof ImageData !== 'undefined') {
+        srcCtx.putImageData(toBrowserImageData(imageData), 0, 0);
+      } else {
+        const browserImg = srcCtx.createImageData(width, height);
+        browserImg.data.set(imageData.data);
+        srcCtx.putImageData(browserImg, 0, 0);
+      }
 
       let targetCanvas = srcCanvas;
       if (outW !== width || outH !== height) {
-        targetCanvas = document.createElement('canvas');
-        targetCanvas.width = outW;
-        targetCanvas.height = outH;
-        const dstCtx = targetCanvas.getContext('2d');
+        let dstCanvas = canvasCache.htmlDst;
+        if (!dstCanvas) {
+          dstCanvas = document.createElement('canvas');
+          canvasCache.htmlDst = dstCanvas;
+        }
+        if (dstCanvas.width !== outW || dstCanvas.height !== outH) {
+          dstCanvas.width = outW;
+          dstCanvas.height = outH;
+        }
+        const dstCtx = dstCanvas.getContext('2d');
         dstCtx?.drawImage(srcCanvas, 0, 0, outW, outH);
+        targetCanvas = dstCanvas;
       }
 
       const blob = await new Promise<Blob | null>((resolve) =>
@@ -367,6 +450,7 @@ export async function requestAutoCorners(
 }
 
 interface PendingFrameRequest {
+  requestId: number;
   resolve: (obs: BoardObservation) => void;
   reject: (err: Error) => void;
   timeoutId: ReturnType<typeof setTimeout>;
@@ -374,8 +458,10 @@ interface PendingFrameRequest {
   startedAt: number;
 }
 
+const MAX_RECONNECT_BACKOFF_MS = 10_000;
+
 /**
- * Companion Python FastAPI WebSocket CV engine (`ws://localhost:8000/ws/cv`).
+ * Companion Python FastAPI WebSocket CV engine (`ws://localhost:8765/ws/cv`).
  *
  * Encodes camera frames to capped 640-720px JPEGs, streams binary frames over WebSocket,
  * selects server sub-engines (`classical_opencv`, `onnx_square_query`, `yolo_stub`),
@@ -400,7 +486,9 @@ export class RemotePythonEngine implements BoardVisionEngine {
   private readonly jpegQuality: number;
   private readonly requestTimeoutMs: number;
   private readonly autoReconnect: boolean;
+  private readonly reconnectBaseDelayMs: number;
   private readonly webSocketFactory: (url: string) => WebSocketLike;
+  private readonly canvasCache: JpegEncoderCanvasCache = {};
   private readonly frameEncoder: (
     imageData: ImageDataLike,
     maxDimension: number,
@@ -409,10 +497,15 @@ export class RemotePythonEngine implements BoardVisionEngine {
   private readonly fetchImpl: typeof fetch;
 
   private ws: WebSocketLike | null = null;
+  private connectPromise: Promise<void> | null = null;
   private connectionState: RemoteConnectionState = 'disconnected';
   private pendingQueue: PendingFrameRequest[] = [];
+  private nextRequestId = 1;
   private lastSentFen: string | null = null;
   private configDirty = true;
+  private pendingResetReference = false;
+  private reconnectAttempts = 0;
+  private nextReconnectAllowedAtMs = 0;
   private lastWarning: string | null = null;
   private lastServerAck: Record<string, unknown> | null = null;
   private lastPongAtMs: number | null = null;
@@ -432,9 +525,12 @@ export class RemotePythonEngine implements BoardVisionEngine {
     this.jpegQuality = Math.min(1, Math.max(0.3, options?.jpegQuality ?? 0.8));
     this.requestTimeoutMs = options?.requestTimeoutMs ?? 5000;
     this.autoReconnect = options?.autoReconnect ?? true;
+    this.reconnectBaseDelayMs = Math.max(0, options?.reconnectBaseDelayMs ?? 500);
     this.webSocketFactory =
       options?.webSocketFactory ?? ((url) => new WebSocket(url) as unknown as WebSocketLike);
-    this.frameEncoder = options?.frameEncoder ?? encodeImageDataToJpeg;
+    this.frameEncoder =
+      options?.frameEncoder ??
+      ((img, maxDim, quality) => encodeImageDataToJpeg(img, maxDim, quality, this.canvasCache));
     this.fetchImpl = options?.fetchImpl ?? fetch;
   }
 
@@ -513,8 +609,15 @@ export class RemotePythonEngine implements BoardVisionEngine {
   /** Ask the companion server to clear its reference frame so the next still frame becomes baseline. */
   resetReference(): void {
     if (this.isReady() && this.ws) {
-      this.ws.send(JSON.stringify({ type: 'reset_reference' }));
+      try {
+        this.ws.send(JSON.stringify({ type: 'reset_reference' }));
+        this.pendingResetReference = false;
+      } catch {
+        this.pendingResetReference = true;
+        this.configDirty = true;
+      }
     } else {
+      this.pendingResetReference = true;
       this.configDirty = true;
     }
   }
@@ -522,6 +625,7 @@ export class RemotePythonEngine implements BoardVisionEngine {
   setReferenceFrame(imageData: ImageData, fen?: string): void {
     if (fen) this.lastSentFen = fen;
     if (!this.isReady() || !this.ws) {
+      this.pendingResetReference = true;
       this.configDirty = true;
       return;
     }
@@ -529,7 +633,11 @@ export class RemotePythonEngine implements BoardVisionEngine {
     const task = prev
       .catch(() => {})
       .then(async () => {
-        if (!this.ws || this.ws.readyState !== WS_OPEN) return;
+        if (!this.ws || this.ws.readyState !== WS_OPEN) {
+          this.pendingResetReference = true;
+          this.configDirty = true;
+          return;
+        }
         if (this.configDirty) {
           this.sendConfig(false, fen);
         }
@@ -538,9 +646,14 @@ export class RemotePythonEngine implements BoardVisionEngine {
           this.maxFrameDimension,
           this.jpegQuality
         );
-        if (!this.ws || this.ws.readyState !== WS_OPEN) return;
+        if (!this.ws || this.ws.readyState !== WS_OPEN) {
+          this.pendingResetReference = true;
+          this.configDirty = true;
+          return;
+        }
         const jpegB64 = typeof encoded === 'string' ? encoded : uint8ToBase64(encoded);
         this.ws.send(JSON.stringify({ type: 'set_reference', jpeg_b64: jpegB64 }));
+        this.pendingResetReference = false;
       })
       .catch(() => {
         this.resetReference();
@@ -555,7 +668,11 @@ export class RemotePythonEngine implements BoardVisionEngine {
 
   ping(): void {
     if (this.isReady() && this.ws) {
-      this.ws.send(JSON.stringify({ type: 'ping' }));
+      try {
+        this.ws.send(JSON.stringify({ type: 'ping' }));
+      } catch {
+        // Ignore ping errors on closing socket
+      }
     }
   }
 
@@ -580,34 +697,78 @@ export class RemotePythonEngine implements BoardVisionEngine {
 
   async init(): Promise<void> {
     if (this.isReady()) return;
+    // Explicit init bypasses reconnect backoff
+    this.reconnectAttempts = 0;
+    this.nextReconnectAllowedAtMs = 0;
     await this.connectSocket();
   }
 
   dispose(): void {
     this.pendingReferencePromise = null;
+    this.connectPromise = null;
+    this.pendingResetReference = false;
+    this.reconnectAttempts = 0;
+    this.nextReconnectAllowedAtMs = 0;
     this.rejectAllPending(new Error('RemotePythonEngine disposed'));
     if (this.ws) {
-      this.ws.onopen = null;
-      this.ws.onclose = null;
-      this.ws.onerror = null;
-      this.ws.onmessage = null;
-      try {
-        this.ws.close(1000, 'Engine disposed');
-      } catch {
-        // Ignore close errors
-      }
+      this.detachAndCloseSocket(this.ws, 1000, 'Engine disposed');
       this.ws = null;
     }
+    disposeJpegCanvasCache(this.canvasCache);
     this.connectionState = 'disconnected';
+  }
+
+  private detachAndCloseSocket(ws: WebSocketLike, code?: number, reason?: string): void {
+    ws.onopen = null;
+    ws.onclose = null;
+    ws.onerror = null;
+    ws.onmessage = null;
+    try {
+      ws.close(code, reason);
+    } catch {
+      // Ignore close errors
+    }
+  }
+
+  private scheduleReconnectBackoff(): void {
+    if (this.reconnectBaseDelayMs <= 0) return;
+    const delay = Math.min(
+      MAX_RECONNECT_BACKOFF_MS,
+      this.reconnectBaseDelayMs * Math.pow(2, Math.min(this.reconnectAttempts, 5))
+    );
+    this.reconnectAttempts++;
+    this.nextReconnectAllowedAtMs = Date.now() + delay;
+  }
+
+  private resetSocketAfterDesync(reason: string): void {
+    const ws = this.ws;
+    this.ws = null;
+    this.connectPromise = null;
+    this.connectionState = 'disconnected';
+    if (ws) {
+      this.detachAndCloseSocket(ws, 1000, reason);
+    }
+    this.rejectAllPending(new Error(reason));
   }
 
   private connectSocket(): Promise<void> {
     if (this.ws && this.ws.readyState === WS_OPEN) {
       return Promise.resolve();
     }
+    if (this.connectPromise) {
+      return this.connectPromise;
+    }
+
+    const now = Date.now();
+    if (this.reconnectAttempts > 0 && now < this.nextReconnectAllowedAtMs) {
+      const remainingMs = this.nextReconnectAllowedAtMs - now;
+      return Promise.reject(
+        new Error(`Companion CV server reconnect backoff active (${remainingMs}ms remaining)`)
+      );
+    }
 
     this.connectionState = 'connecting';
-    return new Promise<void>((resolve, reject) => {
+    const promise = new Promise<void>((resolve, reject) => {
       let settled = false;
       const ws = this.webSocketFactory(this.wsUrl);
       ws.binaryType = 'arraybuffer';
@@ -616,16 +777,32 @@ export class RemotePythonEngine implements BoardVisionEngine {
       const connectTimeout = setTimeout(() => {
         if (!settled) {
           settled = true;
+          if (this.connectPromise === promise) {
+            this.connectPromise = null;
+          }
+          if (this.ws === ws) {
+            this.ws = null;
+          }
           this.connectionState = 'error';
+          this.scheduleReconnectBackoff();
+          this.detachAndCloseSocket(ws, 1000, 'Connect timeout');
           reject(new Error(`Timed out connecting to companion CV server at ${this.wsUrl}`));
         }
       }, this.requestTimeoutMs);
 
       ws.onopen = () => {
+        if (this.ws !== ws) return;
         clearTimeout(connectTimeout);
+        if (this.connectPromise === promise) {
+          this.connectPromise = null;
+        }
         this.connectionState = 'connected';
+        this.reconnectAttempts = 0;
+        this.nextReconnectAllowedAtMs = 0;
         this.configDirty = true;
-        this.sendConfig(false);
+        const shouldResetRef = this.pendingResetReference;
+        this.pendingResetReference = false;
+        this.sendConfig(shouldResetRef);
         if (!settled) {
           settled = true;
           resolve();
@@ -633,21 +810,31 @@ export class RemotePythonEngine implements BoardVisionEngine {
       };
 
       ws.onerror = () => {
+        if (this.ws !== ws) return;
         clearTimeout(connectTimeout);
         this.connectionState = 'error';
         if (!settled) {
           settled = true;
+          if (this.connectPromise === promise) {
+            this.connectPromise = null;
+          }
+          this.ws = null;
+          this.scheduleReconnectBackoff();
+          this.detachAndCloseSocket(ws);
           reject(new Error(`WebSocket error connecting to ${this.wsUrl}`));
         }
       };
 
       ws.onclose = () => {
+        if (this.ws !== ws) return;
         clearTimeout(connectTimeout);
-        if (this.ws === ws) {
-          this.ws = null;
+        this.ws = null;
+        if (this.connectPromise === promise) {
+          this.connectPromise = null;
         }
         this.connectionState = 'disconnected';
         this.rejectAllPending(new Error('WebSocket connection closed'));
+        this.scheduleReconnectBackoff();
         if (!settled) {
           settled = true;
           reject(new Error(`WebSocket closed before opening (${this.wsUrl})`));
@@ -655,20 +842,25 @@ export class RemotePythonEngine implements BoardVisionEngine {
       };
 
       ws.onmessage = (ev) => {
+        if (this.ws !== ws) return;
         this.handleMessage(ev.data);
       };
     });
+
+    this.connectPromise = promise;
+    return promise;
   }
 
   private sendConfig(resetReference: boolean, fen?: string): void {
     if (!this.ws || this.ws.readyState !== WS_OPEN) return;
+    const effectiveReset = resetReference || this.pendingResetReference;
     const payload: Record<string, unknown> = {
       type: 'config',
       engine: this.serverEngine,
       orientation: this.orientation,
       includeDebugOverlay: this.includeDebugOverlay,
       autoDetectCorners: this.autoDetectCorners,
-      resetReference,
+      resetReference: effectiveReset,
     };
     if (this.corners) {
       payload.corners = this.corners;
@@ -677,8 +869,29 @@ export class RemotePythonEngine implements BoardVisionEngine {
       payload.fen = fen ?? this.lastSentFen;
       this.lastSentFen = (fen ?? this.lastSentFen) as string;
     }
-    this.ws.send(JSON.stringify(payload));
-    this.configDirty = false;
+    try {
+      this.ws.send(JSON.stringify(payload));
+      this.configDirty = false;
+      if (effectiveReset) {
+        this.pendingResetReference = false;
+      }
+    } catch {
+      this.configDirty = true;
+      if (effectiveReset) {
+        this.pendingResetReference = true;
+      }
+    }
+  }
+
+  private takePendingRequest(requestId?: number): PendingFrameRequest | undefined {
+    if (typeof requestId === 'number' && Number.isFinite(requestId)) {
+      const idx = this.pendingQueue.findIndex((item) => item.requestId === requestId);
+      if (idx >= 0) {
+        return this.pendingQueue.splice(idx, 1)[0];
+      }
+      return undefined;
+    }
+    return this.pendingQueue.shift();
   }
 
   private handleMessage(rawData: unknown): void {
@@ -705,7 +918,21 @@ export class RemotePythonEngine implements BoardVisionEngine {
     if (parsed.type === 'error' || parsed.error) {
       const msg = parsed.error ?? parsed.detail ?? 'Companion CV server error';
       this.lastWarning = msg;
-      const req = this.pendingQueue.shift();
+
+      // Do not consume/reject an unrelated pending frame request for control-message errors
+      const scope = (parsed.scope ?? parsed.forType ?? '').toLowerCase();
+      const isControlError =
+        scope === 'config' ||
+        scope === 'set_reference' ||
+        scope === 'reset_reference' ||
+        scope === 'ping' ||
+        (parsed.requestId === undefined &&
+          /\b(config|set_reference|reset_reference|ping)\b/i.test(msg));
+      if (isControlError) {
+        return;
+      }
+
+      const req = this.takePendingRequest(parsed.requestId);
       if (req) {
         clearTimeout(req.timeoutId);
         req.reject(new Error(msg));
@@ -717,7 +944,7 @@ export class RemotePythonEngine implements BoardVisionEngine {
       this.lastWarning = parsed.warning;
     }
 
-    const req = this.pendingQueue.shift();
+    const req = this.takePendingRequest(parsed.requestId);
     if (!req) return;
     clearTimeout(req.timeoutId);
 
@@ -773,7 +1000,7 @@ export class RemotePythonEngine implements BoardVisionEngine {
       this.lastSentFen = ctx.fen;
       this.configDirty = true;
     }
-    if (ctx.captureReference || this.configDirty) {
+    if (ctx.captureReference || this.configDirty || this.pendingResetReference) {
       this.sendConfig(Boolean(ctx.captureReference), ctx.fen);
     }
 
@@ -783,33 +1010,52 @@ export class RemotePythonEngine implements BoardVisionEngine {
       throw new Error('WebSocket disconnected while encoding frame');
     }
 
-    return new Promise<BoardObservation>((resolve, reject) => {
-      const timeoutId = setTimeout(() => {
-        const idx = this.pendingQueue.findIndex((item) => item.timeoutId === timeoutId);
-        if (idx >= 0) this.pendingQueue.splice(idx, 1);
-        reject(new Error(`Companion CV server frame timed out after ${this.requestTimeoutMs}ms`));
-      }, this.requestTimeoutMs);
+    const activeWs = this.ws;
+    const requestId = this.nextRequestId++;
 
-      this.pendingQueue.push({
+    return new Promise<BoardObservation>((resolve, reject) => {
+      const entry: PendingFrameRequest = {
+        requestId,
         resolve,
         reject,
-        timeoutId,
+        timeoutId: setTimeout(() => {
+          const idx = this.pendingQueue.indexOf(entry);
+          if (idx >= 0) this.pendingQueue.splice(idx, 1);
+          const timeoutErr = new Error(
+            `Companion CV server frame timed out after ${this.requestTimeoutMs}ms`
+          );
+          reject(timeoutErr);
+          // Close the desynced socket so a late orphan server response can never shift FIFO responses
+          if (this.ws === activeWs) {
+            this.resetSocketAfterDesync('WebSocket reset after frame timeout');
+          }
+        }, this.requestTimeoutMs),
         timestamp: ctx.timestamp,
         startedAt,
-      });
+      };
 
-      if (typeof encoded === 'string') {
-        this.ws!.send(
-          JSON.stringify({
-            type: 'frame',
-            jpeg_b64: encoded,
-            timestamp: ctx.timestamp,
-            includeDebugOverlay: this.includeDebugOverlay,
-          })
-        );
-      } else {
-        // Stream compact binary JPEG frame over WebSocket per #14
-        this.ws!.send(encoded);
+      this.pendingQueue.push(entry);
+
+      try {
+        if (typeof encoded === 'string') {
+          activeWs.send(
+            JSON.stringify({
+              type: 'frame',
+              requestId,
+              jpeg_b64: encoded,
+              timestamp: ctx.timestamp,
+              includeDebugOverlay: this.includeDebugOverlay,
+            })
+          );
+        } else {
+          // Stream compact binary JPEG frame over WebSocket per #14
+          activeWs.send(encoded);
+        }
+      } catch (err) {
+        const idx = this.pendingQueue.indexOf(entry);
+        if (idx >= 0) this.pendingQueue.splice(idx, 1);
+        clearTimeout(entry.timeoutId);
+        reject(err instanceof Error ? err : new Error(String(err)));
       }
     });
   }

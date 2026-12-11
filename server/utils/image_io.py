@@ -7,7 +7,7 @@ import io
 from typing import Optional
 
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageOps
 
 try:
     import cv2  # type: ignore
@@ -17,6 +17,20 @@ except ImportError:  # pragma: no cover - fallback path tested separately
 FILES = "abcdefgh"
 RANKS = "87654321"
 
+MAX_IMAGE_BYTES = 4 * 1024 * 1024  # 4 MiB compressed payload limit
+MAX_BASE64_CHARS = 5_600_000  # ~5.6 MB (~4 MiB decoded + optional data URL prefix)
+MIN_IMAGE_DIM = 16
+MAX_IMAGE_DIM = 4096
+MAX_IMAGE_PIXELS = 16_777_216  # 16 megapixels (4096 x 4096)
+MAX_OVERLAY_EDGE = 1024
+
+# Restrict Pillow's global decompression-bomb pixel ceiling as defense-in-depth
+Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+
+
+class ImagePayloadTooLargeError(ValueError):
+    """Raised when a compressed or base64-encoded image exceeds server payload limits."""
+
 
 def strip_data_url_prefix(b64_str: str) -> str:
     """Strip an optional data:image/...;base64, prefix from a base64 string."""
@@ -25,29 +39,84 @@ def strip_data_url_prefix(b64_str: str) -> str:
     return b64_str
 
 
+def _validate_image_dimensions(width: int, height: int) -> None:
+    if (
+        width < MIN_IMAGE_DIM
+        or height < MIN_IMAGE_DIM
+        or width > MAX_IMAGE_DIM
+        or height > MAX_IMAGE_DIM
+        or (width * height) > MAX_IMAGE_PIXELS
+    ):
+        raise ValueError(
+            f"Image dimensions {width}x{height} are outside allowed bounds "
+            f"([{MIN_IMAGE_DIM}, {MAX_IMAGE_DIM}] per side, max {MAX_IMAGE_PIXELS} pixels)"
+        )
+
+
 def decode_image_bytes(data: bytes) -> np.ndarray:
     """Decode JPEG/PNG/WebP bytes into an HxWx3 uint8 RGB numpy array."""
     if not data:
         raise ValueError("Empty image payload")
+    if len(data) > MAX_IMAGE_BYTES:
+        raise ImagePayloadTooLargeError(
+            f"Image payload ({len(data)} bytes) exceeds maximum allowed size of {MAX_IMAGE_BYTES} bytes"
+        )
+
+    # Lazily inspect image header via Pillow BEFORE decoding pixels to prevent
+    # decompression bombs (including OpenCV's much larger 2^30 pixel default ceiling).
+    try:
+        with Image.open(io.BytesIO(data)) as header_img:
+            width, height = header_img.size
+    except Image.DecompressionBombError as exc:
+        raise ValueError(
+            f"Image exceeds maximum allowed pixel count ({MAX_IMAGE_PIXELS}): {exc}"
+        ) from exc
+    except Exception as exc:
+        raise ValueError(f"Unable to inspect image header: {exc}") from exc
+
+    _validate_image_dimensions(int(width), int(height))
 
     if cv2 is not None:
-        buf = np.frombuffer(data, dtype=np.uint8)
-        bgr = cv2.imdecode(buf, cv2.IMREAD_COLOR)
-        if bgr is not None and bgr.size > 0:
-            return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+        try:
+            buf = np.frombuffer(data, dtype=np.uint8)
+            bgr = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+            if bgr is not None and bgr.size > 0:
+                bh, bw = bgr.shape[:2]
+                _validate_image_dimensions(int(bw), int(bh))
+                return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+        except ValueError:
+            raise
+        except Exception:
+            # Corrupt or unsupported payload for OpenCV: fall through to Pillow
+            pass
 
     # Fallback via Pillow (also handles formats OpenCV might miss)
     try:
         with Image.open(io.BytesIO(data)) as img:
-            rgb = img.convert("RGB")
-            return np.asarray(rgb, dtype=np.uint8)
+            transposed = ImageOps.exif_transpose(img)
+            rgb = transposed.convert("RGB")
+            arr = np.asarray(rgb, dtype=np.uint8)
+            if arr.ndim != 3 or arr.shape[2] != 3:
+                raise ValueError("Decoded image is not 3-channel RGB")
+            _validate_image_dimensions(int(arr.shape[1]), int(arr.shape[0]))
+            return arr
+    except ValueError:
+        raise
     except Exception as exc:
         raise ValueError(f"Unable to decode image bytes: {exc}") from exc
 
 
 def decode_base64_image(b64_str: str) -> np.ndarray:
     """Decode a base64-encoded image string into an HxWx3 uint8 RGB array."""
+    if not b64_str:
+        raise ValueError("Empty base64 image payload")
+    if len(b64_str) > MAX_BASE64_CHARS:
+        raise ImagePayloadTooLargeError(
+            f"Base64 image payload ({len(b64_str)} chars) exceeds maximum allowed length of {MAX_BASE64_CHARS}"
+        )
     cleaned = strip_data_url_prefix(b64_str.strip())
+    if not cleaned:
+        raise ValueError("Empty base64 image payload")
     try:
         raw = base64.b64decode(cleaned, validate=False)
     except Exception as exc:
@@ -132,9 +201,15 @@ def render_corners_debug_overlay(
     corners: Optional[list[list[float]]],
     confidence: float,
 ) -> str:
-    """Render detected board corners on the raw camera frame as base64 JPEG."""
+    """Render detected board corners on the raw camera frame as base64 JPEG (<=1024px edge)."""
     h, w = frame_rgb.shape[:2]
     img = Image.fromarray(np.ascontiguousarray(frame_rgb, dtype=np.uint8)).convert("RGB")
+    max_dim = max(h, w)
+    if max_dim > MAX_OVERLAY_EDGE:
+        scale = MAX_OVERLAY_EDGE / float(max_dim)
+        w = max(1, int(round(w * scale)))
+        h = max(1, int(round(h * scale)))
+        img = img.resize((w, h), Image.Resampling.BILINEAR)
     draw = ImageDraw.Draw(img)
 
     if corners and len(corners) == 4:

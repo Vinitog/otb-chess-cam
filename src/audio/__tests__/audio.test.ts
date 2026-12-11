@@ -1105,4 +1105,55 @@ describe('AudioFeedbackManager — TTS hygiene, voice ranking, settings & captio
 
     manager.dispose();
   });
+
+  it('returns false from SoundEffects.unlockAudio when AudioContext remains suspended after resume() (L3)', async () => {
+    const audioMock = createMockAudioContext('suspended');
+    // Simulate iOS Safari refusing to resume outside a user gesture (state stays 'suspended')
+    (audioMock.ctx.resume as ReturnType<typeof vi.fn>).mockImplementationOnce(async () => {
+      // state stays 'suspended'
+    });
+
+    const sfx = new SoundEffects({ audioContextFactory: () => audioMock.ctx });
+    const unlocked = await sfx.unlockAudio();
+    expect(unlocked).toBe(false);
+    expect(sfx.isUnlocked()).toBe(false);
+    sfx.dispose();
+  });
+
+  it('cancels queued matching utterances in cancelSpeechForTypes even when activeCueType differs (L5)', () => {
+    const audioMock = createMockAudioContext('running');
+    const speechMock = createMockSpeechSynthesis();
+    const manager = new AudioFeedbackManager({
+      settings: { playerColor: 'w' },
+      soundEffects: new SoundEffects({ audioContextFactory: () => audioMock.ctx }),
+      speechSynthesis: speechMock.synth,
+      utteranceFactory: speechMock.utteranceFactory,
+    });
+
+    // Queue an initial ANNOUNCE_OPPONENT_MOVE (activeCueType = 'ANNOUNCE_OPPONENT_MOVE')
+    manager.playCue({
+      type: 'ANNOUNCE_OPPONENT_MOVE',
+      text: 'Knight from g8 to f6',
+      priority: 'high',
+      timestamp: 1000,
+      uci: 'g8f6',
+      san: 'Nf6',
+    });
+
+    // Queue a MISMATCH_WARNING behind it while ANNOUNCE_OPPONENT_MOVE is preserved active
+    manager.playCue({
+      type: 'MISMATCH_WARNING',
+      text: 'Check f6',
+      priority: 'normal',
+      timestamp: 1200,
+    });
+
+    // activeCueType is still ANNOUNCE_OPPONENT_MOVE, while MISMATCH_WARNING sits in activeUtterances queue
+    const cancelsBefore = speechMock.getCancelCount();
+    const canceled = manager.cancelSpeechForTypes(['REPEAT_OPPONENT_MOVE', 'MISMATCH_WARNING']);
+    expect(canceled).toBe(true);
+    expect(speechMock.getCancelCount()).toBe(cancelsBefore + 1);
+
+    manager.dispose();
+  });
 });

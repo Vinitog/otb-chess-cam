@@ -54,6 +54,7 @@ export class HybridVisionEngine implements BoardVisionEngine {
   private neuralInitPromise: Promise<void> | null = null;
   private neuralError: string | null = null;
   private neuralDirty = true;
+  private wasHandPresent = false;
   private lastNeuralDiffScores: Float32Array | null = null;
 
   constructor(options?: HybridVisionEngineOptions) {
@@ -104,6 +105,7 @@ export class HybridVisionEngine implements BoardVisionEngine {
     }
     this.ready = true;
     this.neuralDirty = true;
+    this.wasHandPresent = false;
     void this.startNeuralInit();
   }
 
@@ -151,6 +153,7 @@ export class HybridVisionEngine implements BoardVisionEngine {
     this.ready = false;
     this.neuralInitPromise = null;
     this.neuralDirty = true;
+    this.wasHandPresent = false;
     this.lastNeuralDiffScores = null;
     this.classical.dispose();
     await this.neural.dispose();
@@ -158,12 +161,14 @@ export class HybridVisionEngine implements BoardVisionEngine {
 
   setReferenceFrame(frame: ImageData, fen: string): void {
     this.classical.setReferenceFrame(frame, fen);
+    this.neural.clearCachedProbs();
     this.neuralDirty = true;
     this.lastNeuralDiffScores = null;
   }
 
   setReferenceFrameLike(frame: ImageDataLike, fen: string): void {
     this.classical.setReferenceFrameLike(frame, fen);
+    this.neural.clearCachedProbs();
     this.neuralDirty = true;
     this.lastNeuralDiffScores = null;
   }
@@ -175,6 +180,7 @@ export class HybridVisionEngine implements BoardVisionEngine {
   setCorners(corners: BoardCorners): void {
     this.classical.setCorners(corners);
     this.neural.setCorners(corners);
+    this.neural.clearCachedProbs();
     this.neuralDirty = true;
     this.lastNeuralDiffScores = null;
   }
@@ -186,6 +192,7 @@ export class HybridVisionEngine implements BoardVisionEngine {
   setOrientation(orientation: BoardOrientation): void {
     this.classical.setOrientation(orientation);
     this.neural.setOrientation(orientation);
+    this.neural.clearCachedProbs();
     this.neuralDirty = true;
   }
 
@@ -233,20 +240,35 @@ export class HybridVisionEngine implements BoardVisionEngine {
       this.neuralDirty = true;
     }
 
+    if (classicalObs.isHandPresent) {
+      this.wasHandPresent = true;
+    }
+
     // 2. If MobileNetV4 v5 is not ready yet (downloading/compiling/error) or hand is over board,
     //    return Classical Diff observation immediately so tracking works with zero wait.
     if (!this.neural.isReady() || classicalObs.isHandPresent) {
       return {
         ...classicalObs,
+        probs: null,
         engineId: this.id,
       };
+    }
+
+    // Sync neural's Wake-on-Motion baseline when hand clears so its internal motion gate
+    // doesn't stay desynchronized against an old pre-hand frame.
+    if (this.wasHandPresent) {
+      this.wasHandPresent = false;
+      this.neural.syncMotionBaseline(imageData, ctx.corners ?? this.getCorners());
     }
 
     // 3. Force fresh neural inference on the first still frame after hand/motion or any
     //    meaningful shift in Classical Diff's 64-square map (handles fast moves too).
     const isStill = classicalObs.motionScore <= 0.1;
     const diffShifted = this.hasDiffScoresShifted(classicalObs.diffScores);
-    if (isStill && (this.neuralDirty || diffShifted)) {
+    if (diffShifted) {
+      this.neuralDirty = true;
+    }
+    if (isStill && this.neuralDirty) {
       this.neural.forceNextInference();
     }
 
@@ -256,29 +278,36 @@ export class HybridVisionEngine implements BoardVisionEngine {
       const isHandPresent = classicalObs.isHandPresent || neuralObs.isHandPresent;
       const motionScore = Math.max(classicalObs.motionScore, neuralObs.motionScore);
       const hasProbs = Boolean(neuralObs.probs && neuralObs.probs.length === 64);
+      const isFreshNeural = hasProbs && neuralObs.isCached !== true;
 
       if (isHandPresent) {
+        this.wasHandPresent = true;
         this.neuralDirty = true;
-      } else if (isStill && hasProbs) {
+      } else if (isFreshNeural && motionScore <= 0.1) {
         this.neuralDirty = false;
         if (classicalObs.diffScores && classicalObs.diffScores.length === 64) {
           this.lastNeuralDiffScores = Float32Array.from(classicalObs.diffScores);
         }
       }
 
+      // Never fuse stale pre-move neural probs with post-move diffScores while neuralDirty is true
+      const emitProbs = !isHandPresent && !this.neuralDirty && hasProbs;
+
       return {
         timestamp: ctx.timestamp,
         isHandPresent,
         motionScore,
-        probs: isHandPresent ? null : neuralObs.probs ?? null,
+        probs: emitProbs ? neuralObs.probs ?? null : null,
         diffScores: isHandPresent ? null : classicalObs.diffScores ?? null,
         perspectiveBleedDir: classicalObs.perspectiveBleedDir ?? null,
         detectedCorners: neuralObs.detectedCorners ?? classicalObs.detectedCorners,
         confidence: isHandPresent
           ? 0
-          : hasProbs
+          : emitProbs
             ? 0.65 * neuralObs.confidence + 0.35 * classicalObs.confidence
             : classicalObs.confidence,
+        isCached: emitProbs ? Boolean(neuralObs.isCached) : undefined,
+        rawGlobalDrift: classicalObs.rawGlobalDrift,
         latencyMs: classicalObs.latencyMs + neuralObs.latencyMs,
         engineId: this.id,
       };
@@ -286,6 +315,7 @@ export class HybridVisionEngine implements BoardVisionEngine {
       // Never crash the frame loop if a transient neural inference error occurs
       return {
         ...classicalObs,
+        probs: null,
         engineId: this.id,
       };
     }

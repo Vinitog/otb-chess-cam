@@ -20,6 +20,7 @@ import {
   DEFAULT_BOARD_CORNERS,
   STILLNESS_THUMB_HEIGHT,
   STILLNESS_THUMB_WIDTH,
+  alignQuadRotationForInterpolation,
   buildZoomPresets,
   checkCameraPermissionGranted,
   clampNormalized,
@@ -608,11 +609,12 @@ export function CameraAlignCard({
     }
 
     setLockStage('springing');
+    const startQuad = alignQuadRotationForInterpolation(VIEWFINDER_QUAD, targetCorners);
     const startTs = performance.now();
 
     const step = (now: number) => {
       const progress = Math.min(1, (now - startTs) / LOCK_SPRING_MS);
-      const currentQuad = interpolateCorners(VIEWFINDER_QUAD, targetCorners, progress);
+      const currentQuad = interpolateCorners(startQuad, targetCorners, progress);
       paintOverlayGrid(currentQuad, {
         accentColor: LOCK_EMERALD,
         glowIntensity: 0.35 + 0.65 * progress,

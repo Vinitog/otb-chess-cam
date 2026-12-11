@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { getApp, getApps, initializeApp } from 'firebase-admin/app';
+import { getAppCheck } from 'firebase-admin/app-check';
 import { onRequest } from 'firebase-functions/v2/https';
 import { defineSecret } from 'firebase-functions/params';
 import * as logger from 'firebase-functions/logger';
@@ -21,7 +23,9 @@ import {
   computeShadowComparison,
   DEFAULT_OPENROUTER_MODEL,
   DEFAULT_SHADOW_MODEL,
+  extractAllowedUcis,
   normalizeModelResponse,
+  parseStrictFiniteNumber,
   SlidingWindowRateLimiter,
   validateVisionRequest,
   type NormalizedVisionResult,
@@ -34,37 +38,74 @@ const debugReadToken = defineSecret('DEBUG_READ_TOKEN');
 
 const OPENROUTER_CHAT_URL = 'https://openrouter.ai/api/v1/chat/completions';
 const UPSTREAM_TIMEOUT_MS = 40_000;
+const REQUEST_DEADLINE_MS = 48_000;
+const SHADOW_TIMEOUT_MS = 32_000;
+const SHADOW_GRACE_MS = 2_500;
+const MIN_RETRY_BUDGET_MS = 10_000;
+const MAX_REQUEST_BYTES = 2_500_000;
+const DEBUG_REQUEST_DEADLINE_MS = 15_000;
 
 const rateLimiter = new SlidingWindowRateLimiter(20, 120);
 const debugRateLimiter = new SlidingWindowRateLimiter(30, 180);
 const debugAuthFailLimiter = new SlidingWindowRateLimiter(5, 20);
 
-function isAllowedOrigin(origin: string | undefined): boolean {
-  if (!origin) return true;
+export interface IsAllowedOriginOptions {
+  isEmulator?: boolean;
+  hasAuthenticatedToken?: boolean;
+}
+
+export function isAllowedOrigin(
+  origin: string | undefined,
+  options?: IsAllowedOriginOptions
+): boolean {
+  const isEmulator = options?.isEmulator ?? process.env.FUNCTIONS_EMULATOR === 'true';
+  if (!origin) {
+    return Boolean(isEmulator || options?.hasAuthenticatedToken);
+  }
   try {
     const url = new URL(origin);
+    if (url.origin !== origin) return false;
     const host = url.hostname.toLowerCase();
-    if (host === 'localhost' || host === '127.0.0.1') return true;
-    if (host === 'otb-chess-cam.web.app' || host === 'otb-chess-cam.firebaseapp.com') return true;
-    if (/^otb-chess-cam--[a-z0-9-]+\.web\.app$/.test(host)) return true;
+    if (host === 'localhost' || host === '127.0.0.1') {
+      return isEmulator && (url.protocol === 'http:' || url.protocol === 'https:');
+    }
+    if (url.protocol !== 'https:') {
+      return false;
+    }
+    if (host === 'otb-chess-cam.web.app' || host === 'otb-chess-cam.firebaseapp.com') {
+      return true;
+    }
+    if (/^otb-chess-cam--[a-z0-9-]+\.web\.app$/.test(host)) {
+      return true;
+    }
     return false;
   } catch {
     return false;
   }
 }
 
-function extractClientIp(
+/**
+ * Extract the trusted client IP behind Cloud Run / GFE / Firebase Hosting.
+ * Never trusts the attacker-spoofable leftmost X-Forwarded-For entry; takes the
+ * rightmost proxy-appended entry, falling back to Express req.ip.
+ */
+export function extractClientIp(
   headers: Record<string, string | string[] | undefined>,
   fallbackIp?: string
 ): string {
   const xff = headers['x-forwarded-for'];
-  if (typeof xff === 'string' && xff.trim()) {
-    return xff.split(',')[0].trim();
+  const rawValues = Array.isArray(xff) ? xff : typeof xff === 'string' ? [xff] : [];
+  const hops = rawValues
+    .flatMap((entry) => entry.split(','))
+    .map((part) => part.trim())
+    .filter(Boolean);
+  if (hops.length > 0) {
+    return hops[hops.length - 1];
   }
-  if (Array.isArray(xff) && xff[0]) {
-    return xff[0].split(',')[0].trim();
+  if (typeof fallbackIp === 'string' && fallbackIp.trim()) {
+    return fallbackIp.trim();
   }
-  return fallbackIp || 'unknown';
+  return 'unknown';
 }
 
 function inferModeFromPath(path: string, bodyMode?: unknown): unknown {
@@ -76,6 +117,18 @@ function inferModeFromPath(path: string, bodyMode?: unknown): unknown {
   return 'calibrate';
 }
 
+async function defaultVerifyAppCheckToken(token: string): Promise<boolean> {
+  const clean = token.trim();
+  if (!clean) return false;
+  try {
+    const app = getApps().length > 0 ? getApp() : initializeApp();
+    await getAppCheck(app).verifyToken(clean);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 interface OpenRouterCallParams {
   requestId: string;
   apiKey: string;
@@ -85,7 +138,12 @@ interface OpenRouterCallParams {
   imageDataUrl: string;
   fallbackOrientation: 'white' | 'black';
   reasoningEffort: 'minimal' | 'low' | 'medium';
+  allowedUcis?: ReadonlySet<string>;
   timeoutMs?: number;
+  deadlineMs?: number;
+  parentSignal?: AbortSignal;
+  fetchImpl?: typeof fetch;
+  shouldSkipRetry?: () => boolean;
 }
 
 interface OpenRouterCallOutput {
@@ -97,6 +155,7 @@ interface OpenRouterCallOutput {
 
 class UpstreamHttpError extends Error {
   readonly status: number;
+  readonly publicMessage: string;
   readonly finishReason: string | null;
   readonly nativeFinishReason: string | null;
   readonly usage: VisionUsageMetrics | null;
@@ -106,6 +165,7 @@ class UpstreamHttpError extends Error {
   constructor(
     status: number,
     message: string,
+    publicMessage: string,
     meta?: {
       finishReason?: string | null;
       nativeFinishReason?: string | null;
@@ -116,6 +176,7 @@ class UpstreamHttpError extends Error {
   ) {
     super(message);
     this.status = status;
+    this.publicMessage = publicMessage;
     this.finishReason = meta?.finishReason ?? null;
     this.nativeFinishReason = meta?.nativeFinishReason ?? null;
     this.usage = meta?.usage ?? null;
@@ -124,28 +185,76 @@ class UpstreamHttpError extends Error {
   }
 }
 
-function parseUsage(rawUsage: unknown): VisionUsageMetrics | null {
-  if (!rawUsage || typeof rawUsage !== 'object') return null;
+export function parseUsage(rawUsage: unknown): VisionUsageMetrics | null {
+  if (!rawUsage || typeof rawUsage !== 'object' || Array.isArray(rawUsage)) return null;
   const u = rawUsage as Record<string, unknown>;
-  const promptTokens = Number(u.prompt_tokens) || 0;
-  const completionTokens = Number(u.completion_tokens) || 0;
-  const totalTokens = Number(u.total_tokens) || promptTokens + completionTokens;
-  const rawCost = Number(u.cost);
+  const rawPrompt = parseStrictFiniteNumber(u.prompt_tokens);
+  const rawCompletion = parseStrictFiniteNumber(u.completion_tokens);
+  const rawTotal = parseStrictFiniteNumber(u.total_tokens);
+  const rawCost = parseStrictFiniteNumber(u.cost);
+
+  if (rawPrompt === null && rawCompletion === null && rawTotal === null && rawCost === null) {
+    return null;
+  }
+
+  const promptTokens = rawPrompt !== null && rawPrompt >= 0 ? Math.round(rawPrompt) : 0;
+  const completionTokens =
+    rawCompletion !== null && rawCompletion >= 0 ? Math.round(rawCompletion) : 0;
+  const totalTokens =
+    rawTotal !== null && rawTotal >= 0 ? Math.round(rawTotal) : promptTokens + completionTokens;
+
   return {
     promptTokens,
     completionTokens,
     totalTokens,
-    costUsd: Number.isFinite(rawCost) && rawCost >= 0 ? rawCost : null,
+    costUsd: rawCost !== null && rawCost >= 0 ? rawCost : null,
+  };
+}
+
+export function mergeUsageMetrics(
+  a: VisionUsageMetrics | null | undefined,
+  b: VisionUsageMetrics | null | undefined
+): VisionUsageMetrics | null {
+  if (!a) return b ?? null;
+  if (!b) return a;
+  const costUsd =
+    a.costUsd !== null || b.costUsd !== null
+      ? Number(((a.costUsd ?? 0) + (b.costUsd ?? 0)).toFixed(8))
+      : null;
+  return {
+    promptTokens: a.promptTokens + b.promptTokens,
+    completionTokens: a.completionTokens + b.completionTokens,
+    totalTokens: a.totalTokens + b.totalTokens,
+    costUsd,
   };
 }
 
 async function callOpenRouterOnce(params: OpenRouterCallParams): Promise<OpenRouterCallOutput> {
   const startMs = Date.now();
+  const remainingBudget =
+    params.deadlineMs !== undefined ? params.deadlineMs - startMs : UPSTREAM_TIMEOUT_MS;
+  if (remainingBudget <= 100 || params.parentSignal?.aborted) {
+    throw new UpstreamHttpError(
+      504,
+      `Vision request (${params.model}) exceeded per-request deadline before upstream call.`,
+      'Vision request timed out.'
+    );
+  }
+
+  const effectiveTimeoutMs = Math.max(
+    1,
+    Math.min(params.timeoutMs ?? UPSTREAM_TIMEOUT_MS, remainingBudget)
+  );
+  const fetchFn = params.fetchImpl ?? fetch;
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), params.timeoutMs ?? UPSTREAM_TIMEOUT_MS);
+  const onParentAbort = () => controller.abort(params.parentSignal?.reason);
+  if (params.parentSignal) {
+    params.parentSignal.addEventListener('abort', onParentAbort, { once: true });
+  }
+  const timeoutId = setTimeout(() => controller.abort(), effectiveTimeoutMs);
 
   try {
-    const upstreamResp = await fetch(OPENROUTER_CHAT_URL, {
+    const upstreamResp = await fetchFn(OPENROUTER_CHAT_URL, {
       method: 'POST',
       signal: controller.signal,
       headers: {
@@ -180,9 +289,14 @@ async function callOpenRouterOnce(params: OpenRouterCallParams): Promise<OpenRou
     if (!upstreamResp.ok) {
       const errText = await upstreamResp.text().catch(() => '');
       const status = upstreamResp.status === 429 ? 429 : 502;
+      const publicMsg =
+        status === 429
+          ? 'Vision provider rate limit exceeded. Please try again shortly.'
+          : 'Vision provider returned an upstream error.';
       throw new UpstreamHttpError(
         status,
-        `OpenRouter upstream error (${upstreamResp.status}): ${errText.slice(0, 260) || upstreamResp.statusText}`
+        `OpenRouter upstream error (${upstreamResp.status}): ${errText.slice(0, 260) || upstreamResp.statusText}`,
+        publicMsg
       );
     }
 
@@ -203,9 +317,12 @@ async function callOpenRouterOnce(params: OpenRouterCallParams): Promise<OpenRou
     const usage = parseUsage(data.usage);
 
     if (data.error?.message) {
-      throw new UpstreamHttpError(502, `OpenRouter (${params.model}): ${data.error.message}`, {
-        usage,
-      });
+      throw new UpstreamHttpError(
+        502,
+        `OpenRouter (${params.model}): ${data.error.message}`,
+        'Vision provider returned an error.',
+        { usage }
+      );
     }
 
     const choice = data.choices?.[0];
@@ -226,6 +343,7 @@ async function callOpenRouterOnce(params: OpenRouterCallParams): Promise<OpenRou
       throw new UpstreamHttpError(
         502,
         `OpenRouter (${params.model}) returned an empty response (finish_reason=${finishReason ?? 'unknown'}).`,
+        'Vision model returned an empty response.',
         {
           finishReason,
           nativeFinishReason,
@@ -243,6 +361,7 @@ async function callOpenRouterOnce(params: OpenRouterCallParams): Promise<OpenRou
         latencyMs: Date.now() - startMs,
         fallbackOrientation: params.fallbackOrientation,
         usage,
+        allowedUcis: params.allowedUcis,
       });
       return {
         result,
@@ -253,9 +372,10 @@ async function callOpenRouterOnce(params: OpenRouterCallParams): Promise<OpenRou
     } catch (parseErr) {
       throw new UpstreamHttpError(
         502,
-        `Model (${params.model}) returned unparseable JSON: ${
+        `Model (${params.model}) returned invalid/unparseable JSON: ${
           parseErr instanceof Error ? parseErr.message : 'parse error'
         }`,
+        'Vision model returned an invalid response.',
         {
           finishReason,
           nativeFinishReason,
@@ -269,14 +389,22 @@ async function callOpenRouterOnce(params: OpenRouterCallParams): Promise<OpenRou
     if (err instanceof UpstreamHttpError) throw err;
     const isAbort = err instanceof Error && err.name === 'AbortError';
     if (isAbort) {
-      throw new UpstreamHttpError(504, `Vision request (${params.model}) timed out.`);
+      throw new UpstreamHttpError(
+        504,
+        `Vision request (${params.model}) timed out.`,
+        'Vision request timed out.'
+      );
     }
     throw new UpstreamHttpError(
       502,
-      err instanceof Error ? err.message : 'Unexpected vision proxy error.'
+      err instanceof Error ? err.message : 'Unexpected vision proxy error.',
+      'Vision service encountered an unexpected error.'
     );
   } finally {
     clearTimeout(timeoutId);
+    if (params.parentSignal) {
+      params.parentSignal.removeEventListener('abort', onParentAbort);
+    }
   }
 }
 
@@ -285,12 +413,25 @@ async function callOpenRouterWithRetry(params: OpenRouterCallParams): Promise<Op
     return await callOpenRouterOnce(params);
   } catch (err) {
     // Retry once with minimal reasoning if the first attempt returned empty / truncated output
-    const shouldRetry =
+    const isRetryableError =
       err instanceof UpstreamHttpError &&
       err.status === 502 &&
       (err.finishReason === 'length' || err.message.includes('empty response'));
 
-    if (!shouldRetry) {
+    const remainingMs =
+      params.deadlineMs !== undefined ? params.deadlineMs - Date.now() : UPSTREAM_TIMEOUT_MS;
+
+    // Skip retry if error is non-retryable, parameters would be identical (minimal reasoning / calibrate),
+    // remaining deadline budget < 10s, or parallel shadow already succeeded.
+    const wouldUseIdenticalParams = params.reasoningEffort === 'minimal';
+    const shadowAlreadyReady = Boolean(params.shouldSkipRetry?.());
+
+    if (
+      !isRetryableError ||
+      wouldUseIdenticalParams ||
+      remainingMs < MIN_RETRY_BUDGET_MS ||
+      shadowAlreadyReady
+    ) {
       throw err;
     }
 
@@ -302,39 +443,115 @@ async function callOpenRouterWithRetry(params: OpenRouterCallParams): Promise<Op
       finishReason: err.finishReason,
       usage: err.usage,
       hasReasoning: err.hasReasoning,
+      remainingMs,
     });
 
-    return callOpenRouterOnce({
-      ...params,
-      reasoningEffort: 'minimal',
-      timeoutMs: Math.min(25_000, params.timeoutMs ?? UPSTREAM_TIMEOUT_MS),
-    });
+    try {
+      const retryOutput = await callOpenRouterOnce({
+        ...params,
+        reasoningEffort: 'minimal',
+        timeoutMs: Math.min(25_000, remainingMs),
+      });
+      retryOutput.result.usage = mergeUsageMetrics(err.usage, retryOutput.result.usage);
+      return retryOutput;
+    } catch (retryErr) {
+      if (retryErr instanceof UpstreamHttpError) {
+        throw new UpstreamHttpError(retryErr.status, retryErr.message, retryErr.publicMessage, {
+          finishReason: retryErr.finishReason,
+          nativeFinishReason: retryErr.nativeFinishReason,
+          usage: mergeUsageMetrics(err.usage, retryErr.usage),
+          rawContentPreview: retryErr.rawContentPreview,
+          hasReasoning: retryErr.hasReasoning,
+        });
+      }
+      throw retryErr;
+    }
   }
 }
 
-export const visionProxy = onRequest(
-  {
-    region: 'us-central1',
-    memory: '256MiB',
-    timeoutSeconds: 55,
-    maxInstances: 5,
-    secrets: [openRouterApiKey],
-  },
-  async (req, res) => {
-    const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+interface ShadowRunOutcome {
+  shadow: VisionShadowResult;
+  fullResult: NormalizedVisionResult | null;
+  finishReason: string | null;
+  rawContent: string | null;
+}
 
-    if (!isAllowedOrigin(origin)) {
-      res.status(403).json({ ok: false, error: 'Origin not allowed.' });
-      return;
-    }
+async function raceWithGraceWindow<T>(promise: Promise<T>, graceMs: number): Promise<T | null> {
+  if (graceMs <= 0) return null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), Math.max(1, Math.floor(graceMs)));
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export interface VisionProxyHandlerDeps {
+  verifyAppCheckToken?: (token: string) => Promise<boolean>;
+  fetchImpl?: typeof fetch;
+  saveDebugCaptureImpl?: typeof saveDebugCapture;
+  rateLimiterImpl?: SlidingWindowRateLimiter;
+  getOpenRouterApiKey?: () => string;
+  getDebugReadToken?: () => string;
+  requestDeadlineMs?: number;
+  shadowGraceMs?: number;
+}
+
+type ProxyRequest = {
+  method: string;
+  path?: string;
+  headers: Record<string, string | string[] | undefined>;
+  ip?: string;
+  body?: unknown;
+  rawBody?: Buffer;
+};
+
+type ProxyResponse = {
+  set: (key: string, value: string) => unknown;
+  status: (code: number) => ProxyResponse;
+  json: (payload: unknown) => unknown;
+  send: (payload: unknown) => unknown;
+};
+
+export function createVisionProxyHandler(deps: VisionProxyHandlerDeps = {}) {
+  const verifyAppCheck = deps.verifyAppCheckToken ?? defaultVerifyAppCheckToken;
+  const fetchImpl = deps.fetchImpl ?? fetch;
+  const saveDebugCaptureImpl = deps.saveDebugCaptureImpl ?? saveDebugCapture;
+  const activeRateLimiter = deps.rateLimiterImpl ?? rateLimiter;
+  const getApiKey =
+    deps.getOpenRouterApiKey ??
+    (() => (openRouterApiKey.value() || process.env.OPENROUTER_API_KEY || '').trim());
+  const getDebugToken =
+    deps.getDebugReadToken ??
+    (() => (debugReadToken.value() || process.env.DEBUG_READ_TOKEN || '').trim());
+  const requestDeadlineBudgetMs = deps.requestDeadlineMs ?? REQUEST_DEADLINE_MS;
+  const shadowGraceMs = deps.shadowGraceMs ?? SHADOW_GRACE_MS;
+
+  return async (req: ProxyRequest, res: ProxyResponse): Promise<void> => {
+    const isEmulator = process.env.FUNCTIONS_EMULATOR === 'true';
+    const rawOrigin = req.headers.origin;
+    const origin =
+      typeof rawOrigin === 'string' && rawOrigin.trim() ? rawOrigin.trim() : undefined;
+
+    res.set('Cache-Control', 'no-store');
+    res.set('X-Content-Type-Options', 'nosniff');
+    res.set('Referrer-Policy', 'no-referrer');
+    res.set('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.set('Access-Control-Allow-Headers', 'Content-Type, X-Firebase-AppCheck');
 
     if (origin) {
+      if (!isAllowedOrigin(origin, { isEmulator })) {
+        res.status(403).json({ ok: false, error: 'Origin not allowed.' });
+        return;
+      }
       res.set('Access-Control-Allow-Origin', origin);
       res.set('Vary', 'Origin');
     }
-    res.set('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-    res.set('Access-Control-Allow-Headers', 'Content-Type');
-    res.set('Cache-Control', 'no-store');
 
     if (req.method === 'OPTIONS') {
       res.status(204).send('');
@@ -342,7 +559,7 @@ export const visionProxy = onRequest(
     }
 
     const reqPath = (req.path || '/').replace(/\/+$/, '');
-    const apiKey = (openRouterApiKey.value() || process.env.OPENROUTER_API_KEY || '').trim();
+    const apiKey = getApiKey();
     const defaultModel = (process.env.OPENROUTER_MODEL || DEFAULT_OPENROUTER_MODEL).trim();
 
     if (
@@ -367,17 +584,21 @@ export const visionProxy = onRequest(
       return;
     }
 
-    if (!apiKey) {
-      res.status(503).json({
-        ok: false,
-        error:
-          'OpenRouter API key is not configured on the server (set OPENROUTER_API_KEY secret).',
-      });
+    // Reject oversized payloads before inspecting req.body
+    const clHeader = req.headers['content-length'];
+    const clStr = Array.isArray(clHeader) ? clHeader[0] : clHeader;
+    const parsedContentLength = clStr ? Number(clStr) : 0;
+    const rawBodyLength = Buffer.isBuffer(req.rawBody) ? req.rawBody.length : 0;
+    if (
+      (Number.isFinite(parsedContentLength) && parsedContentLength > MAX_REQUEST_BYTES) ||
+      rawBodyLength > MAX_REQUEST_BYTES
+    ) {
+      res.status(413).json({ ok: false, error: 'Request payload too large.' });
       return;
     }
 
     const clientIp = extractClientIp(req.headers, req.ip);
-    const rate = rateLimiter.checkAndConsume(clientIp);
+    const rate = activeRateLimiter.checkAndConsume(clientIp);
     if (!rate.allowed) {
       if (rate.retryAfterSec) {
         res.set('Retry-After', String(rate.retryAfterSec));
@@ -389,15 +610,76 @@ export const visionProxy = onRequest(
       return;
     }
 
-    const rawBody =
-      req.body && typeof req.body === 'object'
-        ? {
-            ...(req.body as Record<string, unknown>),
-            mode: inferModeFromPath(reqPath, (req.body as Record<string, unknown>).mode),
-          }
-        : req.body;
+    // Check optional authorized debug token (bypasses App Check & unlocks model/shadow overrides)
+    const expectedDebugToken = getDebugToken();
+    const providedDebugToken = extractDebugToken(req.headers);
+    const hasValidDebugToken =
+      Boolean(expectedDebugToken && providedDebugToken) &&
+      isValidBearerSecret(expectedDebugToken, providedDebugToken!);
 
-    const validated = validateVisionRequest(rawBody, defaultModel);
+    // Verify Firebase App Check token when enforced (or when missing Origin in production)
+    const appCheckEnforced =
+      !isEmulator && process.env.VISION_ENFORCE_APP_CHECK !== 'false';
+    const rawAppCheck = req.headers['x-firebase-appcheck'];
+    const appCheckToken =
+      (Array.isArray(rawAppCheck) ? rawAppCheck[0] : rawAppCheck)?.trim() || '';
+
+    let hasValidAppCheck = false;
+    if (!hasValidDebugToken && appCheckToken && (appCheckEnforced || (!origin && !isEmulator))) {
+      hasValidAppCheck = await verifyAppCheck(appCheckToken);
+    }
+
+    if (appCheckEnforced && !hasValidDebugToken && !hasValidAppCheck) {
+      res.status(401).json({ ok: false, error: 'Missing or invalid App Check token.' });
+      return;
+    }
+
+    if (
+      !origin &&
+      !isAllowedOrigin(undefined, {
+        isEmulator,
+        hasAuthenticatedToken: hasValidDebugToken || hasValidAppCheck,
+      })
+    ) {
+      res.status(403).json({ ok: false, error: 'Origin not allowed.' });
+      return;
+    }
+
+    if (!apiKey) {
+      res.status(503).json({
+        ok: false,
+        error: 'Vision service is not configured.',
+      });
+      return;
+    }
+
+    // Read only explicit known fields (avoid cloning arbitrary untrusted req.body properties)
+    const bodyObj =
+      req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+        ? (req.body as Record<string, unknown>)
+        : null;
+    const explicitBody = bodyObj
+      ? {
+          mode: inferModeFromPath(reqPath, bodyObj.mode),
+          imageBase64: bodyObj.imageBase64,
+          imageDataUrl: bodyObj.imageDataUrl,
+          model: bodyObj.model,
+          shadowModel: bodyObj.shadowModel,
+          expectedFen: bodyObj.expectedFen,
+          expectedOrientation: bodyObj.expectedOrientation,
+          hintCorners: bodyObj.hintCorners,
+          legalMoves: bodyObj.legalMoves,
+          pendingOpponentMove: bodyObj.pendingOpponentMove,
+          changedSquaresHint: bodyObj.changedSquaresHint,
+          hasBeforeAfterSplit: bodyObj.hasBeforeAfterSplit,
+          hasGridOverlay: bodyObj.hasGridOverlay,
+        }
+      : req.body;
+
+    const allowModelOverride =
+      hasValidDebugToken || process.env.VISION_ALLOW_CLIENT_MODEL_OVERRIDE === 'true';
+
+    const validated = validateVisionRequest(explicitBody, defaultModel, { allowModelOverride });
     if (!validated.ok) {
       res.status(validated.status).json({ ok: false, error: validated.error });
       return;
@@ -405,6 +687,7 @@ export const visionProxy = onRequest(
 
     const requestId = randomUUID().slice(0, 12);
     const payload = validated.value;
+    const allowedUcis = extractAllowedUcis(payload.legalMoves, payload.pendingOpponentMove);
     const userPrompt = buildUserPrompt({
       mode: payload.mode,
       expectedFen: payload.expectedFen,
@@ -426,28 +709,16 @@ export const visionProxy = onRequest(
           ? 'low'
           : 'medium';
 
-    const primaryPromise = callOpenRouterWithRetry({
-      requestId,
-      apiKey,
-      model: payload.model,
-      mode: payload.mode,
-      userPrompt,
-      imageDataUrl: payload.imageDataUrl,
-      fallbackOrientation,
-      reasoningEffort,
-    });
+    const deadlineMs = Date.now() + requestDeadlineBudgetMs;
+    const remainingMs = () => Math.max(0, deadlineMs - Date.now());
 
-    interface ShadowRunOutcome {
-      shadow: VisionShadowResult;
-      fullResult: NormalizedVisionResult | null;
-      finishReason: string | null;
-      rawContent: string | null;
-    }
-
+    let shadowSucceeded = false;
+    let shadowAbortController: AbortController | null = null;
     let shadowPromise: Promise<ShadowRunOutcome> | null = null;
     if (payload.shadowModel) {
       const shadowModel = payload.shadowModel;
       const shadowStart = Date.now();
+      shadowAbortController = new AbortController();
       shadowPromise = callOpenRouterOnce({
         requestId,
         apiKey,
@@ -457,25 +728,32 @@ export const visionProxy = onRequest(
         imageDataUrl: payload.imageDataUrl,
         fallbackOrientation,
         reasoningEffort,
-        timeoutMs: 32_000,
+        allowedUcis,
+        timeoutMs: SHADOW_TIMEOUT_MS,
+        deadlineMs,
+        parentSignal: shadowAbortController.signal,
+        fetchImpl,
       })
-        .then((out): ShadowRunOutcome => ({
-          fullResult: out.result,
-          finishReason: out.finishReason,
-          rawContent: out.rawContent,
-          shadow: {
-            ok: true,
-            model: shadowModel,
-            latencyMs: out.result.latencyMs,
-            boardVisible: out.result.boardVisible,
-            handPresent: out.result.handPresent,
-            orientation: out.result.orientation,
-            corners: out.result.corners,
-            fenPlacement: out.result.fenPlacement,
-            confidence: out.result.confidence,
-            usage: out.result.usage ?? null,
-          },
-        }))
+        .then((out): ShadowRunOutcome => {
+          shadowSucceeded = true;
+          return {
+            fullResult: out.result,
+            finishReason: out.finishReason,
+            rawContent: out.rawContent,
+            shadow: {
+              ok: true,
+              model: shadowModel,
+              latencyMs: out.result.latencyMs,
+              boardVisible: out.result.boardVisible,
+              handPresent: out.result.handPresent,
+              orientation: out.result.orientation,
+              corners: out.result.corners,
+              fenPlacement: out.result.fenPlacement,
+              confidence: out.result.confidence,
+              usage: out.result.usage ?? null,
+            },
+          };
+        })
         .catch((err): ShadowRunOutcome => ({
           fullResult: null,
           finishReason: err instanceof UpstreamHttpError ? err.finishReason : null,
@@ -496,16 +774,35 @@ export const visionProxy = onRequest(
         }));
     }
 
-    const [primarySettled, shadowOutcome] = await Promise.all([
-      primaryPromise.then(
-        (value) => ({ ok: true as const, value }),
-        (error) => ({ ok: false as const, error })
-      ),
-      shadowPromise ?? Promise.resolve(null),
-    ]);
+    const primarySettled = await callOpenRouterWithRetry({
+      requestId,
+      apiKey,
+      model: payload.model,
+      mode: payload.mode,
+      userPrompt,
+      imageDataUrl: payload.imageDataUrl,
+      fallbackOrientation,
+      reasoningEffort,
+      allowedUcis,
+      deadlineMs,
+      fetchImpl,
+      shouldSkipRetry: () => shadowSucceeded,
+    }).then(
+      (value) => ({ ok: true as const, value }),
+      (error) => ({ ok: false as const, error })
+    );
 
     if (primarySettled.ok) {
       const { result: primary, finishReason, nativeFinishReason, rawContent } = primarySettled.value;
+
+      // Never let an optional shadow run block a successful primary response past the grace window
+      const shadowOutcome = shadowPromise
+        ? await raceWithGraceWindow(shadowPromise, Math.min(shadowGraceMs, remainingMs()))
+        : null;
+
+      if (!shadowOutcome && shadowAbortController) {
+        shadowAbortController.abort();
+      }
 
       if (shadowOutcome) {
         const comparison = computeShadowComparison(primary, shadowOutcome.shadow);
@@ -552,7 +849,7 @@ export const visionProxy = onRequest(
         shadowComparison: primary.shadowComparison ?? null,
       };
 
-      const debugUri = await saveDebugCapture({
+      const debugUri = await saveDebugCaptureImpl({
         requestId,
         imageDataUrl: payload.imageDataUrl,
         metadata: logRecord,
@@ -567,17 +864,29 @@ export const visionProxy = onRequest(
       return;
     }
 
-    // Primary failed — log full diagnostic details
+    // Primary failed — await shadow (within remaining request deadline) BEFORE finalizing debug capture
+    const shadowOutcome = shadowPromise
+      ? await raceWithGraceWindow(shadowPromise, remainingMs())
+      : null;
+
+    if (!shadowOutcome && shadowAbortController) {
+      shadowAbortController.abort();
+    }
+
     const err = primarySettled.error;
     const status = err instanceof UpstreamHttpError ? err.status : 502;
-    const msg = err instanceof Error ? err.message : 'Unexpected vision proxy error.';
+    const internalMsg = err instanceof Error ? err.message : 'Unexpected vision proxy error.';
+    const publicMsg =
+      err instanceof UpstreamHttpError
+        ? err.publicMessage
+        : 'Vision service encountered an unexpected error.';
 
-    const errorRecord = {
+    const primaryErrorDiagnostics = {
       requestId,
       mode: payload.mode,
       model: payload.model,
       status,
-      error: msg,
+      error: internalMsg,
       expectedFen: payload.expectedFen ?? null,
       pendingOpponentMove: payload.pendingOpponentMove ?? null,
       changedSquaresHint: payload.changedSquaresHint ?? null,
@@ -599,25 +908,15 @@ export const visionProxy = onRequest(
         : null,
     };
 
-    const errorDebugUri = await saveDebugCapture({
-      requestId,
-      imageDataUrl: payload.imageDataUrl,
-      metadata: errorRecord,
-    });
-
-    logger.error('vision_proxy_error', {
-      ...errorRecord,
-      debugCaptureUri: errorDebugUri,
-    });
-
-    // If parallel shadow model succeeded, gracefully promote it instead of failing the user!
+    // Decide final outcome BEFORE calling saveDebugCapture once so result.json matches the HTTP response
     if (shadowOutcome?.fullResult) {
       const promoted: NormalizedVisionResult = {
         ...shadowOutcome.fullResult,
         fallbackUsed: true,
         fallbackFromModel: payload.model,
       };
-      logger.info('vision_proxy_response', {
+
+      const promotedRecord = {
         requestId,
         mode: payload.mode,
         model: promoted.model,
@@ -625,21 +924,84 @@ export const visionProxy = onRequest(
         finishReason: shadowOutcome.finishReason,
         fallbackUsed: true,
         fallbackFromModel: payload.model,
+        expectedFen: payload.expectedFen ?? null,
+        expectedOrientation: payload.expectedOrientation ?? null,
+        pendingOpponentMove: payload.pendingOpponentMove ?? null,
+        changedSquaresHint: payload.changedSquaresHint ?? null,
+        hasBeforeAfterSplit: payload.hasBeforeAfterSplit ?? false,
+        hasGridOverlay: payload.hasGridOverlay ?? false,
+        legalMovesCount: payload.legalMoves?.length ?? 0,
         boardVisible: promoted.boardVisible,
         handPresent: promoted.handPresent,
         orientation: promoted.orientation,
         corners: promoted.corners,
         fenPlacement: promoted.fenPlacement,
+        matchesExpected: promoted.matchesExpected,
+        discrepancies: promoted.discrepancies,
+        suggestedHint: promoted.suggestedHint,
+        verdict: promoted.verdict ?? null,
+        detectedUci: promoted.detectedUci ?? null,
         confidence: promoted.confidence,
+        issues: promoted.issues,
         usage: promoted.usage ?? null,
         rawContent: shadowOutcome.rawContent?.slice(0, 1200) ?? null,
+        primaryError: {
+          model: payload.model,
+          status,
+          error: internalMsg,
+          finishReason: primaryErrorDiagnostics.finishReason,
+          nativeFinishReason: primaryErrorDiagnostics.nativeFinishReason,
+          usage: primaryErrorDiagnostics.usage,
+          rawContentPreview: primaryErrorDiagnostics.rawContentPreview,
+          hasReasoning: primaryErrorDiagnostics.hasReasoning,
+        },
+      };
+
+      const promotedDebugUri = await saveDebugCaptureImpl({
+        requestId,
+        imageDataUrl: payload.imageDataUrl,
+        metadata: promotedRecord,
       });
+
+      logger.error('vision_proxy_error', {
+        ...primaryErrorDiagnostics,
+        debugCaptureUri: promotedDebugUri,
+      });
+
+      logger.info('vision_proxy_response', {
+        ...promotedRecord,
+        debugCaptureUri: promotedDebugUri,
+      });
+
       res.status(200).json(promoted);
       return;
     }
 
-    res.status(status).json({ ok: false, error: msg });
-  }
+    const errorDebugUri = await saveDebugCaptureImpl({
+      requestId,
+      imageDataUrl: payload.imageDataUrl,
+      metadata: primaryErrorDiagnostics,
+    });
+
+    logger.error('vision_proxy_error', {
+      ...primaryErrorDiagnostics,
+      debugCaptureUri: errorDebugUri,
+    });
+
+    res.status(status).json({ ok: false, error: publicMsg });
+  };
+}
+
+export const visionProxy = onRequest(
+  {
+    region: 'us-central1',
+    memory: '512MiB',
+    concurrency: 8,
+    timeoutSeconds: 55,
+    maxInstances: 5,
+    secrets: [openRouterApiKey, debugReadToken],
+  },
+  createVisionProxyHandler()
 );
 
 /**
@@ -706,7 +1068,7 @@ export const visionDebug = onRequest(
     if (!expectedToken) {
       res.status(503).json({
         ok: false,
-        error: 'Debug read endpoint is not configured (set DEBUG_READ_TOKEN secret).',
+        error: 'Debug read endpoint is not configured.',
       });
       return;
     }
@@ -727,96 +1089,108 @@ export const visionDebug = onRequest(
       (req.query ?? {}) as Record<string, unknown>
     );
 
-    if (route.kind === 'days') {
-      const daysRes = await listDebugCaptureDays(route.limitDays);
-      logger.info('vision_debug_access', {
-        route: route.kind,
-        status: daysRes.ok ? 200 : daysRes.status,
-        clientIp,
-      });
-      if (!daysRes.ok) {
-        res.status(daysRes.status).json({ ok: false, error: daysRes.error });
+    const deadlineController = new AbortController();
+    const deadlineTimer = setTimeout(() => deadlineController.abort(), DEBUG_REQUEST_DEADLINE_MS);
+
+    try {
+      if (route.kind === 'days') {
+        const daysRes = await listDebugCaptureDays(route.limitDays, deadlineController.signal);
+        logger.info('vision_debug_access', {
+          route: route.kind,
+          status: daysRes.ok ? 200 : daysRes.status,
+          clientIp,
+        });
+        if (!daysRes.ok) {
+          res.status(daysRes.status).json({ ok: false, error: daysRes.error });
+          return;
+        }
+        res.status(200).json({ ok: true, days: daysRes.days });
         return;
       }
-      res.status(200).json({ ok: true, days: daysRes.days });
-      return;
-    }
 
-    if (route.kind === 'recent') {
-      const listRes = await listRecentDebugCaptures({
-        day: route.day,
-        limit: route.limit,
-        includeResults: route.includeResults,
-      });
-      logger.info('vision_debug_access', {
-        route: route.kind,
-        day: route.day ?? null,
-        limit: route.limit,
-        status: listRes.ok ? 200 : listRes.status,
-        clientIp,
-      });
-      if (!listRes.ok) {
-        res.status(listRes.status).json({ ok: false, error: listRes.error });
+      if (route.kind === 'recent') {
+        const listRes = await listRecentDebugCaptures({
+          day: route.day,
+          limit: route.limit,
+          includeResults: route.includeResults,
+          signal: deadlineController.signal,
+        });
+        logger.info('vision_debug_access', {
+          route: route.kind,
+          day: route.day ?? null,
+          limit: route.limit,
+          status: listRes.ok ? 200 : listRes.status,
+          clientIp,
+        });
+        if (!listRes.ok) {
+          res.status(listRes.status).json({ ok: false, error: listRes.error });
+          return;
+        }
+        res.status(200).json({
+          ok: true,
+          bucket: listRes.bucket,
+          daysScanned: listRes.daysScanned,
+          count: listRes.captures.length,
+          captures: listRes.captures,
+        });
         return;
       }
-      res.status(200).json({
-        ok: true,
-        bucket: listRes.bucket,
-        daysScanned: listRes.daysScanned,
-        count: listRes.captures.length,
-        captures: listRes.captures,
-      });
-      return;
-    }
 
-    if (route.kind === 'capture') {
-      const capRes = await readDebugCaptureResult(route.day, route.id);
-      logger.info('vision_debug_access', {
-        route: route.kind,
-        day: route.day,
-        id: route.id,
-        status: capRes.ok ? 200 : capRes.status,
-        clientIp,
-      });
-      if (!capRes.ok) {
-        res.status(capRes.status).json({ ok: false, error: capRes.error });
+      if (route.kind === 'capture') {
+        const capRes = await readDebugCaptureResult(route.day, route.id, deadlineController.signal);
+        logger.info('vision_debug_access', {
+          route: route.kind,
+          day: route.day,
+          id: route.id,
+          status: capRes.ok ? 200 : capRes.status,
+          clientIp,
+        });
+        if (!capRes.ok) {
+          res.status(capRes.status).json({ ok: false, error: capRes.error });
+          return;
+        }
+        res.status(200).json({
+          ok: true,
+          day: capRes.day,
+          id: capRes.id,
+          result: capRes.result,
+        });
         return;
       }
-      res.status(200).json({
-        ok: true,
-        day: capRes.day,
-        id: capRes.id,
-        result: capRes.result,
-      });
-      return;
-    }
 
-    if (route.kind === 'frame') {
-      const frameRes = await readDebugCaptureFrame(route.day, route.id);
-      logger.info('vision_debug_access', {
-        route: route.kind,
-        day: route.day,
-        id: route.id,
-        status: frameRes.ok ? 200 : frameRes.status,
-        clientIp,
-      });
-      if (!frameRes.ok) {
-        res.status(frameRes.status).json({ ok: false, error: frameRes.error });
+      if (route.kind === 'frame') {
+        const frameRes = await readDebugCaptureFrame(
+          route.day,
+          route.id,
+          deadlineController.signal
+        );
+        logger.info('vision_debug_access', {
+          route: route.kind,
+          day: route.day,
+          id: route.id,
+          status: frameRes.ok ? 200 : frameRes.status,
+          clientIp,
+        });
+        if (!frameRes.ok) {
+          res.status(frameRes.status).json({ ok: false, error: frameRes.error });
+          return;
+        }
+        res.set('Content-Type', frameRes.contentType);
+        res.set('Content-Security-Policy', "default-src 'none'; sandbox");
+        res.set(
+          'Content-Disposition',
+          `inline; filename="${route.day}-${route.id}.${frameRes.ext}"`
+        );
+        res.status(200).send(frameRes.bytes);
         return;
       }
-      res.set('Content-Type', frameRes.contentType);
-      res.set(
-        'Content-Disposition',
-        `inline; filename="${route.day}-${route.id}.${frameRes.ext}"`
-      );
-      res.status(200).send(frameRes.bytes);
-      return;
-    }
 
-    res.status(404).json({
-      ok: false,
-      error: 'Unknown debug endpoint. Use /days, /recent, /capture, or /frame.',
-    });
+      res.status(404).json({
+        ok: false,
+        error: 'Unknown debug endpoint. Use /days, /recent, /capture, or /frame.',
+      });
+    } finally {
+      clearTimeout(deadlineTimer);
+    }
   }
 );
-

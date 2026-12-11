@@ -486,66 +486,189 @@ export async function clearNeuralModelCache(url = CHESSCAM_MODEL_V5_URL): Promis
   }
 }
 
-async function fetchModelBytesWithProgress(
-  url: string,
-  onProgress?: (loadedBytes: number, totalBytes: number) => void
-): Promise<Uint8Array> {
-  const response = await fetch(url, { mode: 'cors' });
-  if (!response.ok) {
-    throw new Error(`Failed to fetch neural model (${response.status} ${response.statusText})`);
+const MODEL_FETCH_TIMEOUT_MS = 60_000;
+
+/**
+ * Verify downloaded or cached TFLite model bytes:
+ * - Requires byteLength > 1024 and valid FlatBuffer 'TFL3' file identifier at bytes 4..7.
+ * - For the default pinned ChessCam v5 artifact, strictly verifies SHA-256 via SubtleCrypto.
+ */
+export async function verifyModelBytes(
+  bytes: Uint8Array,
+  modelUrl: string,
+  expectedSha256?: string
+): Promise<void> {
+  if (bytes.byteLength <= 1024) {
+    throw new Error(`Neural model payload is too small (${bytes.byteLength} bytes)`);
+  }
+  // TFLite FlatBuffer magic identifier 'TFL3' at byte offsets 4..7
+  if (
+    bytes[4] !== 0x54 ||
+    bytes[5] !== 0x46 ||
+    bytes[6] !== 0x4c ||
+    bytes[7] !== 0x33
+  ) {
+    throw new Error('Invalid TFLite model header: missing TFL3 magic identifier');
   }
 
-  const headerTotal = Number(response.headers.get('content-length') ?? '0');
-  const totalBytes = headerTotal > 0 ? headerTotal : CHESSCAM_MODEL_V5_SIZE_BYTES;
-
-  if (!response.body) {
-    const buf = new Uint8Array(await response.arrayBuffer());
-    onProgress?.(buf.byteLength, buf.byteLength);
-    return buf;
-  }
-
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let loaded = 0;
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (value) {
-      chunks.push(value);
-      loaded += value.byteLength;
-      onProgress?.(loaded, Math.max(totalBytes, loaded));
+  const targetHash =
+    expectedSha256 ?? (modelUrl === CHESSCAM_MODEL_V5_URL ? CHESSCAM_MODEL_V5_SHA256 : undefined);
+  if (targetHash) {
+    if (typeof crypto !== 'undefined' && crypto.subtle) {
+      const copy = new Uint8Array(bytes.byteLength);
+      copy.set(bytes);
+      const digest = await crypto.subtle.digest('SHA-256', copy.buffer);
+      const hex = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join(
+        ''
+      );
+      if (hex !== targetHash.toLowerCase()) {
+        throw new Error(
+          `Neural model SHA-256 mismatch (expected ${targetHash.toLowerCase()}, got ${hex})`
+        );
+      }
+    } else if (
+      modelUrl === CHESSCAM_MODEL_V5_URL &&
+      bytes.byteLength !== CHESSCAM_MODEL_V5_SIZE_BYTES
+    ) {
+      throw new Error(
+        `Neural model size mismatch (expected ${CHESSCAM_MODEL_V5_SIZE_BYTES} bytes, got ${bytes.byteLength})`
+      );
     }
   }
+}
 
-  const combined = new Uint8Array(loaded);
-  let offset = 0;
-  for (const chunk of chunks) {
-    combined.set(chunk, offset);
-    offset += chunk.byteLength;
+async function fetchModelBytesWithProgress(
+  url: string,
+  onProgress?: (loadedBytes: number, totalBytes: number) => void,
+  timeoutMs = MODEL_FETCH_TIMEOUT_MS
+): Promise<Uint8Array> {
+  const controller = new AbortController();
+  let timedOut = false;
+  const timeoutId = setTimeout(() => {
+    timedOut = true;
+    controller.abort(new Error(`Neural model download timed out after ${Math.round(timeoutMs / 1000)}s`));
+  }, timeoutMs);
+
+  let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+  try {
+    const response = await fetch(url, { mode: 'cors', signal: controller.signal });
+    if (!response.ok) {
+      throw new Error(`Failed to fetch neural model (${response.status} ${response.statusText})`);
+    }
+
+    const headerTotal = Number(response.headers.get('content-length') ?? '0');
+    const totalBytes = headerTotal > 0 ? headerTotal : CHESSCAM_MODEL_V5_SIZE_BYTES;
+
+    if (!response.body) {
+      const buf = new Uint8Array(await response.arrayBuffer());
+      onProgress?.(buf.byteLength, buf.byteLength);
+      return buf;
+    }
+
+    reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let loaded = 0;
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        chunks.push(value);
+        loaded += value.byteLength;
+        onProgress?.(loaded, Math.max(totalBytes, loaded));
+      }
+    }
+
+    const combined = new Uint8Array(loaded);
+    let offset = 0;
+    for (const chunk of chunks) {
+      combined.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return combined;
+  } catch (err) {
+    if (reader) {
+      try {
+        await reader.cancel();
+      } catch {
+        // Ignore stream cancel errors
+      }
+    }
+    if (timedOut) {
+      throw new Error(`Neural model download timed out after ${Math.round(timeoutMs / 1000)}s`);
+    }
+    throw err;
+  } finally {
+    clearTimeout(timeoutId);
   }
-  return combined;
 }
 
 /* ============================================================================
  * Default LiteRT.js 2.6.0 WASM Runner
  * ========================================================================== */
 
-class LiteRtWasmRunner implements NeuralInferenceRunner {
+export class LiteRtWasmRunner implements NeuralInferenceRunner {
   private readonly modelUrl: string;
   private readonly wasmBasePath: string;
   private compiledModel: import('@litertjs/core').CompiledModel | null = null;
   private litertModule: typeof import('@litertjs/core') | null = null;
   private threaded = false;
+  private disposed = false;
+  private initGeneration = 0;
+  private runQueue: Promise<unknown> = Promise.resolve();
+  private inFlightRuns = 0;
+  private pendingDeleteModel: import('@litertjs/core').CompiledModel | null = null;
 
   constructor(modelUrl: string, wasmBasePath: string) {
     this.modelUrl = modelUrl;
     this.wasmBasePath = wasmBasePath.endsWith('/') ? wasmBasePath : `${wasmBasePath}/`;
   }
 
+  private assertInitAlive(gen: number): void {
+    if (this.disposed || this.initGeneration !== gen) {
+      throw new Error('LiteRT runner disposed during initialization');
+    }
+  }
+
+  private async downloadAndVerify(
+    emit: (p: NeuralDownloadProgress) => void,
+    gen: number
+  ): Promise<Uint8Array> {
+    emit({
+      stage: 'downloading',
+      loadedBytes: 0,
+      totalBytes: CHESSCAM_MODEL_V5_SIZE_BYTES,
+      percent: 0,
+      message: 'Downloading MobileNetV4-320 FP16 (21.8 MB)…',
+      cached: false,
+      threaded: false,
+    });
+
+    const bytes = await fetchModelBytesWithProgress(this.modelUrl, (loaded, total) => {
+      const pct = total > 0 ? Math.min(99, Math.round((loaded / total) * 100)) : 0;
+      emit({
+        stage: 'downloading',
+        loadedBytes: loaded,
+        totalBytes: total,
+        percent: pct,
+        message: `Downloading MobileNetV4-320 FP16 (${(loaded / 1_048_576).toFixed(1)} / ${(
+          total / 1_048_576
+        ).toFixed(1)} MB)…`,
+        cached: false,
+        threaded: false,
+      });
+    });
+    this.assertInitAlive(gen);
+    await verifyModelBytes(bytes, this.modelUrl);
+    this.assertInitAlive(gen);
+    return bytes;
+  }
+
   async init(
     onProgress?: (progress: NeuralDownloadProgress) => void
   ): Promise<{ threaded: boolean }> {
+    const gen = ++this.initGeneration;
+    this.disposed = false;
     const emit = (p: NeuralDownloadProgress) => onProgress?.(p);
 
     emit({
@@ -559,35 +682,24 @@ class LiteRtWasmRunner implements NeuralInferenceRunner {
     });
 
     let modelBytes = await readCachedModelBytes(this.modelUrl);
+    this.assertInitAlive(gen);
     let cached = Boolean(modelBytes);
 
+    if (modelBytes) {
+      try {
+        await verifyModelBytes(modelBytes, this.modelUrl);
+        this.assertInitAlive(gen);
+      } catch {
+        // Evict corrupt/tampered cached weights and fall through to fresh network download
+        await clearNeuralModelCache(this.modelUrl);
+        this.assertInitAlive(gen);
+        modelBytes = null;
+        cached = false;
+      }
+    }
+
     if (!modelBytes) {
-      emit({
-        stage: 'downloading',
-        loadedBytes: 0,
-        totalBytes: CHESSCAM_MODEL_V5_SIZE_BYTES,
-        percent: 0,
-        message: 'Downloading MobileNetV4-320 FP16 (21.8 MB)…',
-        cached: false,
-        threaded: false,
-      });
-
-      modelBytes = await fetchModelBytesWithProgress(this.modelUrl, (loaded, total) => {
-        const pct = total > 0 ? Math.min(99, Math.round((loaded / total) * 100)) : 0;
-        emit({
-          stage: 'downloading',
-          loadedBytes: loaded,
-          totalBytes: total,
-          percent: pct,
-          message: `Downloading MobileNetV4-320 FP16 (${(loaded / 1_048_576).toFixed(1)} / ${(
-            total / 1_048_576
-          ).toFixed(1)} MB)…`,
-          cached: false,
-          threaded: false,
-        });
-      });
-
-      await writeCachedModelBytes(this.modelUrl, modelBytes);
+      modelBytes = await this.downloadAndVerify(emit, gen);
       cached = false;
     }
 
@@ -609,6 +721,7 @@ class LiteRtWasmRunner implements NeuralInferenceRunner {
     });
 
     const litert = await import('@litertjs/core');
+    this.assertInitAlive(gen);
     this.litertModule = litert;
 
     const existingPromise = litert.getGlobalLiteRtPromise();
@@ -630,6 +743,7 @@ class LiteRtWasmRunner implements NeuralInferenceRunner {
       await existingPromise;
       this.threaded = canUseThreads;
     }
+    this.assertInitAlive(gen);
 
     emit({
       stage: 'compiling',
@@ -641,11 +755,56 @@ class LiteRtWasmRunner implements NeuralInferenceRunner {
       threaded: this.threaded,
     });
 
-    const compiled = await litert.loadAndCompile(modelBytes, { accelerator: 'wasm' });
+    let compiled: import('@litertjs/core').CompiledModel;
+    try {
+      compiled = await litert.loadAndCompile(modelBytes, { accelerator: 'wasm' });
+    } catch (compileErr) {
+      if (!cached) {
+        throw compileErr;
+      }
+      // Cached bytes failed to compile -> evict corrupt cache entry and retry network download once
+      await clearNeuralModelCache(this.modelUrl);
+      this.assertInitAlive(gen);
+      modelBytes = await this.downloadAndVerify(emit, gen);
+      cached = false;
+
+      emit({
+        stage: 'compiling',
+        loadedBytes: modelBytes.byteLength,
+        totalBytes: modelBytes.byteLength,
+        percent: 100,
+        message: 'Compiling freshly downloaded MobileNetV4 LiteRT model…',
+        cached: false,
+        threaded: this.threaded,
+      });
+      compiled = await litert.loadAndCompile(modelBytes, { accelerator: 'wasm' });
+    }
+
+    if (this.disposed || this.initGeneration !== gen) {
+      if (!compiled.deleted) {
+        compiled.delete();
+      }
+      throw new Error('LiteRT runner disposed during initialization');
+    }
+
     if (this.compiledModel && !this.compiledModel.deleted) {
-      this.compiledModel.delete();
+      if (this.inFlightRuns > 0) {
+        this.pendingDeleteModel = this.compiledModel;
+      } else {
+        this.compiledModel.delete();
+      }
     }
     this.compiledModel = compiled;
+
+    // Cache bytes ONLY after verification AND loadAndCompile succeed
+    if (!cached) {
+      try {
+        await writeCachedModelBytes(this.modelUrl, modelBytes);
+      } catch {
+        // Non-fatal: storage quota errors should not break an already compiled model
+      }
+      this.assertInitAlive(gen);
+    }
 
     emit({
       stage: 'ready',
@@ -662,39 +821,65 @@ class LiteRtWasmRunner implements NeuralInferenceRunner {
     return { threaded: this.threaded };
   }
 
-  async run(inputRgba320: Uint8Array): Promise<Float32Array[]> {
-    if (!this.compiledModel || !this.litertModule) {
-      throw new Error('LiteRT model not initialized; call init() first');
-    }
-    const { Tensor } = this.litertModule;
-    const inputTensor = new Tensor(inputRgba320, [1, NEURAL_INPUT_SIZE, NEURAL_INPUT_SIZE, 4]);
-    let outputTensors: import('@litertjs/core').Tensor[] = [];
-    try {
-      outputTensors = await this.compiledModel.run(inputTensor);
-      return outputTensors.map((t) => {
-        const arr = t.toTypedArray();
-        if (arr instanceof Float32Array) {
-          return new Float32Array(arr);
-        }
-        const out = new Float32Array(arr.length);
-        for (let i = 0; i < arr.length; i++) {
-          out[i] = Number(arr[i]);
-        }
-        return out;
-      });
-    } finally {
-      inputTensor.delete();
-      for (const out of outputTensors) {
-        out.delete();
+  run(inputRgba320: Uint8Array): Promise<Float32Array[]> {
+    const execute = async (): Promise<Float32Array[]> => {
+      if (this.disposed || !this.compiledModel || !this.litertModule) {
+        throw new Error('LiteRT model not initialized; call init() first');
       }
-    }
+      const model = this.compiledModel;
+      const { Tensor } = this.litertModule;
+      this.inFlightRuns++;
+      const inputTensor = new Tensor(inputRgba320, [1, NEURAL_INPUT_SIZE, NEURAL_INPUT_SIZE, 4]);
+      let outputTensors: import('@litertjs/core').Tensor[] = [];
+      try {
+        outputTensors = await model.run(inputTensor);
+        return outputTensors.map((t) => {
+          const arr = t.toTypedArray();
+          if (arr instanceof Float32Array) {
+            return new Float32Array(arr);
+          }
+          const out = new Float32Array(arr.length);
+          for (let i = 0; i < arr.length; i++) {
+            out[i] = Number(arr[i]);
+          }
+          return out;
+        });
+      } finally {
+        inputTensor.delete();
+        for (const out of outputTensors) {
+          out.delete();
+        }
+        this.inFlightRuns--;
+        if (this.pendingDeleteModel && this.inFlightRuns === 0) {
+          const toDelete = this.pendingDeleteModel;
+          this.pendingDeleteModel = null;
+          if (!toDelete.deleted) {
+            toDelete.delete();
+          }
+        }
+      }
+    };
+
+    const next = this.runQueue.then(execute, execute);
+    this.runQueue = next.then(
+      () => undefined,
+      () => undefined
+    );
+    return next;
   }
 
   dispose(): void {
-    if (this.compiledModel && !this.compiledModel.deleted) {
-      this.compiledModel.delete();
-    }
+    this.disposed = true;
+    this.initGeneration++;
+    const model = this.compiledModel;
     this.compiledModel = null;
+    if (model && !model.deleted) {
+      if (this.inFlightRuns > 0) {
+        this.pendingDeleteModel = model;
+      } else {
+        model.delete();
+      }
+    }
   }
 }
 
@@ -729,6 +914,8 @@ export class NeuralWasmEngine implements BoardVisionEngine {
   private readonly progressListeners = new Set<(progress: NeuralDownloadProgress) => void>();
 
   private ready = false;
+  private disposed = false;
+  private initGeneration = 0;
   private initPromise: Promise<void> | null = null;
   private threaded = false;
   private orientation: BoardOrientation;
@@ -738,6 +925,7 @@ export class NeuralWasmEngine implements BoardVisionEngine {
   private lastConfidence = 0;
   private lastFit: BoardFitResult | null = null;
   private consecutiveCropMisses = 0;
+  private fullFrameFallbackCount = 0;
 
   private loadProgress: NeuralDownloadProgress = {
     stage: 'idle',
@@ -780,41 +968,63 @@ export class NeuralWasmEngine implements BoardVisionEngine {
   }
 
   async init(): Promise<void> {
-    if (this.ready) return;
+    if (this.ready && !this.disposed) return;
     if (this.initPromise) return this.initPromise;
 
-    this.initPromise = (async () => {
+    const gen = ++this.initGeneration;
+    this.disposed = false;
+
+    const task = (async () => {
       try {
-        const { threaded } = await this.runner.init((p) => this.emitProgress(p));
+        const { threaded } = await this.runner.init((p) => {
+          if (!this.disposed && this.initGeneration === gen) {
+            this.emitProgress(p);
+          }
+        });
+        if (this.disposed || this.initGeneration !== gen) {
+          await this.runner.dispose();
+          return;
+        }
         this.threaded = threaded;
         this.ready = true;
       } catch (err) {
+        if (this.disposed || this.initGeneration !== gen) {
+          return;
+        }
         const message = err instanceof Error ? err.message : String(err);
         this.emitProgress({
           ...this.loadProgress,
           stage: 'error',
           message,
         });
-        this.initPromise = null;
+        if (this.initGeneration === gen) {
+          this.initPromise = null;
+        }
         throw err;
       }
     })();
 
-    return this.initPromise;
+    this.initPromise = task;
+    return task;
   }
 
   async dispose(): Promise<void> {
+    this.disposed = true;
+    this.initGeneration++;
     this.ready = false;
     this.initPromise = null;
     this.lastProbs = null;
+    this.lastConfidence = 0;
     this.lastFit = null;
     this.lastDetectedCorners = null;
+    this.consecutiveCropMisses = 0;
+    this.fullFrameFallbackCount = 0;
     this.wakeOnMotion.reset();
     await this.runner.dispose();
   }
 
   isReady(): boolean {
-    return this.ready;
+    return this.ready && !this.disposed;
   }
 
   setCorners(corners: BoardCorners): void {
@@ -823,11 +1033,14 @@ export class NeuralWasmEngine implements BoardVisionEngine {
     }
     this.manualCorners = corners;
     this.consecutiveCropMisses = 0;
+    this.fullFrameFallbackCount = 0;
     this.wakeOnMotion.forceNextInference();
   }
 
   clearManualCorners(): void {
     this.manualCorners = null;
+    this.consecutiveCropMisses = 0;
+    this.fullFrameFallbackCount = 0;
     this.wakeOnMotion.forceNextInference();
   }
 
@@ -841,6 +1054,20 @@ export class NeuralWasmEngine implements BoardVisionEngine {
   /** Force neural inference on the next clean frame (bypasses static cache). */
   forceNextInference(): void {
     this.wakeOnMotion.forceNextInference();
+  }
+
+  /** Clear cached neural probabilities (e.g. when reference frame resets in HybridVisionEngine). */
+  clearCachedProbs(): void {
+    this.lastProbs = null;
+    this.lastConfidence = 0;
+  }
+
+  /** Re-anchor internal Wake-on-Motion baseline (e.g. when hand clears in HybridVisionEngine). */
+  syncMotionBaseline(imageData: ImageDataLike, corners?: BoardCorners | null): void {
+    this.wakeOnMotion.updateBaseline(
+      imageData,
+      corners ?? this.manualCorners ?? this.lastDetectedCorners
+    );
   }
 
   getOrientation(): BoardOrientation {
@@ -969,6 +1196,9 @@ export class NeuralWasmEngine implements BoardVisionEngine {
     if (!this.ready) {
       await this.init();
     }
+    if (this.disposed) {
+      throw new Error('NeuralWasmEngine has been disposed');
+    }
 
     const activeOrientation: BoardOrientation =
       this.orientation ?? (ctx.playerColor === 'b' ? 'black' : 'white');
@@ -986,6 +1216,7 @@ export class NeuralWasmEngine implements BoardVisionEngine {
         probs: null,
         detectedCorners: this.lastDetectedCorners,
         confidence: 0,
+        isCached: false,
         latencyMs: performance.now() - start,
         engineId: this.id,
       };
@@ -1000,21 +1231,38 @@ export class NeuralWasmEngine implements BoardVisionEngine {
         probs: this.lastProbs,
         detectedCorners: this.lastDetectedCorners,
         confidence: this.lastConfidence,
+        isCached: true,
         latencyMs: performance.now() - start,
         engineId: this.id,
       };
     }
 
-    // 3. Prepare 320x320 uint8 RGBA tensor (using loose corner crop + upright rotation if sideways)
-    const cropSource = this.consecutiveCropMisses >= 2 ? null : roiCorners;
+    // 3. Prepare 320x320 uint8 RGBA tensor.
+    //    Compute upright rotation independently of tight-crop fallback so sideways cameras never
+    //    lose upright orientation, and periodically retry cropped mode every 10 fallback frames.
+    let useTightCrop = this.consecutiveCropMisses < 2;
+    if (!useTightCrop && roiCorners) {
+      this.fullFrameFallbackCount++;
+      if (this.fullFrameFallbackCount >= 10) {
+        useTightCrop = true;
+        this.fullFrameFallbackCount = 0;
+      }
+    } else {
+      this.fullFrameFallbackCount = 0;
+    }
+    const cropSource = useTightCrop ? roiCorners : null;
     const crop = this.computeLooseCrop(cropSource);
-    const rotDeg: QuarterTurnDeg = cropSource
-      ? computeUprightPanelRotationDeg(cropSource, imageData.width, imageData.height)
+    const rotationSource = calibratedCorners ?? roiCorners;
+    const rotDeg: QuarterTurnDeg = rotationSource
+      ? computeUprightPanelRotationDeg(rotationSource, imageData.width, imageData.height)
       : 0;
     const inputRgba = resizeRgbaTo320(imageData, crop, NEURAL_INPUT_SIZE, rotDeg);
 
     // 4. Execute neural inference & select outputs strictly by flat length
     const rawOutputs = await this.runner.run(inputRgba);
+    if (this.disposed) {
+      throw new Error('NeuralWasmEngine disposed during inference');
+    }
     const parsed = parseModelOutputs(rawOutputs);
 
     // 5. Fit board outer corners via IRLS square-center homography & map back to full-frame space
@@ -1025,6 +1273,7 @@ export class NeuralWasmEngine implements BoardVisionEngine {
       if (fit.valid && fit.corners) {
         detectedCorners = this.mapCropCornersToFullFrame(fit.corners, crop, rotDeg);
         this.consecutiveCropMisses = 0;
+        this.fullFrameFallbackCount = 0;
       } else if (crop) {
         this.consecutiveCropMisses++;
       }
@@ -1057,7 +1306,8 @@ export class NeuralWasmEngine implements BoardVisionEngine {
       }
     }
 
-    // Compute overall confidence from mean max-class probability & board fit inlier ratio
+    // Compute overall confidence from mean max-class probability & board fit inlier ratio.
+    // Penalize confidence strongly when positions were predicted but geometric fit failed.
     let maxProbSum = 0;
     for (let sq = 0; sq < 64; sq++) {
       let bestP = 0;
@@ -1068,11 +1318,21 @@ export class NeuralWasmEngine implements BoardVisionEngine {
       maxProbSum += bestP;
     }
     const meanMaxProb = maxProbSum / 64;
-    const fitBoost = this.lastFit?.valid ? 0.5 + 0.5 * (this.lastFit.inliers / 64) : 0.85;
+    const fitBoost = this.lastFit
+      ? this.lastFit.valid
+        ? 0.5 + 0.5 * (this.lastFit.inliers / 64)
+        : 0.2 + 0.3 * (this.lastFit.inliers / 64)
+      : 0.85;
     const confidence = clamp01(meanMaxProb * fitBoost);
 
-    this.lastProbs = probs;
-    this.lastConfidence = confidence;
+    // Do not overwrite cached lastProbs with a garbage read from a failed low-inlier board fit
+    const minInliersForCache = Math.max(16, Math.floor((this.boardFitOptions.minInliers ?? 40) * 0.5));
+    const isLowInlierInvalidFit =
+      this.lastFit !== null && !this.lastFit.valid && this.lastFit.inliers < minInliersForCache;
+    if (!isLowInlierInvalidFit) {
+      this.lastProbs = probs;
+      this.lastConfidence = confidence;
+    }
 
     return {
       timestamp: ctx.timestamp,
@@ -1081,6 +1341,7 @@ export class NeuralWasmEngine implements BoardVisionEngine {
       probs,
       detectedCorners: detectedCorners ?? this.manualCorners ?? this.lastDetectedCorners,
       confidence,
+      isCached: false,
       latencyMs: performance.now() - start,
       engineId: this.id,
     };

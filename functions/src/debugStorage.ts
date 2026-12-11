@@ -1,37 +1,134 @@
 import * as logger from 'firebase-functions/logger';
+import { detectImageMimeFromBytes } from './validation';
 
 const DEFAULT_DEBUG_BUCKET = 'otb-chess-cam-vision-debug';
 const METADATA_TOKEN_URL =
   'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token';
+const DEBUG_SAVE_DEADLINE_MS = 1500;
+const ALLOWED_FRAME_MIMES = new Set<string>(['image/jpeg', 'image/png', 'image/webp']);
 
 let cachedToken: { accessToken: string; expiresAtMs: number } | null = null;
+let inFlightTokenPromise: Promise<string | null> | null = null;
 
-async function getGcpAccessToken(): Promise<string | null> {
-  const now = Date.now();
-  if (cachedToken && cachedToken.expiresAtMs > now + 60_000) {
-    return cachedToken.accessToken;
+export function invalidateGcpAccessToken(): void {
+  cachedToken = null;
+}
+
+function createLinkedAbort(
+  timeoutMs: number,
+  parentSignal?: AbortSignal
+): { signal: AbortSignal; cleanup: () => void } {
+  const controller = new AbortController();
+  const safeTimeout = Math.max(1, Math.floor(timeoutMs));
+
+  const onParentAbort = () => {
+    controller.abort(parentSignal?.reason);
+  };
+
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      controller.abort(parentSignal.reason);
+    } else {
+      parentSignal.addEventListener('abort', onParentAbort, { once: true });
+    }
   }
 
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 2500);
+  const timer = setTimeout(() => controller.abort(), safeTimeout);
+
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      if (parentSignal) {
+        parentSignal.removeEventListener('abort', onParentAbort);
+      }
+    },
+  };
+}
+
+async function fetchMetadataAccessToken(): Promise<string | null> {
+  const now = Date.now();
+  const { signal, cleanup } = createLinkedAbort(2000);
   try {
     const resp = await fetch(METADATA_TOKEN_URL, {
-      signal: controller.signal,
+      signal,
       headers: { 'Metadata-Flavor': 'Google' },
     });
     if (!resp.ok) return null;
     const data = (await resp.json()) as { access_token?: string; expires_in?: number };
     if (!data.access_token) return null;
+    const expiresIn =
+      typeof data.expires_in === 'number' && Number.isFinite(data.expires_in) && data.expires_in > 0
+        ? data.expires_in
+        : 300;
     cachedToken = {
       accessToken: data.access_token,
-      expiresAtMs: now + (Number(data.expires_in) || 300) * 1000,
+      expiresAtMs: now + expiresIn * 1000,
     };
     return cachedToken.accessToken;
   } catch {
     return null;
   } finally {
-    clearTimeout(timeout);
+    cleanup();
   }
+}
+
+async function getGcpAccessToken(
+  timeoutMs = 2000,
+  parentSignal?: AbortSignal
+): Promise<string | null> {
+  const now = Date.now();
+  if (cachedToken && cachedToken.expiresAtMs > now + 60_000) {
+    return cachedToken.accessToken;
+  }
+  if (parentSignal?.aborted || timeoutMs <= 0) return null;
+
+  if (!inFlightTokenPromise) {
+    inFlightTokenPromise = fetchMetadataAccessToken().finally(() => {
+      inFlightTokenPromise = null;
+    });
+  }
+
+  const pending = inFlightTokenPromise;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let onParentAbort: (() => void) | null = null;
+
+  try {
+    return await new Promise<string | null>((resolve) => {
+      let settled = false;
+      const finish = (val: string | null) => {
+        if (settled) return;
+        settled = true;
+        resolve(val);
+      };
+
+      timer = setTimeout(() => finish(null), Math.max(1, Math.floor(timeoutMs)));
+      if (parentSignal) {
+        onParentAbort = () => finish(null);
+        if (parentSignal.aborted) {
+          finish(null);
+          return;
+        }
+        parentSignal.addEventListener('abort', onParentAbort, { once: true });
+      }
+
+      pending.then(
+        (tok) => finish(tok),
+        () => finish(null)
+      );
+    });
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (parentSignal && onParentAbort) {
+      parentSignal.removeEventListener('abort', onParentAbort);
+    }
+  }
+}
+
+export interface GcsUploadResult {
+  ok: boolean;
+  status: number | null;
+  error: string | null;
 }
 
 async function uploadToGcs(
@@ -39,41 +136,66 @@ async function uploadToGcs(
   objectPath: string,
   contentType: string,
   body: Buffer | string,
-  accessToken: string
-): Promise<boolean> {
+  accessToken: string,
+  timeoutMs: number
+): Promise<GcsUploadResult> {
+  if (timeoutMs <= 10) {
+    return { ok: false, status: null, error: 'Upload deadline exceeded before request.' };
+  }
+
   const url = `https://storage.googleapis.com/upload/storage/v1/b/${encodeURIComponent(
     bucket
   )}/o?uploadType=media&name=${encodeURIComponent(objectPath)}`;
 
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 5000);
+  const { signal, cleanup } = createLinkedAbort(timeoutMs);
   try {
     const resp = await fetch(url, {
       method: 'POST',
-      signal: controller.signal,
+      signal,
       headers: {
         Authorization: `Bearer ${accessToken}`,
         'Content-Type': contentType,
       },
-      body: typeof body === 'string' ? body : new Uint8Array(body),
+      body:
+        typeof body === 'string'
+          ? body
+          : new Uint8Array(body.buffer as ArrayBuffer, body.byteOffset, body.byteLength),
     });
-    return resp.ok;
-  } catch {
-    return false;
+    if (resp.status === 401) {
+      invalidateGcpAccessToken();
+    }
+    if (!resp.ok) {
+      const errText = await resp.text().catch(() => '');
+      return {
+        ok: false,
+        status: resp.status,
+        error: errText.slice(0, 200) || resp.statusText || `HTTP ${resp.status}`,
+      };
+    }
+    return { ok: true, status: resp.status, error: null };
+  } catch (err) {
+    return {
+      ok: false,
+      status: null,
+      error: err instanceof Error ? err.message : String(err),
+    };
   } finally {
-    clearTimeout(timeout);
+    cleanup();
   }
 }
 
 function decodeDataUrl(dataUrl: string): { mime: string; ext: string; bytes: Buffer } | null {
-  const match = /^data:(image\/(jpeg|png|webp));base64,(.+)$/.exec(dataUrl);
+  const match = /^data:(image\/(jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl);
   if (!match) return null;
-  const mime = match[1];
+  const declaredMime = match[1];
+  const bytes = Buffer.from(match[3], 'base64');
+  const detectedMime = detectImageMimeFromBytes(bytes);
+  if (!detectedMime || detectedMime !== declaredMime) return null;
   const ext = match[2] === 'jpeg' ? 'jpg' : match[2];
   return {
-    mime,
+    mime: detectedMime,
     ext,
-    bytes: Buffer.from(match[3], 'base64'),
+    bytes,
   };
 }
 
@@ -85,29 +207,57 @@ export interface DebugCapturePayload {
 
 /**
  * Save captured camera frame + full model outputs to private Cloud Storage bucket
- * under `captures/YYYY-MM-DD/<requestId>/frame.<ext>` and `result.json`.
- * Never throws or blocks user response if storage is unavailable (e.g. local emulator).
+ * under `captures/YYYY-MM-DD/<invertedTs>-<requestId>/frame.<ext>` and `result.json`.
+ * Hardened with magic-byte validation, <= 1500ms total deadline, single-flight token dedup,
+ * and 401 token refresh. Never throws or blocks user response if storage is unavailable.
  */
 export async function saveDebugCapture(capture: DebugCapturePayload): Promise<string | null> {
   if (process.env.VISION_DEBUG_SAVE === 'false') return null;
   const bucket = (process.env.VISION_DEBUG_BUCKET || DEFAULT_DEBUG_BUCKET).trim();
   if (!bucket) return null;
 
+  const startMs = Date.now();
+  const deadlineMs = startMs + DEBUG_SAVE_DEADLINE_MS;
+  const remainingMs = () => Math.max(0, deadlineMs - Date.now());
+
   try {
-    const token = await getGcpAccessToken();
-    if (!token) return null;
-
     const decoded = decodeDataUrl(capture.imageDataUrl);
-    if (!decoded) return null;
+    if (!decoded) {
+      logger.warn('vision_debug_capture_invalid_image', {
+        requestId: capture.requestId,
+      });
+      return null;
+    }
 
-    const day = new Date().toISOString().slice(0, 10);
-    const prefix = `captures/${day}/${capture.requestId}`;
+    let token = await getGcpAccessToken(remainingMs());
+    if (!token) {
+      logger.warn('vision_debug_capture_no_token', {
+        requestId: capture.requestId,
+        elapsedMs: Date.now() - startMs,
+      });
+      return null;
+    }
+
+    if (remainingMs() <= 50) {
+      logger.warn('vision_debug_capture_deadline_exceeded', {
+        requestId: capture.requestId,
+        stage: 'token',
+        elapsedMs: Date.now() - startMs,
+      });
+      return null;
+    }
+
+    const nowMs = Date.now();
+    const day = new Date(nowMs).toISOString().slice(0, 10);
+    const invertedTs = String(Math.max(0, 9_999_999_999_999 - nowMs)).padStart(13, '0');
+    const folderId = `${invertedTs}-${capture.requestId}`;
+    const prefix = `captures/${day}/${folderId}`;
     const imgPath = `${prefix}/frame.${decoded.ext}`;
     const metaPath = `${prefix}/result.json`;
 
     const jsonBody = JSON.stringify(
       {
-        savedAt: new Date().toISOString(),
+        savedAt: new Date(nowMs).toISOString(),
         imageObject: `gs://${bucket}/${imgPath}`,
         ...capture.metadata,
       },
@@ -115,24 +265,47 @@ export async function saveDebugCapture(capture: DebugCapturePayload): Promise<st
       2
     );
 
-    const [imgOk, metaOk] = await Promise.all([
-      uploadToGcs(bucket, imgPath, decoded.mime, decoded.bytes, token),
-      uploadToGcs(bucket, metaPath, 'application/json', jsonBody, token),
+    let [imgRes, metaRes] = await Promise.all([
+      uploadToGcs(bucket, imgPath, decoded.mime, decoded.bytes, token, remainingMs()),
+      uploadToGcs(bucket, metaPath, 'application/json', jsonBody, token, remainingMs()),
     ]);
 
-    if (imgOk && metaOk) {
+    // If GCS rejected a stale token with 401 and budget remains, refresh once and retry failed uploads
+    if ((imgRes.status === 401 || metaRes.status === 401) && remainingMs() > 250) {
+      invalidateGcpAccessToken();
+      token = await getGcpAccessToken(remainingMs());
+      if (token && remainingMs() > 100) {
+        const retryImg = imgRes.ok
+          ? Promise.resolve(imgRes)
+          : uploadToGcs(bucket, imgPath, decoded.mime, decoded.bytes, token, remainingMs());
+        const retryMeta = metaRes.ok
+          ? Promise.resolve(metaRes)
+          : uploadToGcs(bucket, metaPath, 'application/json', jsonBody, token, remainingMs());
+        [imgRes, metaRes] = await Promise.all([retryImg, retryMeta]);
+      }
+    }
+
+    if (imgRes.ok && metaRes.ok) {
       return `gs://${bucket}/${prefix}/`;
     }
+
     logger.warn('vision_debug_capture_partial', {
       requestId: capture.requestId,
-      imgOk,
-      metaOk,
       bucket,
+      prefix,
+      elapsedMs: Date.now() - startMs,
+      imgOk: imgRes.ok,
+      imgStatus: imgRes.status,
+      imgError: imgRes.error,
+      metaOk: metaRes.ok,
+      metaStatus: metaRes.status,
+      metaError: metaRes.error,
     });
     return null;
   } catch (err) {
     logger.warn('vision_debug_capture_failed', {
       requestId: capture.requestId,
+      elapsedMs: Date.now() - startMs,
       error: err instanceof Error ? err.message : String(err),
     });
     return null;
@@ -173,21 +346,28 @@ interface GcsListResponse {
   nextPageToken?: string;
 }
 
-async function gcsList(
+async function gcsListOnce(
   bucket: string,
   accessToken: string,
-  params: Record<string, string>
+  params: Record<string, string>,
+  parentSignal?: AbortSignal
 ): Promise<{ ok: true; data: GcsListResponse } | { ok: false; status: number; error: string }> {
+  if (parentSignal?.aborted) {
+    return { ok: false, status: 504, error: 'Debug storage request timed out.' };
+  }
   const qs = new URLSearchParams(params);
   const url = `https://storage.googleapis.com/storage/v1/b/${encodeURIComponent(bucket)}/o?${qs.toString()}`;
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 8000);
+  const { signal, cleanup } = createLinkedAbort(8000, parentSignal);
   try {
     const resp = await fetch(url, {
       method: 'GET',
-      signal: controller.signal,
+      signal,
       headers: { Authorization: `Bearer ${accessToken}` },
     });
+    if (resp.status === 401) {
+      invalidateGcpAccessToken();
+      return { ok: false, status: 401, error: 'GCS access token unauthorized.' };
+    }
     if (!resp.ok) {
       const txt = await resp.text().catch(() => '');
       return {
@@ -199,35 +379,62 @@ async function gcsList(
     const data = (await resp.json()) as GcsListResponse;
     return { ok: true, data };
   } catch (err) {
+    if (parentSignal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
+      return { ok: false, status: 504, error: 'Debug storage request timed out.' };
+    }
     return {
       ok: false,
       status: 502,
       error: err instanceof Error ? err.message : 'GCS list request failed.',
     };
   } finally {
-    clearTimeout(timeout);
+    cleanup();
   }
 }
 
-async function gcsDownload(
+async function gcsList(
+  bucket: string,
+  accessToken: string,
+  params: Record<string, string>,
+  parentSignal?: AbortSignal
+): Promise<{ ok: true; data: GcsListResponse } | { ok: false; status: number; error: string }> {
+  const first = await gcsListOnce(bucket, accessToken, params, parentSignal);
+  if (first.ok || first.status !== 401 || parentSignal?.aborted) {
+    return first;
+  }
+  const refreshed = await getGcpAccessToken(2000, parentSignal);
+  if (!refreshed) {
+    return { ok: false, status: 503, error: 'GCP metadata access token unavailable.' };
+  }
+  return gcsListOnce(bucket, refreshed, params, parentSignal);
+}
+
+async function gcsDownloadOnce(
   bucket: string,
   objectPath: string,
-  accessToken: string
+  accessToken: string,
+  parentSignal?: AbortSignal
 ): Promise<
   | { ok: true; bytes: Buffer; contentType: string }
   | { ok: false; status: number; error: string }
 > {
+  if (parentSignal?.aborted) {
+    return { ok: false, status: 504, error: 'Debug storage request timed out.' };
+  }
   const url = `https://storage.googleapis.com/storage/v1/b/${encodeURIComponent(
     bucket
   )}/o/${encodeURIComponent(objectPath)}?alt=media`;
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 8000);
+  const { signal, cleanup } = createLinkedAbort(8000, parentSignal);
   try {
     const resp = await fetch(url, {
       method: 'GET',
-      signal: controller.signal,
+      signal,
       headers: { Authorization: `Bearer ${accessToken}` },
     });
+    if (resp.status === 401) {
+      invalidateGcpAccessToken();
+      return { ok: false, status: 401, error: 'GCS access token unauthorized.' };
+    }
     if (resp.status === 404) {
       return { ok: false, status: 404, error: 'Capture object not found.' };
     }
@@ -246,37 +453,80 @@ async function gcsDownload(
       contentType: resp.headers.get('content-type') || 'application/octet-stream',
     };
   } catch (err) {
+    if (parentSignal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
+      return { ok: false, status: 504, error: 'Debug storage request timed out.' };
+    }
     return {
       ok: false,
       status: 502,
       error: err instanceof Error ? err.message : 'GCS download request failed.',
     };
   } finally {
-    clearTimeout(timeout);
+    cleanup();
   }
 }
 
+async function gcsDownload(
+  bucket: string,
+  objectPath: string,
+  accessToken: string,
+  parentSignal?: AbortSignal
+): Promise<
+  | { ok: true; bytes: Buffer; contentType: string }
+  | { ok: false; status: number; error: string }
+> {
+  const first = await gcsDownloadOnce(bucket, objectPath, accessToken, parentSignal);
+  if (first.ok || first.status !== 401 || parentSignal?.aborted) {
+    return first;
+  }
+  const refreshed = await getGcpAccessToken(2000, parentSignal);
+  if (!refreshed) {
+    return { ok: false, status: 503, error: 'GCP metadata access token unavailable.' };
+  }
+  return gcsDownloadOnce(bucket, objectPath, refreshed, parentSignal);
+}
+
 export async function listDebugCaptureDays(
-  limitDays = 30
+  limitDays = 30,
+  signal?: AbortSignal
 ): Promise<{ ok: true; days: string[] } | { ok: false; status: number; error: string }> {
   const bucket = getActiveDebugBucket();
   if (!bucket) return { ok: false, status: 503, error: 'Debug bucket not configured.' };
-  const token = await getGcpAccessToken();
+  const token = await getGcpAccessToken(2000, signal);
   if (!token) return { ok: false, status: 503, error: 'GCP metadata access token unavailable.' };
 
-  const res = await gcsList(bucket, token, {
-    prefix: 'captures/',
-    delimiter: '/',
-    fields: 'prefixes',
-  });
-  if (!res.ok) return res;
+  const allPrefixes: string[] = [];
+  let pageToken: string | undefined;
+  let pages = 0;
 
-  const days = (res.data.prefixes ?? [])
-    .map((p) => {
-      const m = /^captures\/(\d{4}-\d{2}-\d{2})\/$/.exec(p);
-      return m ? m[1] : null;
-    })
-    .filter((d): d is string => d !== null)
+  do {
+    if (signal?.aborted) {
+      return { ok: false, status: 504, error: 'Debug storage request timed out.' };
+    }
+    const params: Record<string, string> = {
+      prefix: 'captures/',
+      delimiter: '/',
+      fields: 'prefixes,nextPageToken',
+    };
+    if (pageToken) params.pageToken = pageToken;
+
+    const res = await gcsList(bucket, token, params, signal);
+    if (!res.ok) return res;
+
+    if (res.data.prefixes) {
+      allPrefixes.push(...res.data.prefixes);
+    }
+    pageToken = res.data.nextPageToken;
+    pages++;
+  } while (pageToken && pages < 20);
+
+  const uniqueDays = new Set<string>();
+  for (const p of allPrefixes) {
+    const m = /^captures\/(\d{4}-\d{2}-\d{2})\/$/.exec(p);
+    if (m) uniqueDays.add(m[1]);
+  }
+
+  const days = Array.from(uniqueDays)
     .sort((a, b) => b.localeCompare(a))
     .slice(0, Math.max(1, Math.min(90, limitDays)));
 
@@ -298,13 +548,14 @@ export async function listRecentDebugCaptures(opts: {
   day?: string;
   limit?: number;
   includeResults?: boolean;
+  signal?: AbortSignal;
 }): Promise<
   | { ok: true; bucket: string; daysScanned: string[]; captures: DebugCaptureSummary[] }
   | { ok: false; status: number; error: string }
 > {
   const bucket = getActiveDebugBucket();
   if (!bucket) return { ok: false, status: 503, error: 'Debug bucket not configured.' };
-  const token = await getGcpAccessToken();
+  const token = await getGcpAccessToken(2000, opts.signal);
   if (!token) return { ok: false, status: 503, error: 'GCP metadata access token unavailable.' };
 
   const limit = Math.max(1, Math.min(50, Math.round(opts.limit ?? 20)));
@@ -317,7 +568,7 @@ export async function listRecentDebugCaptures(opts: {
     }
     targetDays = [opts.day];
   } else {
-    const daysRes = await listDebugCaptureDays(7);
+    const daysRes = await listDebugCaptureDays(7, opts.signal);
     if (!daysRes.ok) return daysRes;
     targetDays = daysRes.days;
   }
@@ -326,6 +577,9 @@ export async function listRecentDebugCaptures(opts: {
   const daysScanned: string[] = [];
 
   for (const day of targetDays) {
+    if (opts.signal?.aborted) {
+      return { ok: false, status: 504, error: 'Debug storage request timed out.' };
+    }
     daysScanned.push(day);
     let pageToken: string | undefined;
     let pages = 0;
@@ -338,7 +592,7 @@ export async function listRecentDebugCaptures(opts: {
       };
       if (pageToken) params.pageToken = pageToken;
 
-      const listRes = await gcsList(bucket, token, params);
+      const listRes = await gcsList(bucket, token, params, opts.signal);
       if (!listRes.ok) return listRes;
 
       for (const item of listRes.data.items ?? []) {
@@ -375,7 +629,7 @@ export async function listRecentDebugCaptures(opts: {
 
       pageToken = listRes.data.nextPageToken;
       pages++;
-    } while (pageToken && pages < 4);
+    } while (pageToken && pages < 4 && !opts.signal?.aborted);
 
     if (byKey.size >= limit && !opts.day) {
       break;
@@ -390,6 +644,13 @@ export async function listRecentDebugCaptures(opts: {
     // Bounded parallel fetch of result.json objects (6 at a time)
     const batchSize = 6;
     for (let i = 0; i < sorted.length; i += batchSize) {
+      if (opts.signal?.aborted) {
+        logger.warn('vision_debug_recent_results_aborted', {
+          fetched: i,
+          total: sorted.length,
+        });
+        break;
+      }
       const slice = sorted.slice(i, i + batchSize);
       await Promise.all(
         slice.map(async (entry) => {
@@ -400,16 +661,28 @@ export async function listRecentDebugCaptures(opts: {
           const dl = await gcsDownload(
             bucket,
             `captures/${entry.day}/${entry.id}/result.json`,
-            token
+            token,
+            opts.signal
           );
           if (dl.ok) {
             try {
               entry.result = JSON.parse(dl.bytes.toString('utf8')) as Record<string, unknown>;
-            } catch {
+            } catch (parseErr) {
               entry.result = null;
+              logger.warn('vision_debug_result_parse_failed', {
+                day: entry.day,
+                id: entry.id,
+                error: parseErr instanceof Error ? parseErr.message : String(parseErr),
+              });
             }
           } else {
             entry.result = null;
+            logger.warn('vision_debug_result_download_failed', {
+              day: entry.day,
+              id: entry.id,
+              status: dl.status,
+              error: dl.error,
+            });
           }
         })
       );
@@ -421,7 +694,8 @@ export async function listRecentDebugCaptures(opts: {
 
 export async function readDebugCaptureResult(
   day: string,
-  id: string
+  id: string,
+  signal?: AbortSignal
 ): Promise<
   | { ok: true; day: string; id: string; result: Record<string, unknown> }
   | { ok: false; status: number; error: string }
@@ -431,10 +705,10 @@ export async function readDebugCaptureResult(
   }
   const bucket = getActiveDebugBucket();
   if (!bucket) return { ok: false, status: 503, error: 'Debug bucket not configured.' };
-  const token = await getGcpAccessToken();
+  const token = await getGcpAccessToken(2000, signal);
   if (!token) return { ok: false, status: 503, error: 'GCP metadata access token unavailable.' };
 
-  const dl = await gcsDownload(bucket, `captures/${day}/${id}/result.json`, token);
+  const dl = await gcsDownload(bucket, `captures/${day}/${id}/result.json`, token, signal);
   if (!dl.ok) return dl;
   try {
     const parsed = JSON.parse(dl.bytes.toString('utf8')) as Record<string, unknown>;
@@ -446,7 +720,8 @@ export async function readDebugCaptureResult(
 
 export async function readDebugCaptureFrame(
   day: string,
-  id: string
+  id: string,
+  signal?: AbortSignal
 ): Promise<
   | { ok: true; bytes: Buffer; contentType: string; ext: string }
   | { ok: false; status: number; error: string }
@@ -456,15 +731,20 @@ export async function readDebugCaptureFrame(
   }
   const bucket = getActiveDebugBucket();
   if (!bucket) return { ok: false, status: 503, error: 'Debug bucket not configured.' };
-  const token = await getGcpAccessToken();
+  const token = await getGcpAccessToken(2000, signal);
   if (!token) return { ok: false, status: 503, error: 'GCP metadata access token unavailable.' };
 
   // Find the exact frame.<ext> file under captures/<day>/<id>/
-  const listRes = await gcsList(bucket, token, {
-    prefix: `captures/${day}/${id}/frame.`,
-    maxResults: '5',
-    fields: 'items(name,contentType)',
-  });
+  const listRes = await gcsList(
+    bucket,
+    token,
+    {
+      prefix: `captures/${day}/${id}/frame.`,
+      maxResults: '5',
+      fields: 'items(name,contentType)',
+    },
+    signal
+  );
   if (!listRes.ok) return listRes;
 
   const frameObj = (listRes.data.items ?? []).find(
@@ -476,15 +756,23 @@ export async function readDebugCaptureFrame(
 
   const extMatch = /\.([a-z]+)$/.exec(frameObj.name);
   const ext = extMatch ? extMatch[1] : 'jpg';
-  const dl = await gcsDownload(bucket, frameObj.name, token);
+  const dl = await gcsDownload(bucket, frameObj.name, token, signal);
   if (!dl.ok) return dl;
 
   const fallbackMime =
     ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg';
+  const detectedMime = detectImageMimeFromBytes(dl.bytes);
+  const headerMime = dl.contentType.split(';')[0].trim().toLowerCase();
+  const safeContentType = detectedMime
+    ? detectedMime
+    : ALLOWED_FRAME_MIMES.has(headerMime)
+      ? headerMime
+      : fallbackMime;
+
   return {
     ok: true,
     bytes: dl.bytes,
-    contentType: dl.contentType.startsWith('image/') ? dl.contentType : fallbackMime,
+    contentType: safeContentType,
     ext,
   };
 }
