@@ -407,6 +407,7 @@ test('resync uses skeptical 2-pass audit with unpacked coordinates while calibra
   assert.match(oppDisambigPrompt, /EXACT ORIGIN CHECK/i);
   assert.match(oppDisambigPrompt, /EXACT DESTINATION BASE CHECK/i);
   assert.match(oppDisambigPrompt, /NO EXTRA UNEXPLAINED CHANGES/i);
+  assert.match(oppDisambigPrompt, /CHECK FOR COMBO REPLY/i);
   assert.match(oppDisambigPrompt, /WRONG square/i);
 
   const validJpegBase64 = Buffer.concat([

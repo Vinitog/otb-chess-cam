@@ -821,11 +821,80 @@ export interface OpponentVlmDisambiguationDecision {
   action:
     | 'confirm_opponent'
     | 'confirm_opponent_and_pending_send'
+    | 'needs_resync'
     | 'reject_mismatch'
     | 'reject_unchanged';
   replyMove: MoveDetail | null;
   mismatchHint: string | null;
   reason: string;
+}
+
+/**
+ * Detect whether the local 64-square diff map contains a localized physical change OUTSIDE
+ * the expected opponent move's own footprint (its changed squares and their 1-step oblique
+ * 3D bleed neighbors), excluding uniform global lighting drift.
+ *
+ * Used to prevent a VLM `matched_opponent_move` verdict from silently overwriting the clean
+ * BEFORE reference frame when a second piece (e.g. a fast combo reply by the player) ALSO
+ * moved in the same frame.
+ */
+export function hasUnexplainedExtraBoardChange(
+  opponentMove: MoveDetail,
+  diffScores: readonly number[] | null | undefined,
+  perspectiveBleedDir?: readonly [number, number] | null
+): boolean {
+  if (!diffScores || diffScores.length !== 64) return false;
+
+  // Ignore uniform global lighting/exposure drift across the whole board
+  let mildChanged = 0;
+  let peakDiff = 0;
+  for (let i = 0; i < 64; i++) {
+    const v = diffScores[i] ?? 0;
+    if (v > peakDiff) peakDiff = v;
+    if (v >= 0.25) mildChanged++;
+  }
+  if (mildChanged >= 12 && peakDiff < 0.55) {
+    return false;
+  }
+
+  const baseExplained = new Set<number>(opponentMove.changedSquares);
+  baseExplained.add(squareToIndex(opponentMove.from));
+  baseExplained.add(squareToIndex(opponentMove.to));
+
+  const explained = new Set<number>(baseExplained);
+  if (perspectiveBleedDir) {
+    const [df, dr] = perspectiveBleedDir;
+    if (df !== 0 || dr !== 0) {
+      for (const sqIdx of baseExplained) {
+        const f = (sqIdx % 8) + df;
+        const r = Math.floor(sqIdx / 8) + dr;
+        if (f >= 0 && f < 8 && r >= 0 && r < 8) {
+          explained.add(r * 8 + f);
+        }
+      }
+    }
+  }
+
+  let maxExtra = 0;
+  let secondMaxExtra = 0;
+  let moderateExtraCount = 0;
+  for (let i = 0; i < 64; i++) {
+    if (explained.has(i)) continue;
+    const v = diffScores[i] ?? 0;
+    if (v >= maxExtra) {
+      secondMaxExtra = maxExtra;
+      maxExtra = v;
+    } else if (v > secondMaxExtra) {
+      secondMaxExtra = v;
+    }
+    if (v >= 0.22) moderateExtraCount++;
+  }
+
+  return (
+    (maxExtra >= 0.32 && secondMaxExtra >= 0.16) ||
+    (maxExtra >= 0.28 && moderateExtraCount >= 2) ||
+    maxExtra >= 0.65
+  );
 }
 
 function buildOpponentDiffMismatchHint(
@@ -887,6 +956,14 @@ export function resolveOpponentVlmDisambiguation(
   // Verify the opponent move itself (either primary matched_opponent_move or fallback when combo reply failed)
   const oppCheck = verifyVlmMoveAgainstLocalDiff(opponentMove, diffScores, perspectiveBleedDir);
   if (oppCheck.supported) {
+    if (hasUnexplainedExtraBoardChange(opponentMove, diffScores, perspectiveBleedDir)) {
+      return {
+        action: 'needs_resync',
+        replyMove: null,
+        mismatchHint: null,
+        reason: 'opponent_supported_extra_board_change',
+      };
+    }
     return {
       action: 'confirm_opponent',
       replyMove: null,
@@ -946,6 +1023,28 @@ function computeProbDisagreementScores(
 }
 
 /**
+ * Determine whether neural per-square class probabilities strongly disagree with `referenceFen`.
+ * Requires either strong disagreement on >=1 square or paired disagreement on >=2 squares so mild
+ * single-square neural uncertainty does not spuriously trigger cloud escalation.
+ */
+export function hasNeuralBoardDisagreement(
+  probs: BoardObservation['probs'],
+  referenceFen: string | null | undefined
+): boolean {
+  const probScores = computeProbDisagreementScores(probs, referenceFen);
+  if (!probScores) return false;
+
+  let maxDisagree = 0;
+  let moderateCount = 0;
+  for (let i = 0; i < 64; i++) {
+    const v = probScores[i] ?? 0;
+    if (v > maxDisagree) maxDisagree = v;
+    if (v >= 0.35) moderateCount++;
+  }
+  return maxDisagree >= 0.65 || (maxDisagree >= 0.45 && moderateCount >= 2);
+}
+
+/**
  * Compute per-square change/disagreement scores in [0, 1] for ANY vision engine:
  * - For diff-based / hybrid engines (`ClassicalDiffEngine`, `HybridVisionEngine`), returns `obs.diffScores` directly.
  * - For probabilistic neural engines (`NeuralWasmEngine` / MobileNetV4), computes
@@ -978,20 +1077,31 @@ export function hasObservationBoardChange(
   if (obs.diffScores && obs.diffScores.length === 64 && hasMeaningfulBoardChange(obs.diffScores)) {
     return true;
   }
+  return hasNeuralBoardDisagreement(obs.probs, referenceFen);
+}
 
-  const probScores = computeProbDisagreementScores(obs.probs, referenceFen);
-  if (!probScores) return false;
-
-  let maxDisagree = 0;
-  let moderateCount = 0;
-  for (let i = 0; i < 64; i++) {
-    const v = probScores[i] ?? 0;
-    if (v > maxDisagree) maxDisagree = v;
-    if (v >= 0.35) moderateCount++;
+/**
+ * Choose between differential `disambiguate` (BEFORE vs AFTER) and blind single-frame `resync`
+ * when auto-escalating local CV uncertainty to the VLM.
+ *
+ * When a hybrid observation has a flat diff map (`BEFORE == AFTER`) yet neural probabilities
+ * strongly disagree with `referenceFen`, `BEFORE` is out of sync with `referenceFen` (or neural
+ * is hallucinating). Comparing `BEFORE` vs `AFTER` in `disambiguate` can only return `unchanged`;
+ * a single-frame `resync` is required to read the absolute board state independently of `BEFORE`.
+ */
+export function chooseVlmEscalationMode(
+  obs: Pick<BoardObservation, 'diffScores' | 'probs'> | null | undefined,
+  referenceFen: string | null | undefined
+): 'disambiguate' | 'resync' {
+  if (
+    obs?.diffScores &&
+    obs.diffScores.length === 64 &&
+    !hasMeaningfulBoardChange(obs.diffScores) &&
+    hasNeuralBoardDisagreement(obs.probs, referenceFen)
+  ) {
+    return 'resync';
   }
-  // Require either strong disagreement on >=1 square or paired disagreement on >=2 squares
-  // so mild single-square neural uncertainty does not spuriously trigger cloud escalation.
-  return maxDisagree >= 0.65 || (maxDisagree >= 0.45 && moderateCount >= 2);
+  return 'disambiguate';
 }
 
 export interface AutoEscalationGateInput {

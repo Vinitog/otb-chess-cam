@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   buildShadowLogEntry,
   checkVisionProxyHealth,
+  chooseVlmEscalationMode,
   compareVlmPlacementWithGame,
   computeBoardCropRect,
   computeBoardFingerprint,
@@ -15,7 +16,9 @@ import {
   extractDisambiguationChangedSquares,
   extractTopChangedSquares,
   hasMeaningfulBoardChange,
+  hasNeuralBoardDisagreement,
   hasObservationBoardChange,
+  hasUnexplainedExtraBoardChange,
   isValidFenPlacement,
   refineBoardCornersLocally,
   requestVisionProxy,
@@ -1005,5 +1008,99 @@ describe('VLM Calibration & Sync Client', () => {
     expect(capturedHeaders['X-Firebase-AppCheck']).toBe('test-token-123');
     expect(capturedHeaders['Content-Type']).toBe('application/json');
   });
+
+  it('guards opponent-only VLM confirmation with needs_resync when unexplained extra board changes exist', () => {
+    const preNc6Fen = 'rnbb1rk1/pp3pp1/7p/2P5/2p5/4PN2/PP3PPP/R4RK1 b - - 1 13';
+    const nc6 = resolveUciMove(preNc6Fen, 'b8c6')!;
+
+    // 1. Clean opponent move (plus 1-step oblique bleed neighbor) -> no extra change -> confirm_opponent
+    const cleanOppDiffs = new Array<number>(64).fill(0.02);
+    cleanOppDiffs[squareToIndex('b8')] = 0.55;
+    cleanOppDiffs[squareToIndex('c6')] = 0.62;
+    cleanOppDiffs[squareToIndex('b6')] = 0.38; // 1-step bleed from c6 with dir [-1, 0]
+    expect(hasUnexplainedExtraBoardChange(nc6, cleanOppDiffs, [-1, 0])).toBe(false);
+    expect(
+      resolveOpponentVlmDisambiguation({
+        verdict: 'matched_opponent_move',
+        confidence: 0.98,
+        detectedUci: 'b8c6',
+        opponentMove: nc6,
+        diffScores: cleanOppDiffs,
+        perspectiveBleedDir: [-1, 0],
+      }).action
+    ).toBe('confirm_opponent');
+
+    // 2. Global mild lighting drift across >=12 squares -> ignored, still confirms cleanly
+    const lightingDriftDiffs = new Array<number>(64).fill(0.28);
+    lightingDriftDiffs[squareToIndex('b8')] = 0.52;
+    lightingDriftDiffs[squareToIndex('c6')] = 0.51;
+    expect(hasUnexplainedExtraBoardChange(nc6, lightingDriftDiffs, [-1, 0])).toBe(false);
+
+    // 3. Combo move (Nb8-c6 + Ra1-c1) where VLM missed the White rook move and returned matched_opponent_move:
+    //    must return needs_resync instead of poisoning the BEFORE reference frame!
+    const comboDiffs = new Array<number>(64).fill(0.02);
+    comboDiffs[squareToIndex('b8')] = 0.45;
+    comboDiffs[squareToIndex('c6')] = 0.72;
+    comboDiffs[squareToIndex('a1')] = 0.48;
+    comboDiffs[squareToIndex('c1')] = 0.66;
+    comboDiffs[squareToIndex('b1')] = 0.42;
+    expect(hasUnexplainedExtraBoardChange(nc6, comboDiffs, [-1, 0])).toBe(true);
+    const decision = resolveOpponentVlmDisambiguation({
+      verdict: 'matched_opponent_move',
+      confidence: 0.98,
+      detectedUci: 'b8c6',
+      opponentMove: nc6,
+      diffScores: comboDiffs,
+      perspectiveBleedDir: [-1, 0],
+    });
+    expect(decision.action).toBe('needs_resync');
+    expect(decision.reason).toBe('opponent_supported_extra_board_change');
+
+    // 4. When VLM properly detects the combo move (matched_opponent_and_player_move: a1c1),
+    //    it still confirms both immediately via confirm_opponent_and_pending_send.
+    const comboDetected = resolveOpponentVlmDisambiguation({
+      verdict: 'matched_opponent_and_player_move',
+      confidence: 0.95,
+      detectedUci: 'a1c1',
+      opponentMove: nc6,
+      diffScores: comboDiffs,
+      perspectiveBleedDir: [-1, 0],
+    });
+    expect(comboDetected.action).toBe('confirm_opponent_and_pending_send');
+    expect(comboDetected.replyMove?.uci).toBe('a1c1');
+  });
+
+  it('routes diff-flat neural disagreements to full-board resync instead of looping disambiguate', () => {
+    const expectedFen = 'r1bb1rk1/pp3pp1/2n4p/2P5/2p5/4PN2/PP3PPP/R4RK1 w - - 2 14';
+    const rc1 = resolveUciMove(expectedFen, 'a1c1')!;
+    const flatDiffs = new Array<number>(64).fill(0.01);
+    const activeDiffs = new Array<number>(64).fill(0.01);
+    activeDiffs[squareToIndex('a1')] = 0.55;
+    activeDiffs[squareToIndex('c1')] = 0.68;
+
+    const matchingProbs = fenToSyntheticProbs(expectedFen, 0.96);
+    const rc1Probs = fenToSyntheticProbs(rc1.fenAfter, 0.96);
+
+    // Flat diff + neural sees Rc1 (poisoned BEFORE reference!) -> must choose 'resync'
+    expect(hasNeuralBoardDisagreement(rc1Probs, expectedFen)).toBe(true);
+    expect(
+      chooseVlmEscalationMode({ diffScores: flatDiffs, probs: rc1Probs }, expectedFen)
+    ).toBe('resync');
+
+    // Active diff + neural sees Rc1 (normal move with clean BEFORE) -> fast 'disambiguate'
+    expect(
+      chooseVlmEscalationMode({ diffScores: activeDiffs, probs: rc1Probs }, expectedFen)
+    ).toBe('disambiguate');
+
+    // Flat diff + neural agrees with expectedFen -> 'disambiguate'
+    expect(hasNeuralBoardDisagreement(matchingProbs, expectedFen)).toBe(false);
+    expect(
+      chooseVlmEscalationMode({ diffScores: flatDiffs, probs: matchingProbs }, expectedFen)
+    ).toBe('disambiguate');
+
+    // Classical-Diff-only (no probs) -> 'disambiguate'
+    expect(chooseVlmEscalationMode({ diffScores: flatDiffs }, expectedFen)).toBe('disambiguate');
+  });
 });
+
 

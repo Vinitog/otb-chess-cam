@@ -48,6 +48,7 @@ import {
   analyzeBoardLighting,
   buildShadowLogEntry,
   checkVisionProxyHealth,
+  chooseVlmEscalationMode,
   clearNeuralModelCache,
   compareVlmPlacementWithGame,
   computeBoardFingerprint,
@@ -60,6 +61,7 @@ import {
   estimateBoardCorners,
   evaluateStartBoardSetup,
   extractDisambiguationChangedSquares,
+  hasMeaningfulBoardChange,
   hasObservationBoardChange,
   inferOrientationFromCorners,
   inferUprightPanelOrientation,
@@ -632,6 +634,10 @@ export function useOtbGameController(): OtbGameController {
   const aiEscalationFailedRef = useRef<boolean>(false);
   const lastAiSpokenMismatchFpRef = useRef<Float32Array | null>(null);
   const consecutiveUnchangedRef = useRef<number>(0);
+  const resyncVerifiedCurrentPosKeyRef = useRef<string | null>(null);
+  const runAiVisionTaskRef = useRef<
+    ((mode: VlmMode, trigger: 'manual' | 'periodic') => Promise<void>) | null
+  >(null);
   const runAiDisambiguateRef = useRef<
     ((img: ImageData, obs: BoardObservation) => Promise<void>) | null
   >(null);
@@ -1693,15 +1699,26 @@ export function useOtbGameController(): OtbGameController {
             aiEscalationFailedRef.current = false;
             lastAiSpokenMismatchFpRef.current = null;
             consecutiveUnchangedRef.current = 0;
+            resyncVerifiedCurrentPosKeyRef.current = null;
             setAiVisionError(null);
             setAiVisionLastResult((prev) => (prev?.mode === 'calibrate' ? prev : null));
           }
 
           // Event-driven auto-escalation to Hydrogen when local CV is stuck/uncertain
           const nowMs = Date.now();
+          const hasDiffChange = hasMeaningfulBoardChange(obs.diffScores);
+          if (hasDiffChange) {
+            resyncVerifiedCurrentPosKeyRef.current = null;
+          }
           const hasBoardChange = hasObservationBoardChange(obs, nextSnap.currentFen);
+          const escalationMode = chooseVlmEscalationMode(obs, nextSnap.currentFen);
+          const alreadyVerifiedCurrentByResync =
+            escalationMode === 'resync' &&
+            resyncVerifiedCurrentPosKeyRef.current === posKey &&
+            nextSnap.phase !== 'MISMATCH_RECOVERY';
           const localUncertain =
             !obs.isHandPresent &&
+            !alreadyVerifiedCurrentByResync &&
             (nextSnap.phase === 'MISMATCH_RECOVERY' ||
               (nextSnap.phase === 'YOUR_TURN' && hasBoardChange && !nextSnap.candidateMove) ||
               (nextSnap.phase === 'AWAITING_OPPONENT_EXECUTION' &&
@@ -1735,8 +1752,14 @@ export function useOtbGameController(): OtbGameController {
               frameDiffSinceLastEscalation: fpDiff,
               cooldownMs: effectiveCooldownMs,
             });
-            if (gate.shouldRun && runAiDisambiguateRef.current) {
-              void runAiDisambiguateRef.current(imageData, obs);
+            if (gate.shouldRun) {
+              if (escalationMode === 'resync' && runAiVisionTaskRef.current) {
+                lastEscalatedAtRef.current = nowMs;
+                lastEscalatedFingerprintRef.current = fp;
+                void runAiVisionTaskRef.current('resync', 'periodic');
+              } else if (runAiDisambiguateRef.current) {
+                void runAiDisambiguateRef.current(imageData, obs);
+              }
             }
           } else {
             uncertainSinceMsRef.current = null;
@@ -2574,6 +2597,7 @@ export function useOtbGameController(): OtbGameController {
         let discrepancies: VlmDiscrepancy[] = resp.discrepancies;
         let matchedLegalMove: MoveDetail | null = null;
         let hint: string | null = resp.suggestedHint;
+        let startedPendingSend = false;
 
         if (mode !== 'calibrate' && resp.boardVisible && !resp.handPresent && resp.fenPlacement) {
           const latestSnap = sm.getSnapshot();
@@ -2607,6 +2631,9 @@ export function useOtbGameController(): OtbGameController {
               const actions = sm.confirmOpponentMoveManually(Date.now());
               executeSyncActions(actions, img);
               syncSnapshot();
+              uncertainSinceMsRef.current = null;
+              lastAiSpokenMismatchFpRef.current = null;
+              consecutiveUnchangedRef.current = 0;
             } else if (
               cmp.kind === 'matched_opponent_and_player_move' &&
               cmp.matchedLegalMove &&
@@ -2622,7 +2649,31 @@ export function useOtbGameController(): OtbGameController {
               if (actions.length > 0) executeSyncActions(actions);
               syncSnapshot();
               if (result.ok) {
+                startedPendingSend = true;
+                uncertainSinceMsRef.current = null;
+                lastAiSpokenMismatchFpRef.current = null;
+                consecutiveUnchangedRef.current = 0;
                 hint = `AI confirmed opponent's ${oppSan} — sending ${cmp.matchedLegalMove.san}.`;
+              }
+            } else if (
+              cmp.kind === 'matched_legal_move' &&
+              cmp.matchedLegalMove &&
+              resp.confidence >= 0.85 &&
+              !latestSnap.pendingOpponent &&
+              latestSnap.phase === 'YOUR_TURN'
+            ) {
+              const { result, actions } = sm.startPendingSendFromVlm(
+                cmp.matchedLegalMove.uci,
+                Date.now()
+              );
+              if (actions.length > 0) executeSyncActions(actions);
+              syncSnapshot();
+              if (result.ok) {
+                startedPendingSend = true;
+                uncertainSinceMsRef.current = null;
+                lastAiSpokenMismatchFpRef.current = null;
+                consecutiveUnchangedRef.current = 0;
+                hint = `AI detected ${cmp.matchedLegalMove.san} (${cmp.matchedLegalMove.from} → ${cmp.matchedLegalMove.to}) — sending...`;
               }
             } else if (cmp.kind === 'matched_current' && !latestSnap.pendingOpponent) {
               const eng = visionEngineRef.current;
@@ -2631,6 +2682,15 @@ export function useOtbGameController(): OtbGameController {
               referenceFrameFenRef.current = latestSnap.currentFen;
               sm.acknowledgeReferenceFrame();
               captureRefNextFrameRef.current = false;
+              consecutiveUnchangedRef.current = 0;
+              uncertainSinceMsRef.current = null;
+              lastAiSpokenMismatchFpRef.current = null;
+              resyncVerifiedCurrentPosKeyRef.current = `${latestSnap.gameId ?? ''}|${latestSnap.currentFen}|`;
+              lastEscalatedAtRef.current = Date.now();
+              lastEscalatedFingerprintRef.current = computeBoardFingerprint(
+                img,
+                isBoardCalibratedRef.current ? cornersRef.current : null
+              );
             }
           }
         }
@@ -2641,7 +2701,7 @@ export function useOtbGameController(): OtbGameController {
             setAiVisionError(issueMsg);
           } else if (resp.handPresent) {
             setAiVisionError('Hand detected over the board — remove hand and try again.');
-          } else if (mode !== 'calibrate' && hint) {
+          } else if (mode !== 'calibrate' && hint && !startedPendingSend) {
             audioManagerRef.current?.playCue({
               type: syncKind === 'mismatch' ? 'MISMATCH_WARNING' : 'GAME_EVENT',
               text: hint,
@@ -2693,6 +2753,8 @@ export function useOtbGameController(): OtbGameController {
       syncSnapshot,
     ]
   );
+
+  runAiVisionTaskRef.current = runAiVisionTask;
 
   const aiCalibrateBoard = useCallback(async () => {
     await runAiVisionTask('calibrate', 'manual');
@@ -3122,6 +3184,7 @@ export function useOtbGameController(): OtbGameController {
       setAiVisionBusy('escalate');
 
       const settings = aiVisionSettingsRef.current;
+      let shouldTriggerFollowUpResync = false;
       try {
         const { dataUrl, hasBeforeAfterSplit } = encodeBoardComparisonForVlm(
           referenceFrameImageDataRef.current,
@@ -3275,6 +3338,15 @@ export function useOtbGameController(): OtbGameController {
             if (verdict === 'matched_opponent_and_player_move') {
               hint = `Confirmed opponent's ${oppMove.san} on the board.`;
             }
+          } else if (decision.action === 'needs_resync') {
+            // Opponent move occurred, but local diff also shows unexplained changes outside the
+            // opponent move's footprint (e.g. a fast player reply missed by VLM). Keep the clean
+            // BEFORE reference intact and run a blind full-board resync to read all pieces directly.
+            syncKind = null;
+            matchedLegalMove = null;
+            hint = 'Verifying full board state...';
+            sm.deferOpponentRepeat(Date.now());
+            shouldTriggerFollowUpResync = true;
           } else if (decision.action === 'reject_mismatch') {
             // Local physical diff contradicts VLM's opponent confirmation (e.g. pawn placed on d6
             // instead of e6, or bishop missing from e7): keep reference frame untouched and warn!
@@ -3459,6 +3531,10 @@ export function useOtbGameController(): OtbGameController {
         lastAiRunAtRef.current = Date.now();
         aiVisionBusyRef.current = false;
         setAiVisionBusy(null);
+      }
+
+      if (shouldTriggerFollowUpResync && runAiVisionTaskRef.current) {
+        void runAiVisionTaskRef.current('resync', 'periodic');
       }
     },
     [executeSyncActions, syncSnapshot]
