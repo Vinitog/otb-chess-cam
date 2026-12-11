@@ -1932,13 +1932,14 @@ export function useOtbGameController(): OtbGameController {
             }
           }
 
-          // Step 2 (calibrate_and_sync): read pieces 100% blind on upright cropped cyan-gridded board
+          // Step 2 (calibrate_and_sync): audit pieces on upright cropped cyan-gridded board with square labels
           if (mode === 'calibrate_and_sync' && calResp.boardVisible && !calResp.handPresent) {
             const hasValidCorners = isConvexQuad(activeCorners, 0.01);
             const syncImageBase64 = hasValidCorners
               ? encodeBoardComparisonForVlm(null, img, activeCorners, {
                   maxPanelDim: 768,
                   quality: 0.87,
+                  showSquareLabels: true,
                 }).dataUrl
               : rawImageBase64;
             const syncExpectedOrientation = hasValidCorners
@@ -1964,12 +1965,13 @@ export function useOtbGameController(): OtbGameController {
             resp = syncResp;
           }
         } else {
-          // Pure resync: send upright cropped cyan-gridded board when calibrated
+          // Pure resync: send upright cropped cyan-gridded board with per-square labels when calibrated
           const hasValidCorners = isConvexQuad(activeCorners, 0.01);
           const syncImageBase64 = hasValidCorners
             ? encodeBoardComparisonForVlm(null, img, activeCorners, {
                 maxPanelDim: 768,
                 quality: 0.87,
+                showSquareLabels: true,
               }).dataUrl
             : encodeFrameForVlm(img, 768, 0.82);
           const syncExpectedOrientation = hasValidCorners
@@ -2167,6 +2169,7 @@ export function useOtbGameController(): OtbGameController {
           ? encodeBoardComparisonForVlm(null, frameImg, activeCorners, {
               maxPanelDim: 768,
               quality: 0.87,
+              showSquareLabels: true,
             }).dataUrl
           : encodeFrameForVlm(frameImg, 768, 0.82);
         const expectedOrientation = hasValidCorners

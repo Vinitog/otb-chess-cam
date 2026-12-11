@@ -84,7 +84,7 @@ interface OpenRouterCallParams {
   userPrompt: string;
   imageDataUrl: string;
   fallbackOrientation: 'white' | 'black';
-  reasoningEffort: 'minimal' | 'low';
+  reasoningEffort: 'minimal' | 'low' | 'medium';
   timeoutMs?: number;
 }
 
@@ -417,9 +417,14 @@ export const visionProxy = onRequest(
       hasGridOverlay: payload.hasGridOverlay,
     });
     const fallbackOrientation = payload.expectedOrientation ?? 'white';
-    // Use minimal effort for calibration and low effort for move disambiguation / full FEN resync
-    const reasoningEffort: 'minimal' | 'low' =
-      payload.mode === 'calibrate' ? 'minimal' : 'low';
+    // Use minimal effort for calibration, low for fast Before/After disambiguation,
+    // and medium for full 64-square board resync audits so oblique coordinates are verified accurately.
+    const reasoningEffort: 'minimal' | 'low' | 'medium' =
+      payload.mode === 'calibrate'
+        ? 'minimal'
+        : payload.mode === 'disambiguate'
+          ? 'low'
+          : 'medium';
 
     const primaryPromise = callOpenRouterWithRetry({
       requestId,

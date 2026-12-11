@@ -341,7 +341,7 @@ test('visionDebug serves authenticated days/capture/frame requests and rejects t
   }
 });
 
-test('resync and calibrate_and_sync prompts read blind without expectedFen to prevent confirmation bias', () => {
+test('resync uses skeptical 2-pass audit with unpacked coordinates while calibrate_and_sync reads blind', () => {
   const { buildUserPrompt } = require('../lib/prompts.js');
   const { validateVisionRequest } = require('../lib/validation.js');
 
@@ -354,11 +354,22 @@ test('resync and calibrate_and_sync prompts read blind without expectedFen to pr
     expectedOrientation: 'black',
     hasGridOverlay: true,
   });
-  assert.equal(resyncPrompt.includes(samplePlacement), false);
-  assert.equal(resyncPrompt.includes('matchesExpected'), false);
-  assert.match(resyncPrompt, /blind visual inventory/i);
-  assert.match(resyncPrompt, /blue square grid/i);
+  assert.equal(resyncPrompt.includes(samplePlacement), true);
+  assert.equal(resyncPrompt.includes('Nd6'), true);
+  assert.equal(resyncPrompt.includes('Bg5'), true);
+  assert.match(resyncPrompt, /EMPTY-SQUARE SWEEP/i);
+  assert.match(resyncPrompt, /OCCUPIED-SQUARE VERIFICATION/i);
+  assert.match(resyncPrompt, /NEVER blindly copy/i);
   assert.match(resyncPrompt, /circular BASE/i);
+  assert.match(resyncPrompt, /per-square coordinate labels/i);
+
+  // Without expectedFen, resync falls back cleanly to blind visual inventory
+  const blindResyncPrompt = buildUserPrompt({
+    mode: 'resync',
+    expectedOrientation: 'white',
+    hasGridOverlay: true,
+  });
+  assert.match(blindResyncPrompt, /blind visual inventory/i);
 
   const calSyncPrompt = buildUserPrompt({
     mode: 'calibrate_and_sync',

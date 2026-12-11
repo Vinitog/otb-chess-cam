@@ -31,6 +31,49 @@ CRITICAL 2D & 3D GEOMETRY RULES:
   3. White pieces start on ranks 1-2 (between a1 and h1); Black pieces start on ranks 7-8 (between a8 and h8).
 - Set "orientation": "white" if White's side (ranks 1-2) is closer to the bottom or left of the photo; "black" if Black's side (ranks 7-8) is closer to the bottom.`;
 
+const PIECE_LETTER_NAME: Record<string, string> = {
+  P: 'Pawn',
+  N: 'Knight',
+  B: 'Bishop',
+  R: 'Rook',
+  Q: 'Queen',
+  K: 'King',
+};
+
+function formatExpectedPiecesList(fenPlacement: string): string | null {
+  const ranks = fenPlacement.trim().split('/');
+  if (ranks.length !== 8) return null;
+  const files = 'abcdefgh';
+  const white: string[] = [];
+  const black: string[] = [];
+
+  for (let r = 0; r < 8; r++) {
+    const rankNum = 8 - r;
+    let f = 0;
+    for (const ch of ranks[r]) {
+      if (ch >= '1' && ch <= '8') {
+        f += Number(ch);
+      } else if (f < 8) {
+        const sq = `${files[f]}${rankNum}`;
+        const upper = ch.toUpperCase();
+        const name = PIECE_LETTER_NAME[upper];
+        if (!name) return null;
+        if (ch === upper) {
+          white.push(`${upper === 'P' ? 'P' : upper}${sq}`);
+        } else {
+          black.push(`${upper === 'P' ? 'p' : ch}${sq}`);
+        }
+        f += 1;
+      } else {
+        return null;
+      }
+    }
+    if (f !== 8) return null;
+  }
+
+  return `White: ${white.join(', ') || 'none'} | Black: ${black.join(', ') || 'none'}`;
+}
+
 export function buildUserPrompt(ctx: PromptContext): string {
   const hints: string[] = [];
 
@@ -39,8 +82,6 @@ export function buildUserPrompt(ctx: PromptContext): string {
       `Expected orientation hint: "${ctx.expectedOrientation}" (verify visually from pieces/labels; override if clearly opposite).`
     );
   }
-  // Only supply expectedFen for BEFORE/AFTER move disambiguation — NEVER for resync or
-  // calibrate_and_sync, which MUST read the physical board 100% blind to prevent confirmation bias.
   if (ctx.expectedFen && ctx.mode === 'disambiguate') {
     const placement = ctx.expectedFen.trim().split(/\s+/)[0];
     hints.push(`BEFORE reference position FEN placement (rank 8 to rank 1): "${placement}".`);
@@ -78,8 +119,37 @@ Rules:
 
   if (ctx.mode === 'resync') {
     const gridDesc = ctx.hasGridOverlay
-      ? 'The image is cropped upright around the chessboard with the calibrated 8x8 blue square grid and algebraic rank/file labels (a-h, 1-8) overlaid. For EVERY piece, trace down to its circular BASE on the flat board surface to read the exact blue grid cell it stands on — ignore upper piece tops/heads leaning into adjacent cells!'
+      ? 'The image is cropped upright around the chessboard with the calibrated 8x8 blue square grid, outer rank/file labels (a-h, 1-8), and per-square coordinate labels (a8..h1) stamped in the corner of every cell. For EVERY piece, trace down to its circular BASE on the flat board surface to read the exact labeled cell it stands on — on angled views tall pieces lean 1-2 cells toward the top of the image; ALWAYS use the circular BASE, NEVER the leaning head/crown!'
       : 'Read every physical piece directly from the 8x8 chessboard in the photo, tracing each piece down to its circular BASE on the flat board surface.';
+
+    const expectedPlacement = ctx.expectedFen ? ctx.expectedFen.trim().split(/\s+/)[0] : null;
+    const expectedList = expectedPlacement ? formatExpectedPiecesList(expectedPlacement) : null;
+
+    if (expectedPlacement && expectedList) {
+      return `Task: Perform a strict, skeptical visual audit of the physical chessboard against the expected game position below, and return the TRUE observed "fenPlacement" of what is physically standing on the board.
+${gridDesc}${hintBlock}
+Expected position hypothesis to AUDIT skeptically (DO NOT blindly trust!):
+- Expected FEN placement: "${expectedPlacement}"
+- Expected pieces by square (uppercase=White PNBRQK, lowercase=Black pnbrqk): ${expectedList}
+
+Return ONLY this JSON object:
+{
+  "boardVisible": true,
+  "handPresent": false,
+  "orientation": "white",
+  "fenPlacement": "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR",
+  "confidence": 0.92,
+  "issues": []
+}
+Rules:
+- "fenPlacement" MUST be a valid 8-rank FEN piece-placement string from rank 8 down to rank 1, files a to h (uppercase = White PNBRQK, lowercase = Black pnbrqk, digits 1-8 = empty squares, each rank sums to exactly 8).
+- MANDATORY 2-PASS SKEPTICAL AUDIT:
+  1. EMPTY-SQUARE SWEEP (ANTI-BIAS): Scan EVERY square that is expected to be EMPTY (especially the middle of the board, ranks 3-6, and any open lines) for a piece's circular BASE actually sitting on that cell! Players frequently leave stray pawns from a previous game (e.g. on d5/e6/c3) or play an unsubmitted move. If a piece's circular base is visibly standing on an expected-empty cell, you MUST report that piece there in "fenPlacement"! (Ignore a tall neighboring piece merely leaning across an empty square with no base inside it.)
+  2. OCCUPIED-SQUARE VERIFICATION (ANTI-PARALLAX + ANTI-BIAS): Check EVERY expected piece in the list above at its exact labeled blue grid cell on the flat board plane:
+     - If a piece's circular base stands on its expected labeled cell, KEEP it on that cell — NEVER shift pieces 1 file toward the top of the image because their upper bodies lean into the neighboring row!
+     - If an expected-occupied cell is visibly BARE/EMPTY (no circular base touching that cell), or clearly holds the wrong color or clearly wrong piece type (e.g. swapped Bishop/Knight or King/Queen), you MUST update "fenPlacement" to report what is truly there!
+- NEVER blindly copy Expected FEN when a square is clearly empty or holds a stray/moved/swapped piece, AND NEVER invent false shifts when a piece's circular base is actually sitting on its expected cell.`;
+    }
 
     return `Task: Perform a completely independent, blind visual inventory of ALL physical chess pieces currently standing on the 8x8 board.
 ${gridDesc}${hintBlock}
@@ -94,7 +164,7 @@ Return ONLY this JSON object:
 }
 Rules:
 - "fenPlacement" MUST be a valid 8-rank FEN piece-placement string from rank 8 down to rank 1, files a to h (uppercase = White PNBRQK, lowercase = Black pnbrqk, digits 1-8 = empty squares, each rank sums to exactly 8).
-- Scan methodically rank by rank from rank 8 down to rank 1, file a through file h, verifying each piece's color, silhouette (Pawn, Knight, Bishop, Rook, Queen, King), and the exact square containing its circular BASE.
+- Scan methodically rank by rank from rank 8 down to rank 1, file a through file h, verifying each piece's color, silhouette (Pawn, Knight, Bishop, Rook, Queen, King), and the exact labeled cell containing its circular BASE.
 - Do NOT assume any standard opening or expected position — report ONLY what is visibly standing on each square in this photo.
 - If a square only shows a tall neighboring piece leaning across it (no circular base on that square), that square is EMPTY.`;
   }

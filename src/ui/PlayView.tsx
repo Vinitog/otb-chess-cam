@@ -1445,7 +1445,11 @@ export function PlayView({
                             type="button"
                             className="btn btn-primary"
                             disabled={controller.aiVisionBusy !== null}
-                            onClick={() => void controller.aiResyncBoard({ alsoRecalibrate: true })}
+                            onClick={() =>
+                              void controller.aiResyncBoard({
+                                alsoRecalibrate: !controller.isBoardCalibrated,
+                              })
+                            }
                           >
                             <Sparkles size={16} />{' '}
                             {controller.aiVisionBusy ? 'Scanning…' : 'Re-scan Board'}
@@ -1657,7 +1661,11 @@ export function PlayView({
                     type="button"
                     className="btn btn-secondary btn-sm"
                     disabled={!controller.cameraActive || controller.aiVisionBusy !== null}
-                    onClick={() => void controller.aiResyncBoard({ alsoRecalibrate: true })}
+                    onClick={() =>
+                      void controller.aiResyncBoard({
+                        alsoRecalibrate: !controller.isBoardCalibrated,
+                      })
+                    }
                   >
                     <Sparkles size={14} />{' '}
                     {controller.aiVisionBusy === 'escalate'

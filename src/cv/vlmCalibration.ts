@@ -402,7 +402,12 @@ export function encodeBoardComparisonForVlm(
   beforeFrame: ImageData | null,
   afterFrame: ImageData,
   corners: BoardCorners | null | undefined,
-  options?: { maxPanelDim?: number; quality?: number; padFraction?: number }
+  options?: {
+    maxPanelDim?: number;
+    quality?: number;
+    padFraction?: number;
+    showSquareLabels?: boolean;
+  }
 ): { dataUrl: string; hasBeforeAfterSplit: boolean } {
   if (typeof document === 'undefined') {
     throw new Error('Canvas encoding requires a browser environment.');
@@ -527,6 +532,23 @@ export function encodeBoardComparisonForVlm(
       badge(rankLabel, pLeft[0], pLeft[1]);
       const pRight = applyHomography(H, [8.35, r + 0.5]);
       badge(rankLabel, pRight[0], pRight[1]);
+    }
+
+    if (options?.showSquareLabels) {
+      ctx.font = '700 9px Inter, system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      for (let r = 0; r < 8; r++) {
+        const rankLabel = String(8 - r);
+        for (let f = 0; f < 8; f++) {
+          const sq = `${files[f]}${rankLabel}`;
+          const pt = applyHomography(H, [f + 0.22, r + 0.22]);
+          ctx.fillStyle = 'rgba(2, 6, 23, 0.72)';
+          ctx.fillRect(pt[0] - 8, pt[1] - 5.5, 16, 11);
+          ctx.fillStyle = 'rgba(125, 211, 252, 0.94)';
+          ctx.fillText(sq, pt[0], pt[1] + 0.5);
+        }
+      }
     }
     ctx.restore();
   };
