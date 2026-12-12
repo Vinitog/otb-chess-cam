@@ -55,7 +55,12 @@ const STARTING_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
 const DEFAULT_INIT_TIMEOUT_MS = 120_000;
 const DEFAULT_PREDICT_TIMEOUT_MS = 30_000;
 export const DEFAULT_MAIA3_TEMPERATURE = 1.0;
-export const DEFAULT_MAIA3_TOP_P = 0.95;
+/**
+ * Default nucleus threshold. 1.0 = sample the full Maia policy distribution: the model is
+ * calibrated per Elo over the *whole* distribution, so trimming the tail (e.g. 0.95) removes
+ * mostly human blunders and makes Maia play noticeably above its configured Elo.
+ */
+export const DEFAULT_MAIA3_TOP_P = 1.0;
 
 function normalizeTemperature(value: number | undefined, fallback: number): number {
   if (value === undefined || !Number.isFinite(value)) return fallback;
@@ -118,7 +123,7 @@ export interface Maia3AdapterConfig {
    * - `> 0` (e.g. `0.8`, `1.0`): stochastic sampling for human-like play & variety
    */
   temperature?: number;
-  /** Optional nucleus (top-p) threshold in `(0, 1]` when `temperature > 0`. Default: 0.95. */
+  /** Optional nucleus (top-p) threshold in `(0, 1]` when `temperature > 0`. Default: 1.0 (full distribution, Elo-calibrated). */
   topP?: number;
   /**
    * Natural human-like thinking delay in milliseconds.

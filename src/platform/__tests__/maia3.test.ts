@@ -471,6 +471,16 @@ describe('Maia-3 legal masking, value head, and sampling', () => {
       'd2d4'
     );
 
+    // Default top-p (1.0, full distribution) still lets rare tail moves through: Maia's Elo
+    // calibration depends on occasionally playing low-probability (often blundering) moves.
+    expect(
+      sampleMaia3Move(scored, { temperature: 1.0, topP: DEFAULT_MAIA3_TOP_P, rng: () => 0.999 }).uci
+    ).not.toMatch(/^(e2e4|d2d4|g1f3)$/);
+    // ...whereas the old 0.95 nucleus would never pick them.
+    expect(
+      sampleMaia3Move(scored, { temperature: 1.0, topP: 0.95, rng: () => 0.999 }).uci
+    ).toMatch(/^(e2e4|d2d4|g1f3)$/);
+
     // High temperature flattens distribution, allowing lower-ranked moves
     const highTempMove = sampleMaia3Move(scored, { temperature: 5.0, rng: () => 0.95 });
     expect(highTempMove.uci).not.toBe('e2e4');
@@ -853,7 +863,7 @@ describe('Maia3PlatformAdapter lifecycle', () => {
     await adapter.disconnect();
   });
 
-  it('defaults to Maia-3 23M model tier with heuristic fallback disabled and calibrated sampling (temperature=1.0, topP=0.95)', async () => {
+  it('defaults to Maia-3 23M model tier with heuristic fallback disabled and calibrated sampling (temperature=1.0, topP=1.0 full distribution)', async () => {
     const worker = new MockMaia3Worker();
     const adapter = new Maia3PlatformAdapter({
       thinkingDelayMs: 0,
@@ -870,7 +880,8 @@ describe('Maia3PlatformAdapter lifecycle', () => {
       expect(predictMsg.temperature).toBe(DEFAULT_MAIA3_TEMPERATURE);
       expect(predictMsg.temperature).toBe(1.0);
       expect(predictMsg.topP).toBe(DEFAULT_MAIA3_TOP_P);
-      expect(predictMsg.topP).toBe(0.95);
+      // Elo calibration relies on sampling the full policy distribution (no tail trimming).
+      expect(DEFAULT_MAIA3_TOP_P).toBe(1);
     }
 
     // Non-finite or invalid sampling overrides fall back safely instead of producing NaN logits
@@ -878,7 +889,7 @@ describe('Maia3PlatformAdapter lifecycle', () => {
     await adapter.evaluatePosition(START_FEN);
     const secondPredict = worker.sentMessages.filter((m) => m.type === 'predict').at(-1);
     expect(secondPredict?.type === 'predict' && secondPredict.temperature).toBe(1.0);
-    expect(secondPredict?.type === 'predict' && secondPredict.topP).toBe(0.95);
+    expect(secondPredict?.type === 'predict' && secondPredict.topP).toBe(1);
 
     await adapter.disconnect();
   });
