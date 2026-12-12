@@ -24,6 +24,7 @@ import {
 } from './homography.ts';
 import type { ImageDataLike } from './wakeOnMotion.ts';
 import { getAppCheckTokenHeader, isAppCheckConfigured } from '../platform/firebaseAppCheck.ts';
+import { getLogGameId } from '../platform/logContext.ts';
 
 export { computeUprightPanelRotationDeg };
 
@@ -260,6 +261,8 @@ export interface VlmVisionRequestPayload {
   hasBeforeAfterSplit?: boolean;
   hasGridOverlay?: boolean;
   triggerReason?: string;
+  /** Game id for server-side log correlation. Defaults to the current log context. */
+  gameId?: string | null;
 }
 
 export interface CornerRefinementOptions {
@@ -2803,6 +2806,7 @@ export async function requestVisionProxy(
         hasBeforeAfterSplit: payload.hasBeforeAfterSplit,
         hasGridOverlay: payload.hasGridOverlay,
         triggerReason: payload.triggerReason,
+        gameId: (payload.gameId !== undefined ? payload.gameId : getLogGameId()) ?? undefined,
       }),
     });
 

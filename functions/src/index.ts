@@ -699,6 +699,7 @@ export function createVisionProxyHandler(deps: VisionProxyHandlerDeps = {}) {
           hasBeforeAfterSplit: bodyObj.hasBeforeAfterSplit,
           hasGridOverlay: bodyObj.hasGridOverlay,
           triggerReason: bodyObj.triggerReason,
+          gameId: bodyObj.gameId,
         }
       : req.body;
 
@@ -845,6 +846,7 @@ export function createVisionProxyHandler(deps: VisionProxyHandlerDeps = {}) {
         requestId,
         mode: payload.mode,
         triggerReason: payload.triggerReason ?? null,
+        gameId: payload.gameId ?? null,
         model: primary.model,
         latencyMs: primary.latencyMs,
         initialReasoningEffort: initialReasoningEffort ?? reasoningEffort,
@@ -921,6 +923,7 @@ export function createVisionProxyHandler(deps: VisionProxyHandlerDeps = {}) {
       requestId,
       mode: payload.mode,
       triggerReason: payload.triggerReason ?? null,
+      gameId: payload.gameId ?? null,
       model: payload.model,
       reasoningEffort,
       status,
@@ -958,6 +961,7 @@ export function createVisionProxyHandler(deps: VisionProxyHandlerDeps = {}) {
         requestId,
         mode: payload.mode,
         triggerReason: payload.triggerReason ?? null,
+        gameId: payload.gameId ?? null,
         model: promoted.model,
         latencyMs: promoted.latencyMs,
         reasoningEffort,

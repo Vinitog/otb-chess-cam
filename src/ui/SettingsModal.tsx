@@ -85,8 +85,6 @@ interface SettingsModalProps {
   controller: OtbGameController;
   boardTheme: BoardTheme;
   onSelectBoardTheme: (theme: BoardTheme) => void;
-  showMaiaEval: boolean;
-  onToggleMaiaEval: (next: boolean) => void;
   onOpenCvLab: () => void;
 }
 
@@ -96,8 +94,6 @@ export function SettingsModal({
   controller,
   boardTheme,
   onSelectBoardTheme,
-  showMaiaEval,
-  onToggleMaiaEval,
   onOpenCvLab,
 }: SettingsModalProps) {
   const [devMode, setDevMode] = useState<boolean>(() => loadInitialDevMode());
@@ -399,18 +395,6 @@ export function SettingsModal({
                 checked={controller.wakeLockSupported && controller.wakeLockEnabled}
                 disabled={!controller.wakeLockSupported}
                 onChange={() => void controller.toggleWakeLock()}
-              />
-            </label>
-
-            <label className="toggle-row">
-              <span>
-                <strong>Win Probability Bar</strong>
-                <small>Off by default for authentic over-the-board play</small>
-              </span>
-              <input
-                type="checkbox"
-                checked={showMaiaEval}
-                onChange={(e) => onToggleMaiaEval(e.target.checked)}
               />
             </label>
           </div>

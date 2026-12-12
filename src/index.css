@@ -922,46 +922,6 @@ code {
   }
 }
 
-.maia-eval-card {
-  display: flex;
-  flex-direction: column;
-  gap: 0.4rem;
-  padding: 0.65rem 0.85rem;
-  border-radius: var(--radius-md);
-  background: var(--bg-surface);
-  border: 1px solid var(--border-subtle);
-}
-
-.maia-eval-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  font-size: 0.78rem;
-}
-
-.maia-eval-title {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.35rem;
-  font-weight: 600;
-  color: var(--cyan);
-}
-
-.eval-bar-track {
-  height: 8px;
-  width: 100%;
-  border-radius: 999px;
-  background: #1f2937;
-  overflow: hidden;
-  border: 1px solid var(--border-subtle);
-}
-
-.eval-bar-white {
-  height: 100%;
-  background: linear-gradient(90deg, #f8fafc, #cbd5e1);
-  transition: width 320ms var(--ease-spring);
-}
-
 .chessboard-shell {
   display: flex;
   flex-direction: column;
@@ -1583,6 +1543,34 @@ a.btn {
   min-height: 36px;
   padding: 0.35rem 0.72rem;
   font-size: 0.79rem;
+}
+
+.btn-xs {
+  padding: 0.2rem 0.5rem;
+  font-size: 0.72rem;
+  min-height: 0;
+  gap: 0.25rem;
+}
+
+/* Game ID chip (game-over banner and More drawer) */
+.game-id-row {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  margin-top: 0.5rem;
+}
+
+.game-id-code {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 0.75rem;
+  padding: 0.15rem 0.45rem;
+  border-radius: var(--radius-sm, 6px);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  user-select: all;
+  overflow-wrap: anywhere;
+  max-width: 100%;
 }
 
 .btn-lg {
@@ -2869,7 +2857,6 @@ a.btn {
 
   .drawer-collapse,
   .progress-fill,
-  .eval-bar-white,
   .vf-stillness-fill {
     transition-duration: 0.01ms !important;
     transition-delay: 0ms !important;

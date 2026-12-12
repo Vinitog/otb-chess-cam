@@ -160,15 +160,6 @@ export function findCheckedKingSquare(fen: string): SquareName | null {
   }
 }
 
-/**
- * Returns the Lichess PGN import / analysis URL.
- * Paired with copying the game PGN to clipboard so players can paste and analyze
- * full games of any length with headers intact.
- */
-export function buildLichessAnalysisUrl(_pgn: string): string {
-  return LICHESS_PASTE_URL;
-}
-
 const GAME_STATUS_LABELS: Readonly<Record<string, string>> = {
   mate: 'Checkmate',
   resign: 'Resignation',

@@ -40,6 +40,8 @@ export interface ValidatedVisionRequest {
   hasBeforeAfterSplit?: boolean;
   hasGridOverlay?: boolean;
   triggerReason?: string;
+  /** Client game id, used only for log correlation. */
+  gameId?: string;
 }
 
 export interface VisionDiscrepancy {
@@ -524,6 +526,11 @@ export function validateVisionRequest(
       .slice(0, 120);
     if (cleanedReason) triggerReason = cleanedReason;
   }
+  let gameId: string | undefined;
+  if (typeof rec.gameId === 'string') {
+    const cleanedGameId = rec.gameId.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 64);
+    if (cleanedGameId) gameId = cleanedGameId;
+  }
 
   return {
     ok: true,
@@ -541,6 +548,7 @@ export function validateVisionRequest(
       hasBeforeAfterSplit,
       hasGridOverlay,
       triggerReason,
+      gameId,
     },
   };
 }

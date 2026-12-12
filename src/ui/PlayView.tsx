@@ -8,6 +8,7 @@ import {
   ChevronUp,
   Clock,
   Copy,
+  Download,
   ExternalLink,
   Flag,
   Globe,
@@ -18,6 +19,7 @@ import {
   Play,
   RefreshCw,
   RotateCcw,
+  Share2,
   ShieldAlert,
   Sparkles,
   Undo2,
@@ -33,9 +35,18 @@ import { MAIA3_ELO_MAX, MAIA3_ELO_MIN } from '../platform/maia3.ts';
 import type { BoardArrow, BoardTheme } from './ChessBoard2D.tsx';
 import { ChessBoard2D } from './ChessBoard2D.tsx';
 import { CameraAlignCard } from './CameraAlignCard.tsx';
-import { buildPgnFromHistory, formatClockMs } from './cameraUtils.ts';
+import { formatClockMs } from './cameraUtils.ts';
 import {
-  buildLichessAnalysisUrl,
+  buildGamePgn,
+  buildLichessOpenUrl,
+  buildPgnFileName,
+  buildShareText,
+  CHESS_COM_ANALYSIS_URL,
+  copyText,
+  downloadTextFile,
+  shareGameText,
+} from './gameExport.ts';
+import {
   computeMaterialState,
   formatGameStatus,
   type CapturedPieceType,
@@ -45,7 +56,6 @@ import type { OtbGameController } from './useOtbGameController.ts';
 
 export interface PlayViewProps {
   controller: OtbGameController;
-  showMaiaEval: boolean;
   boardTheme?: BoardTheme;
   onBackLayersChange?: (layers: readonly BackLayer[]) => void;
 }
@@ -172,7 +182,6 @@ function CapturedMaterialStrip({
 
 export function PlayView({
   controller,
-  showMaiaEval,
   boardTheme = 'green',
   onBackLayersChange,
 }: PlayViewProps) {
@@ -209,7 +218,9 @@ export function PlayView({
   const [modalManualAdjust, setModalManualAdjust] = useState<boolean>(false);
   const [showMoreDrawer, setShowMoreDrawer] = useState<boolean>(false);
   const [showLeaveGameConfirm, setShowLeaveGameConfirm] = useState<boolean>(false);
-  const [copiedPgn, setCopiedPgn] = useState<boolean>(false);
+  /** Short-lived confirmation for export actions ("pgn", "id", "shared", ...). */
+  const [exportFlash, setExportFlash] = useState<string | null>(null);
+  const copiedPgn = exportFlash === 'pgn';
   const [dismissedAiSyncTs, setDismissedAiSyncTs] = useState<number | null>(null);
   const [selectedSimUci, setSelectedSimUci] = useState<string>('');
 
@@ -543,47 +554,50 @@ export function PlayView({
       snapshot.phase === 'MISMATCH_RECOVERY' ||
       (snapshot.phase === 'TIME_SCRAMBLE' && currentTurn === snapshot.playerColor));
 
-  const pgnText = useMemo(() => {
-    const isUnfinishedStatus =
-      snapshot.status === 'aborted' || snapshot.status === 'noStart';
-    const resultStr =
-      snapshot.phase === 'GAME_OVER' && !isUnfinishedStatus
-        ? snapshot.winner === 'w'
-          ? '1-0'
-          : snapshot.winner === 'b'
-            ? '0-1'
-            : '1/2-1/2'
-        : '*';
-    const whiteName = playerIsWhite ? 'You' : snapshot.opponentName ?? 'Opponent';
-    const blackName = playerIsWhite ? snapshot.opponentName ?? 'Opponent' : 'You';
-    return buildPgnFromHistory(snapshot.moveHistory, {
-      whiteName,
-      blackName,
-      result: resultStr,
-    });
-  }, [
-    snapshot.moveHistory,
-    snapshot.phase,
-    snapshot.status,
-    snapshot.winner,
-    snapshot.opponentName,
-    playerIsWhite,
-  ]);
+  const pgnText = useMemo(
+    () => buildGamePgn(snapshot, { platformId: controller.platformId }),
+    [snapshot, controller.platformId]
+  );
+  const lichessOpen = useMemo(
+    () => buildLichessOpenUrl(snapshot, controller.platformId),
+    [snapshot, controller.platformId]
+  );
+
+  const flashExport = (key: string) => {
+    setExportFlash(key);
+    if (copyTimerRef.current) {
+      clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = setTimeout(() => {
+      setExportFlash(null);
+      copyTimerRef.current = null;
+    }, 1800);
+  };
 
   const handleCopyPgn = async () => {
-    try {
-      await navigator.clipboard.writeText(pgnText);
-      setCopiedPgn(true);
-      if (copyTimerRef.current) {
-        clearTimeout(copyTimerRef.current);
-      }
-      copyTimerRef.current = setTimeout(() => {
-        setCopiedPgn(false);
-        copyTimerRef.current = null;
-      }, 1800);
-    } catch {
-      // Ignore clipboard failures
-    }
+    flashExport((await copyText(pgnText)) ? 'pgn' : 'copy-failed');
+  };
+
+  const handleCopyGameId = async () => {
+    if (snapshot.gameId) flashExport((await copyText(snapshot.gameId)) ? 'id' : 'copy-failed');
+  };
+
+  const handleShareGame = async () => {
+    const outcome = await shareGameText(
+      'Overboard game',
+      buildShareText(snapshot.gameId, pgnText)
+    );
+    if (outcome) flashExport(outcome);
+  };
+
+  const handleDownloadPgn = () => {
+    downloadTextFile(buildPgnFileName(snapshot.gameId), pgnText);
+    flashExport('download');
+  };
+
+  /** Chess.com has no deep-link import: copy the PGN, then open its analysis board to paste. */
+  const handleOpenChessCom = () => {
+    void handleCopyPgn();
   };
 
   const movePairs = useMemo(() => {
@@ -1670,21 +1684,65 @@ export function PlayView({
                         <RotateCcw size={15} /> New Setup
                       </button>
                     )}
+                  </div>
+                  {snapshot.gameId && (
+                    <div className="game-id-row">
+                      <span className="field-label">Game ID</span>
+                      <code className="game-id-code" title={snapshot.gameId}>
+                        {snapshot.gameId}
+                      </code>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-xs"
+                        onClick={() => void handleCopyGameId()}
+                      >
+                        <Copy size={13} /> {exportFlash === 'id' ? 'Copied!' : 'Copy'}
+                      </button>
+                    </div>
+                  )}
+                  <div className="banner-actions">
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => void handleShareGame()}
+                    >
+                      <Share2 size={14} />{' '}
+                      {exportFlash === 'shared'
+                        ? 'Shared!'
+                        : exportFlash === 'copied'
+                          ? 'Copied to share!'
+                          : 'Share'}
+                    </button>
                     <button
                       type="button"
                       className="btn btn-ghost btn-sm"
                       onClick={() => void handleCopyPgn()}
                     >
-                      <Copy size={14} /> {copiedPgn ? 'Copied PGN!' : 'Copy PGN'}
+                      <Copy size={14} />{' '}
+                      {copiedPgn ? 'Copied PGN!' : exportFlash === 'copy-failed' ? 'Copy failed' : 'Copy PGN'}
+                    </button>
+                    <button type="button" className="btn btn-ghost btn-sm" onClick={handleDownloadPgn}>
+                      <Download size={14} /> {exportFlash === 'download' ? 'Saved!' : 'Download PGN'}
                     </button>
                     <a
-                      href={buildLichessAnalysisUrl(pgnText)}
+                      href={lichessOpen.url}
                       target="_blank"
                       rel="noopener noreferrer"
                       className="btn btn-ghost btn-sm"
-                      onClick={() => void handleCopyPgn()}
+                      onClick={lichessOpen.needsPaste ? () => void handleCopyPgn() : undefined}
+                      title={lichessOpen.needsPaste ? 'Copies the PGN, then paste it on Lichess' : undefined}
                     >
-                      <ExternalLink size={14} /> Analyze on Lichess
+                      <ExternalLink size={14} /> Open in Lichess
+                    </a>
+                    <a
+                      href={CHESS_COM_ANALYSIS_URL}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="btn btn-ghost btn-sm"
+                      onClick={handleOpenChessCom}
+                      title="Copies the PGN, then paste it into Chess.com analysis"
+                    >
+                      <ExternalLink size={14} /> Open in Chess.com
                     </a>
                   </div>
                 </div>
@@ -1867,7 +1925,33 @@ export function PlayView({
                       >
                         <Copy size={14} /> {copiedPgn ? 'Copied!' : 'Copy PGN'}
                       </button>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        tabIndex={showMoreDrawer ? 0 : -1}
+                        onClick={() => void handleShareGame()}
+                      >
+                        <Share2 size={14} />{' '}
+                        {exportFlash === 'shared' || exportFlash === 'copied' ? 'Shared!' : 'Share'}
+                      </button>
                     </div>
+
+                    {snapshot.gameId && (
+                      <div className="game-id-row">
+                        <span className="field-label">Game ID</span>
+                        <code className="game-id-code" title={snapshot.gameId}>
+                          {snapshot.gameId}
+                        </code>
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-xs"
+                          tabIndex={showMoreDrawer ? 0 : -1}
+                          onClick={() => void handleCopyGameId()}
+                        >
+                          <Copy size={13} /> {exportFlash === 'id' ? 'Copied!' : 'Copy'}
+                        </button>
+                      </div>
+                    )}
 
                     {movePairs.length > 0 && (
                       <div className="stack-xs">
@@ -2030,26 +2114,6 @@ export function PlayView({
                 <span>{formatClockMs(opponentClockMs)}</span>
               </div>
             </div>
-
-            {showMaiaEval && controller.platformId === 'maia3' && controller.maiaEval && (
-              <div className="maia-eval-card">
-                <div className="maia-eval-header">
-                  <span className="maia-eval-title">
-                    <Sparkles size={13} /> Win Probability
-                  </span>
-                  <span className="mono-sm">
-                    W {Math.round(controller.maiaEval.whiteWinProb * 100)}% · D{' '}
-                    {Math.round(controller.maiaEval.drawProb * 100)}%
-                  </span>
-                </div>
-                <div className="eval-bar-track">
-                  <div
-                    className="eval-bar-white"
-                    style={{ width: `${Math.round(controller.maiaEval.whiteWinProb * 100)}%` }}
-                  />
-                </div>
-              </div>
-            )}
 
             <ChessBoard2D
               fen={snapshot.currentFen}

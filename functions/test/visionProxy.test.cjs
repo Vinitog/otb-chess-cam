@@ -1031,3 +1031,17 @@ test('visionProxy uses concise piece-audit system prompt for resync/disambiguate
     else process.env.FUNCTIONS_EMULATOR = prevEmu;
   }
 });
+
+test('validateVisionRequest keeps a sanitized gameId for log correlation', () => {
+  const ok = validateVisionRequest(
+    { mode: 'calibrate', imageBase64: VALID_JPEG_DATA_URL, gameId: 'abcd1234"; DROP\n' },
+    DEFAULT_OPENROUTER_MODEL
+  );
+  assert.equal(ok.ok, true);
+  assert.equal(ok.value.gameId, 'abcd1234DROP');
+  const none = validateVisionRequest(
+    { mode: 'calibrate', imageBase64: VALID_JPEG_DATA_URL, gameId: '!!!' },
+    DEFAULT_OPENROUTER_MODEL
+  );
+  assert.equal(none.value.gameId, undefined);
+});

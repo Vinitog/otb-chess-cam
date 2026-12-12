@@ -31,7 +31,6 @@ export function App() {
   const controller = useOtbGameController();
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
   const [showCvLab, setShowCvLab] = useState<boolean>(false);
-  const [showMaiaEval, setShowMaiaEval] = useState<boolean>(false);
   const [boardTheme, setBoardThemeState] = useState<BoardTheme>(() => loadSavedBoardTheme());
 
   const handleSelectBoardTheme = useCallback((next: BoardTheme) => {
@@ -171,7 +170,6 @@ export function App() {
         ) : (
           <PlayView
             controller={controller}
-            showMaiaEval={showMaiaEval}
             boardTheme={boardTheme}
             onBackLayersChange={registerPlayBackLayers}
           />
@@ -185,8 +183,6 @@ export function App() {
         controller={controller}
         boardTheme={boardTheme}
         onSelectBoardTheme={handleSelectBoardTheme}
-        showMaiaEval={showMaiaEval}
-        onToggleMaiaEval={setShowMaiaEval}
         onOpenCvLab={() => setShowCvLab(true)}
       />
     </div>
