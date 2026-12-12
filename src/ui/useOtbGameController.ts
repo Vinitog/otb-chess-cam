@@ -1,5 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Chess } from 'chess.js';
+import { useCallback, useEffect, useMemo, useRef } from 'react';
 import type {
   AudioCue,
   BoardCorners,
@@ -7,776 +6,305 @@ import type {
   BoardOrientation,
   BoardVisionEngine,
   GameSyncOutputAction,
-  GameSyncSnapshot,
-  MoveDetail,
   PlatformEvent,
   PlayerColor,
   StartGameConfig,
 } from '../types/index.ts';
-import { GameSyncStateMachine } from '../core/gameSyncStateMachine.ts';
 import {
   enumerateLegalMoves,
-  resolveUciMove,
   STARTING_FEN,
 } from '../core/legalMoveTracker.ts';
 import {
-  AudioFeedbackManager,
-  DEFAULT_AUDIO_SETTINGS,
-  type AudioEventLogEntry,
   type AudioFeedbackSettings,
-  type SpeechDiagnostics,
-  type SpeechErrorInfo,
 } from '../audio/index.ts';
 import {
   clientTelemetry,
   installGlobalErrorTelemetry,
-  VisionLatencyTracker,
 } from '../platform/clientTelemetry.ts';
 import {
-  DEFAULT_MAIA3_TEMPERATURE,
-  Maia3PlatformAdapter,
-  type Maia3LoadProgress,
-  type Maia3ScoredMove,
-  type Maia3ValueEval,
-} from '../platform/maia3.ts';
-import {
-  LichessPlatformAdapter,
-  type LichessAccountInfo,
-  type LichessChallengeInfo,
-  type LichessOngoingGame,
-} from '../platform/lichess.ts';
-import {
-  ALLOWED_VLM_MODEL_IDS,
   ClassicalDiffEngine,
-  DEFAULT_AI_VISION_SETTINGS,
   HybridVisionEngine,
   NeuralWasmEngine,
   SimulatedCameraEngine,
   analyzeBoardLighting,
-  buildShadowLogEntry,
   checkVisionProxyHealth,
-  chooseVlmEscalationMode,
   clearNeuralModelCache,
-  compareVlmPlacementWithGame,
   computeBoardFingerprint,
   computeFingerprintDiff,
   computeFrameFingerprint,
-  computeMeanCornerShift,
-  computeObservationSquareChangeScores,
-  encodeBoardComparisonForVlm,
-  encodeFrameForVlm,
   estimateBoardCorners,
-  evaluateStartBoardSetup,
-  extractDisambiguationChangedSquares,
-  hasMeaningfulBoardChange,
-  hasObservationBoardChange,
   inferOrientationFromCorners,
-  inferUprightPanelOrientation,
   isConvexQuad,
-  refineBoardCornersLocally,
-  requestVisionProxy,
-  resolveOpponentVlmDisambiguation,
   rotateCorners180,
-  shouldAutoEscalateToVlm,
-  shouldSpeakDisambiguateMismatch,
   shouldTriggerPeriodicVlmSync,
   summarizeShadowComparisons,
   verifyBoardSetupLocally,
-  verifyVlmMoveAgainstLocalDiff,
   type AiVisionSettings,
-  type LightingDiagnostics,
-  type NeuralDownloadProgress,
-  type ShadowComparisonLogEntry,
-  type ShadowComparisonSummary,
   type VisionEngineId,
-  type VlmDiscrepancy,
   type VlmMode,
-  type VlmModelId,
-  type VlmProxyHealth,
-  type VlmShadowComparison,
-  type VlmSyncMatchKind,
 } from '../cv/index.ts';
 import {
-  DEFAULT_BOARD_CORNERS,
   DEFAULT_CAMERA_ZOOM,
   applyTrackZoom,
   enumerateVideoDevices,
   extractSquareHeatmap,
   readTrackZoomCapabilities,
   requestCameraStream,
-  resolveGameStartOrientationAndCorners,
   stopMediaStreamTracks,
   watchStreamEnded,
   syncEngineOrientationAndCorners,
   transitionCanonicalCorners,
-  type CameraDeviceOption,
-  type CameraZoomState,
-  type ExtractedHeatmap,
 } from './cameraUtils.ts';
 
-export type PlatformId = 'maia3' | 'lichess';
+import { useControllerStore } from './controller/useControllerStore.ts';
+import { createControllerCtx, type ControllerCtx } from './controller/context.ts';
+import { applySyncActions } from './controller/syncActions.ts';
+import { runAiVisionTaskImpl } from './controller/aiVisionTask.ts';
+import { runStartSetupCheckImpl } from './controller/setupCheck.ts';
+import { runAiDisambiguateImpl } from './controller/disambiguate.ts';
+import { handleFrameObservation } from './controller/frameLoop.ts';
+import { handlePlatformEvent as applyPlatformEvent } from './controller/platformEvents.ts';
+import { runSyncTick } from './controller/tickLoop.ts';
+import {
+  DEFAULT_BOARD_SETUP_CHECK,
+  DEFAULT_NEURAL_PROGRESS,
+  type Maia3UiSettings,
+  type OtbGameController,
+  type PlatformId,
+} from './controller/types.ts';
+import {
+  AI_SHADOW_LOG_STORAGE_KEY,
+  AI_VISION_SETTINGS_STORAGE_KEY,
+} from './controller/persistence.ts';
 
-export interface Maia3UiSettings {
-  maiaElo: number;
-  playerElo: number;
-  temperature: number;
-}
+export type {
+  AiVisionLastResult,
+  BoardSetupCheckState,
+  Maia3UiSettings,
+  OtbGameController,
+  PlatformId,
+  VisionInvocationLogEntry,
+} from './controller/types.ts';
 
-export interface AiVisionLastResult {
-  mode: VlmMode;
-  trigger: 'manual' | 'periodic';
-  timestamp: number;
-  latencyMs: number;
-  model: string;
-  boardVisible: boolean;
-  handPresent: boolean;
-  orientation: BoardOrientation;
-  confidence: number;
-  cornersUpdated: boolean;
-  refinedLocally: boolean;
-  meanRefinementShift: number;
-  issues: string[];
-  fenPlacement: string | null;
-  syncKind: VlmSyncMatchKind | null;
-  discrepancies: VlmDiscrepancy[];
-  matchedLegalMove: MoveDetail | null;
-  hint: string | null;
-  fallbackUsed: boolean;
-  fallbackFromModel: string | null;
-  shadowComparison: VlmShadowComparison | null;
-  fen?: string;
-  gameId?: string | null;
-}
-
-export interface BoardSetupCheckState {
-  status: 'idle' | 'checking' | 'ok' | 'mismatch';
-  gameId: string | null;
-  hint: string | null;
-  discrepancies: VlmDiscrepancy[];
-  checkedAtMs: number;
-  source?: 'local_neural' | 'cached_precheck' | 'cloud_vlm' | null;
-}
-
-export interface VisionInvocationLogEntry {
-  timestamp: number;
-  source: 'local_neural' | 'cached_precheck' | 'cloud_vlm';
-  mode: VlmMode | 'setup_check';
-  triggerReason: string;
-  latencyMs: number;
-  outcome: 'ok' | 'mismatch' | 'skipped' | 'error';
-  model?: string;
-  details?: string;
-}
-
-const DEFAULT_BOARD_SETUP_CHECK: BoardSetupCheckState = {
-  status: 'idle',
-  gameId: null,
-  hint: null,
-  discrepancies: [],
-  checkedAtMs: 0,
-  source: null,
-};
-
-const AI_VISION_SETTINGS_STORAGE_KEY = 'otb_ai_vision_settings_v2';
-const AI_SHADOW_LOG_STORAGE_KEY = 'otb_ai_shadow_log_v1';
-const AI_INVOCATION_LOG_STORAGE_KEY = 'otb_vision_invocation_log_v1';
-const MAX_SHADOW_LOG_ENTRIES = 50;
-const MAX_INVOCATION_LOG_ENTRIES = 60;
-
-function loadSavedAiVisionSettings(): AiVisionSettings {
-  if (typeof window === 'undefined') {
-    return { ...DEFAULT_AI_VISION_SETTINGS };
-  }
-  try {
-    const raw = window.localStorage?.getItem(AI_VISION_SETTINGS_STORAGE_KEY);
-    if (!raw) return { ...DEFAULT_AI_VISION_SETTINGS };
-    const parsed = JSON.parse(raw) as Partial<AiVisionSettings>;
-    const model: VlmModelId =
-      typeof parsed.model === 'string' && ALLOWED_VLM_MODEL_IDS.has(parsed.model)
-        ? (parsed.model as VlmModelId)
-        : DEFAULT_AI_VISION_SETTINGS.model;
-    const shadowModel: VlmModelId =
-      typeof parsed.shadowModel === 'string' && ALLOWED_VLM_MODEL_IDS.has(parsed.shadowModel)
-        ? (parsed.shadowModel as VlmModelId)
-        : DEFAULT_AI_VISION_SETTINGS.shadowModel;
-    return {
-      model,
-      autoEscalateOnUncertain:
-        typeof parsed.autoEscalateOnUncertain === 'boolean'
-          ? parsed.autoEscalateOnUncertain
-          : DEFAULT_AI_VISION_SETTINGS.autoEscalateOnUncertain,
-      shadowCompareEnabled:
-        typeof parsed.shadowCompareEnabled === 'boolean'
-          ? parsed.shadowCompareEnabled
-          : DEFAULT_AI_VISION_SETTINGS.shadowCompareEnabled,
-      shadowModel,
-      periodicIntervalSec:
-        parsed.periodicIntervalSec === 0 ||
-        parsed.periodicIntervalSec === 30 ||
-        parsed.periodicIntervalSec === 60 ||
-        parsed.periodicIntervalSec === 120
-          ? parsed.periodicIntervalSec
-          : DEFAULT_AI_VISION_SETTINGS.periodicIntervalSec,
-      onlyWhenChangedOrUncertain:
-        typeof parsed.onlyWhenChangedOrUncertain === 'boolean'
-          ? parsed.onlyWhenChangedOrUncertain
-          : DEFAULT_AI_VISION_SETTINGS.onlyWhenChangedOrUncertain,
-      autoRefineCorners:
-        typeof parsed.autoRefineCorners === 'boolean'
-          ? parsed.autoRefineCorners
-          : DEFAULT_AI_VISION_SETTINGS.autoRefineCorners,
-    };
-  } catch {
-    return { ...DEFAULT_AI_VISION_SETTINGS };
-  }
-}
-
-function loadSavedShadowLog(): ShadowComparisonLogEntry[] {
-  if (typeof window === 'undefined') return [];
-  try {
-    const raw = window.localStorage?.getItem(AI_SHADOW_LOG_STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as ShadowComparisonLogEntry[]).slice(-MAX_SHADOW_LOG_ENTRIES) : [];
-  } catch {
-    return [];
-  }
-}
-
-function loadSavedInvocationLog(): VisionInvocationLogEntry[] {
-  if (typeof window === 'undefined') return [];
-  try {
-    const raw = window.localStorage?.getItem(AI_INVOCATION_LOG_STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed)
-      ? (parsed as VisionInvocationLogEntry[]).slice(-MAX_INVOCATION_LOG_ENTRIES)
-      : [];
-  } catch {
-    return [];
-  }
-}
-
-interface WakeLockSentinelLike {
-  released?: boolean;
-  release(): Promise<void>;
-  addEventListener?(type: 'release', listener: () => void): void;
-}
-
-const DEFAULT_NEURAL_PROGRESS: NeuralDownloadProgress = {
-  stage: 'idle',
-  loadedBytes: 0,
-  totalBytes: 21_784_640,
-  percent: 0,
-  message: 'Not loaded yet',
-  cached: false,
-  threaded: false,
-};
-
-export interface OtbGameController {
-  // Core sync state
-  snapshot: GameSyncSnapshot;
-  repeatCountdownMs: number;
-  repeatIntervalMs: number;
-  setRepeatIntervalMs: (ms: number) => void;
-  legalMoves: MoveDetail[];
-  shouldOfferTimeScramble: boolean;
-  dismissTimeScrambleOffer: () => void;
-
-  // Platform state & controls
-  platformId: PlatformId;
-  setPlatformId: (id: PlatformId) => void;
-  platformConnected: boolean;
-  platformStatusText: string;
-  platformError: string | null;
-  clearPlatformError: () => void;
-  isSeeking: boolean;
-
-  // Maia-3 specific
-  maiaSettings: Maia3UiSettings;
-  updateMaiaSettings: (patch: Partial<Maia3UiSettings>) => void;
-  maiaLoadProgress: Maia3LoadProgress;
-  maiaEval: Maia3ValueEval | null;
-  maiaTopMoves: Maia3ScoredMove[];
-  maiaUsingFallback: boolean;
-  preloadMaiaModel: () => Promise<void>;
-
-  // Lichess specific
-  lichessAuthenticated: boolean;
-  lichessAccount: LichessAccountInfo | null;
-  lichessOngoingGames: LichessOngoingGame[];
-  lichessChallenges: LichessChallengeInfo[];
-  lichessRateLimitSec: number;
-  lichessTokenInput: string;
-  setLichessTokenInput: (val: string) => void;
-  lichessSaveAndConnectToken: (token: string) => Promise<void>;
-  lichessStartOAuth: (clientId: string) => Promise<void>;
-  lichessLogout: () => Promise<void>;
-  lichessReconnectOngoing: (gameId?: string) => Promise<void>;
-  lichessCancelSeek: () => void;
-  lichessAcceptChallenge: (challengeId: string) => Promise<void>;
-  lichessDeclineChallenge: (challengeId: string) => Promise<void>;
-
-  // Game actions
-  startGame: (config: StartGameConfig) => Promise<void>;
-  resignGame: () => Promise<void>;
-  abortGame: () => Promise<void>;
-  offerDraw: () => Promise<void>;
-  resetGame: () => void;
-  repeatOpponentAnnouncement: () => void;
-  confirmOpponentPlacedManually: () => void;
-  cancelPendingSend: () => void;
-  enterTimeScramble: () => void;
-  exitTimeScramble: () => void;
-  submitManualBoardMove: (uci: string) => { ok: boolean; error?: string };
-
-  // Audio state & controls
-  audioUnlocked: boolean;
-  audioSettings: AudioFeedbackSettings;
-  audioLog: AudioEventLogEntry[];
-  ttsDiagnostics: SpeechDiagnostics | null;
-  ttsTestStatus: null | 'testing' | 'started' | 'error' | 'silent_timeout';
-  unlockAudio: () => Promise<void>;
-  updateAudioSettings: (patch: Partial<AudioFeedbackSettings>) => void;
-  testVoiceCue: () => void;
-  playBoardLockedChime: () => void;
-  clearAudioLog: () => void;
-
-  // WakeLock
-  wakeLockSupported: boolean;
-  wakeLockActive: boolean;
-  wakeLockEnabled: boolean;
-  toggleWakeLock: () => Promise<void>;
-
-  // Vision Engine state & controls
-  engineId: VisionEngineId;
-  selectVisionEngine: (id: VisionEngineId) => Promise<void>;
-  engineReady: boolean;
-  engineLoading: boolean;
-  engineError: string | null;
-  neuralProgress: NeuralDownloadProgress;
-  clearNeuralCache: () => Promise<void>;
-  retryNeuralDownload: () => Promise<void>;
-
-  // Camera & Calibration
-  cameraActive: boolean;
-  cameraError: string | null;
-  cameraFacingMode: 'environment' | 'user';
-  cameraDevices: CameraDeviceOption[];
-  selectedDeviceId: string | null;
-  cameraStream: MediaStream | null;
-  cameraZoom: CameraZoomState;
-  setCameraZoom: (zoom: number) => Promise<void>;
-  startCamera: (opts?: { deviceId?: string | null; facingMode?: 'environment' | 'user' }) => Promise<void>;
-  stopCamera: () => void;
-  switchCameraFacing: () => Promise<void>;
-  selectCameraDevice: (deviceId: string) => Promise<void>;
-  refreshCameraDevices: () => Promise<void>;
-
-  corners: BoardCorners;
-  setCorners: (corners: BoardCorners) => void;
-  isBoardCalibrated: boolean;
-  confirmManualCalibration: () => void;
-  boardOrientation: BoardOrientation;
-  flipBoardOrientation: () => void;
-  autoDetectingCorners: boolean;
-  autoDetectCorners: () => Promise<void>;
-  captureReferenceFrameNow: () => void;
-  lightingDiagnostics: LightingDiagnostics | null;
-  runLightingDiagnostics: () => void;
-  lastObservation: BoardObservation | null;
-  lastHeatmap: ExtractedHeatmap | null;
-  captureCurrentFrameImageData: () => ImageData | null;
-
-  // AI Vision Proxy (Firebase Cloud Function -> OpenRouter VLM)
-  aiVisionSettings: AiVisionSettings;
-  updateAiVisionSettings: (patch: Partial<AiVisionSettings>) => void;
-  aiVisionHealth: VlmProxyHealth;
-  aiVisionHealthLoading: boolean;
-  checkAiVisionHealth: () => Promise<void>;
-  aiVisionBusy: null | 'calibrate' | 'resync' | 'periodic' | 'escalate';
-  aiVisionError: string | null;
-  clearAiVisionError: () => void;
-  aiVisionLastResult: AiVisionLastResult | null;
-  aiVisionCallCount: number;
-  shadowComparisonLog: ShadowComparisonLogEntry[];
-  shadowComparisonSummary: ShadowComparisonSummary;
-  clearShadowComparisonLog: () => void;
-  aiCalibrateBoard: () => Promise<void>;
-  aiResyncBoard: (opts?: { alsoRecalibrate?: boolean }) => Promise<void>;
-  boardSetupCheck: BoardSetupCheckState;
-  pendingStartGameConfig: StartGameConfig | null;
-  cancelPendingStartGame: () => void;
-  recheckBoardSetup: () => Promise<void>;
-  dismissBoardSetupCheck: () => void;
-  visionInvocationLog: VisionInvocationLogEntry[];
-  clearVisionInvocationLog: () => void;
-
-  // Simulated Camera Dry-Run Dock controls
-  simPhysicalFen: string;
-  simHandPresent: boolean;
-  simInjectPlayerMove: (uci: string) => { ok: boolean; error?: string };
-  simPlaceOpponentCorrectly: () => void;
-  simPlaceOpponentWrongSquare: () => void;
-  simHalfCompleteCastling: () => void;
-  simToggleHand: (present: boolean) => void;
-  simUndoToReference: () => void;
-  simSyncPhysicalToLogical: () => void;
-}
-
+/**
+ * Root controller hook. Architecture: docs/ADR-001-controller-decomposition.md (option A′).
+ *
+ * - All state and refs are declared in `useControllerStore()`; `ctx` (refs + setters + ports)
+ *   is created once and is identity-stable for the life of the component.
+ * - Large orchestration bodies live in `./controller/*` as plain `fn(ctx, ...)` functions.
+ *   Cross-domain callbacks are reached through `ctx.ports`, refreshed every render and read
+ *   only at call time (never put a port in a dependency array).
+ *
+ * EFFECT ORDER IS PART OF THE BEHAVIOUR (React runs effects in declaration order). Keep it:
+ *   1. mount lifecycle (audio/engine re-create, engine init, Maia preload)
+ *   2. telemetry (error hooks, vision latency flush)
+ *   3. first-gesture audio unlock
+ *   4. platform events (Maia-3 + Lichess) -> controller/platformEvents.ts
+ *   5. Lichess OAuth callback
+ *   6. wake lock
+ *   7. visibility (camera auto-resume + wake lock re-acquire)
+ *   8. sync tick (~150 ms) -> controller/tickLoop.ts
+ *   9. frame loop (~85 ms) -> controller/frameLoop.ts
+ *  10. unmount cleanup
+ *  11. periodic AI scheduler
+ * The only known load-bearing pair is 1 -> 4 (Maia preload starts before the progress
+ * subscription); the rest are kept in place deliberately.
+ */
 export function useOtbGameController(): OtbGameController {
-  // Core singleton instances (stable across renders)
-  const stateMachineRef = useRef<GameSyncStateMachine | null>(null);
-  if (!stateMachineRef.current) {
-    stateMachineRef.current = new GameSyncStateMachine({ repeatOpponentMoveMs: 10_000 });
+  const store = useControllerStore();
+  const {
+    stateMachineRef,
+    audioManagerRef,
+    audioDisposedRef,
+    audioSettingsRef,
+    visionLatencyTrackerRef,
+    ttsTestTimerRef,
+    maiaAdapterRef,
+    lichessAdapterRef,
+    visionEngineRef,
+    visionEngineDisposedRef,
+    engineSwitchReqIdRef,
+    captureVideoRef,
+    captureCanvasRef,
+    streamRef,
+    cameraReqIdRef,
+    streamEndedUnsubRef,
+    resumeCameraOnVisibleRef,
+    startCameraRef,
+    inFlightFrameRef,
+    frameReqSeqRef,
+    captureRefNextFrameRef,
+    wakeLockSentinelRef,
+    wakeLockGenRef,
+    cornerEpochRef,
+    preCommitRefRef,
+    platformIdRef,
+    engineIdRef,
+    cornersRef,
+    isBoardCalibratedRef,
+    orientationRef,
+    aiVisionSettingsRef,
+    aiVisionBusyRef,
+    lastAiRunAtRef,
+    lastAiFingerprintRef,
+    hasCalibratedWithAiRef,
+    lastObservationRef,
+    lastCleanFrameRef,
+    referenceFrameImageDataRef,
+    referenceFrameFenRef,
+    uncertainSinceMsRef,
+    lastEscalatedAtRef,
+    lastEscalatedFingerprintRef,
+    lastEscalationPosKeyRef,
+    aiEscalationFailedRef,
+    lastAiSpokenMismatchFpRef,
+    consecutiveUnchangedRef,
+    consecutiveResyncMismatchRef,
+    resyncVerifiedCurrentPosKeyRef,
+    pendingVlmCommitRef,
+    runAiVisionTaskRef,
+    runAiDisambiguateRef,
+    boardSetupCheckRef,
+    pendingStartSetupCheckGameIdRef,
+    setupMismatchFingerprintRef,
+    setupRecheckChangedSinceMsRef,
+    lastSetupCheckAtRef,
+    verifiedSetupFingerprintRef,
+    verifiedSetupFrameRef,
+    proactivePreGameCheckPendingRef,
+    pendingStartGameConfigRef,
+    launchPlatformGameRef,
+    runStartSetupCheckRef,
+  } = store.refs;
+  const {
+    snapshot,
+    repeatIntervalMs,
+    repeatCountdownMs,
+    timeScrambleDismissedGameId,
+    platformId,
+    platformConnected,
+    platformStatusText,
+    platformError,
+    isSeeking,
+    maiaSettings,
+    maiaLoadProgress,
+    maiaEval,
+    maiaTopMoves,
+    maiaUsingFallback,
+    lichessAuthenticated,
+    lichessAccount,
+    lichessOngoingGames,
+    lichessChallenges,
+    lichessRateLimitSec,
+    lichessTokenInput,
+    audioUnlocked,
+    audioSettings,
+    audioLog,
+    ttsDiagnostics,
+    ttsTestStatus,
+    wakeLockEnabled,
+    wakeLockActive,
+    engineId,
+    engineReady,
+    engineLoading,
+    engineError,
+    neuralProgress,
+    cameraActive,
+    cameraStream,
+    cameraError,
+    cameraFacingMode,
+    cameraDevices,
+    selectedDeviceId,
+    cameraZoom,
+    corners,
+    isBoardCalibrated,
+    boardOrientation,
+    autoDetectingCorners,
+    lightingDiagnostics,
+    lastObservation,
+    lastHeatmap,
+    aiVisionSettings,
+    aiVisionHealth,
+    aiVisionHealthLoading,
+    aiVisionBusy,
+    aiVisionError,
+    aiVisionLastResult,
+    aiVisionCallCount,
+    shadowComparisonLog,
+    boardSetupCheck,
+    pendingStartGameConfig,
+    visionInvocationLog,
+    simPhysicalFen,
+    simHandPresent,
+    wakeLockSupported,
+  } = store.values;
+  const {
+    setSnapshot,
+    setRepeatIntervalMsState,
+    setRepeatCountdownMs,
+    setTimeScrambleDismissedGameId,
+    setPlatformIdState,
+    setPlatformConnected,
+    setPlatformStatusText,
+    setPlatformError,
+    setIsSeeking,
+    setMaiaSettings,
+    setMaiaLoadProgress,
+    setMaiaEval,
+    setMaiaTopMoves,
+    setMaiaUsingFallback,
+    setLichessAuthenticated,
+    setLichessAccount,
+    setLichessOngoingGames,
+    setLichessChallenges,
+    setLichessRateLimitSec,
+    setLichessTokenInput,
+    setAudioUnlocked,
+    setAudioSettings,
+    setAudioLog,
+    setTtsDiagnostics,
+    setTtsTestStatus,
+    setWakeLockEnabled,
+    setWakeLockActive,
+    setEngineId,
+    setEngineReady,
+    setEngineLoading,
+    setEngineError,
+    setNeuralProgress,
+    setCameraActive,
+    setCameraStream,
+    setCameraError,
+    setCameraFacingMode,
+    setCameraDevices,
+    setSelectedDeviceId,
+    setCameraZoomState,
+    setCornersState,
+    setBoardOrientation,
+    setAutoDetectingCorners,
+    setLightingDiagnostics,
+    setLastObservation,
+    setLastHeatmap,
+    setAiVisionSettings,
+    setAiVisionHealth,
+    setAiVisionHealthLoading,
+    setAiVisionError,
+    setAiVisionLastResult,
+    setShadowComparisonLog,
+    setSimPhysicalFen,
+    setSimHandPresent,
+    createAudioManager,
+    setIsBoardCalibrated,
+    setBoardSetupCheck,
+    setPendingStartGameConfig,
+    recordVisionInvocation,
+    clearVisionInvocationLog,
+  } = store.setters;
+  // One stable context object for the extracted orchestration functions (ADR-001 §4.1).
+  const ctxRef = useRef<ControllerCtx | null>(null);
+  if (!ctxRef.current) {
+    ctxRef.current = createControllerCtx(store.refs, store.setters);
   }
-
-  const audioManagerRef = useRef<AudioFeedbackManager | null>(null);
-  const audioDisposedRef = useRef<boolean>(false);
-  const audioSettingsRef = useRef<AudioFeedbackSettings>({ ...DEFAULT_AUDIO_SETTINGS });
-  const visionLatencyTrackerRef = useRef<VisionLatencyTracker | null>(null);
-  if (!visionLatencyTrackerRef.current) {
-    visionLatencyTrackerRef.current = new VisionLatencyTracker();
-  }
-  const ttsTestTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const onSpeechErrorRef = useRef<(info: SpeechErrorInfo) => void>(() => {});
-  const createAudioManager = useCallback(
-    () =>
-      new AudioFeedbackManager({
-        settings: audioSettingsRef.current,
-        onSpeechError: (info) => onSpeechErrorRef.current(info),
-      }),
-    []
-  );
-  if (!audioManagerRef.current) {
-    audioManagerRef.current = createAudioManager();
-  }
-
-  const maiaAdapterRef = useRef<Maia3PlatformAdapter | null>(null);
-  if (!maiaAdapterRef.current) {
-    maiaAdapterRef.current = new Maia3PlatformAdapter({
-      maiaElo: 1500,
-      playerElo: 1500,
-      modelTier: '23m',
-      temperature: DEFAULT_MAIA3_TEMPERATURE,
-      allowHeuristicFallback: false,
-    });
-  }
-
-  const lichessAdapterRef = useRef<LichessPlatformAdapter | null>(null);
-  if (!lichessAdapterRef.current) {
-    lichessAdapterRef.current = new LichessPlatformAdapter();
-  }
-
-  // Vision engine ref (defaults to 'hybrid-neural': Classical Diff ready instantly + MobileNetV4 v5 auto-cached in background)
-  // Pass corners: null until board is calibrated so Black-at-bottom boards are not flipped 180° pre-calibration.
-  const visionEngineRef = useRef<BoardVisionEngine | null>(null);
-  const visionEngineDisposedRef = useRef<boolean>(false);
-  const engineSwitchReqIdRef = useRef<number>(0);
-  if (!visionEngineRef.current) {
-    const hybrid = new HybridVisionEngine({
-      corners: null,
-      orientation: 'white',
-    });
-    visionEngineRef.current = hybrid;
-  }
-
-  // Hidden offscreen video + canvas elements for camera frame capture
-  const captureVideoRef = useRef<HTMLVideoElement | null>(null);
-  const captureCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const streamRef = useRef<MediaStream | null>(null);
-  const cameraReqIdRef = useRef<number>(0);
-  /** Unsubscribes the `ended` watcher of the currently installed camera stream. */
-  const streamEndedUnsubRef = useRef<(() => void) | null>(null);
-  /** Set when the OS killed the camera while the page was hidden; auto-restart on return. */
-  const resumeCameraOnVisibleRef = useRef<boolean>(false);
-  /** Latest startCamera (it is declared after the visibility effect that needs it). */
-  const startCameraRef = useRef<(() => Promise<void>) | null>(null);
-  const inFlightFrameRef = useRef<boolean>(false);
-  const frameReqSeqRef = useRef<number>(0);
-  const captureRefNextFrameRef = useRef<boolean>(false);
-  const wakeLockSentinelRef = useRef<WakeLockSentinelLike | null>(null);
-  const wakeLockGenRef = useRef<number>(0);
-  const cornerEpochRef = useRef<number>(0);
-  const lastRejectedMoveRef = useRef<{ gameId: string | null; uci: string; atMs: number } | null>(
-    null
-  );
-  const preCommitRefRef = useRef<{ fen: string; imageData: ImageData } | null>(null);
-
-  // React state slices
-  const [snapshot, setSnapshot] = useState<GameSyncSnapshot>(() =>
-    stateMachineRef.current!.getSnapshot()
-  );
-  const [repeatIntervalMs, setRepeatIntervalMsState] = useState<number>(10_000);
-  const [repeatCountdownMs, setRepeatCountdownMs] = useState<number>(0);
-  const [timeScrambleDismissedGameId, setTimeScrambleDismissedGameId] = useState<string | null>(
-    null
-  );
-
-  // Platform state
-  const [platformId, setPlatformIdState] = useState<PlatformId>('maia3');
-  const platformIdRef = useRef<PlatformId>('maia3');
-  const [platformConnected, setPlatformConnected] = useState<boolean>(false);
-  const [platformStatusText, setPlatformStatusText] = useState<string>('Maia-3 23M');
-  const [platformError, setPlatformError] = useState<string | null>(null);
-  const [isSeeking, setIsSeeking] = useState<boolean>(false);
-
-  // Maia-3 state (locked to 23M ONNX model, calibrated human sampling temperature=1.0)
-  const [maiaSettings, setMaiaSettings] = useState<Maia3UiSettings>({
-    maiaElo: 1500,
-    playerElo: 1500,
-    temperature: DEFAULT_MAIA3_TEMPERATURE,
-  });
-  const [maiaLoadProgress, setMaiaLoadProgress] = useState<Maia3LoadProgress>(() =>
-    maiaAdapterRef.current!.getLoadProgress()
-  );
-  const [maiaEval, setMaiaEval] = useState<Maia3ValueEval | null>(null);
-  const [maiaTopMoves, setMaiaTopMoves] = useState<Maia3ScoredMove[]>([]);
-  const [maiaUsingFallback, setMaiaUsingFallback] = useState<boolean>(false);
-
-  // Lichess state
-  const [lichessAuthenticated, setLichessAuthenticated] = useState<boolean>(() =>
-    lichessAdapterRef.current!.isAuthenticated()
-  );
-  const [lichessAccount, setLichessAccount] = useState<LichessAccountInfo | null>(null);
-  const [lichessOngoingGames, setLichessOngoingGames] = useState<LichessOngoingGame[]>([]);
-  const [lichessChallenges, setLichessChallenges] = useState<LichessChallengeInfo[]>([]);
-  const [lichessRateLimitSec, setLichessRateLimitSec] = useState<number>(0);
-  const [lichessTokenInput, setLichessTokenInput] = useState<string>('');
-
-  // Audio state
-  const [audioUnlocked, setAudioUnlocked] = useState<boolean>(false);
-  const [audioSettings, setAudioSettings] = useState<AudioFeedbackSettings>(() => ({
-    ...DEFAULT_AUDIO_SETTINGS,
-  }));
-  const [audioLog, setAudioLog] = useState<AudioEventLogEntry[]>([]);
-  const [ttsDiagnostics, setTtsDiagnostics] = useState<SpeechDiagnostics | null>(() =>
-    audioManagerRef.current?.getSpeechDiagnostics() ?? null
-  );
-  const [ttsTestStatus, setTtsTestStatus] = useState<
-    null | 'testing' | 'started' | 'error' | 'silent_timeout'
-  >(null);
-
-  onSpeechErrorRef.current = (info: SpeechErrorInfo) => {
-    setTtsDiagnostics(audioManagerRef.current?.getSpeechDiagnostics() ?? null);
-    clientTelemetry.record(
-      'tts_error',
-      {
-        error: info.error,
-        cueType: info.cueType,
-        voiceName: info.voiceName,
-        voiceLocal: info.voiceLocal,
-        voiceCount: info.voiceCount,
-        retriedWithDefault: info.retriedWithDefault,
-        speaking: info.speaking,
-        pending: info.pending,
-        paused: info.paused,
-      },
-      {
-        severity: 'error',
-        dedupeKey: `tts:${info.error}:${info.voiceName ?? 'default'}`,
-        dedupeWindowMs: 15_000,
-      }
-    );
-  };
-
-  // WakeLock state
-  const wakeLockSupported =
-    typeof navigator !== 'undefined' && 'wakeLock' in navigator && Boolean(navigator.wakeLock);
-  const [wakeLockEnabled, setWakeLockEnabled] = useState<boolean>(true);
-  const [wakeLockActive, setWakeLockActive] = useState<boolean>(false);
-
-  // Vision engine state (defaults to fused Hybrid: Classical Diff + MobileNetV4 v5 LiteRT WASM)
-  const [engineId, setEngineId] = useState<VisionEngineId>('hybrid-neural');
-  const engineIdRef = useRef<VisionEngineId>('hybrid-neural');
-  const [engineReady, setEngineReady] = useState<boolean>(true);
-  const [engineLoading, setEngineLoading] = useState<boolean>(false);
-  const [engineError, setEngineError] = useState<string | null>(null);
-  const [neuralProgress, setNeuralProgress] =
-    useState<NeuralDownloadProgress>(DEFAULT_NEURAL_PROGRESS);
-
-  // Camera & calibration state
-  const [cameraActive, setCameraActive] = useState<boolean>(false);
-  const [cameraStream, setCameraStream] = useState<MediaStream | null>(null);
-  const [cameraError, setCameraError] = useState<string | null>(null);
-  const [cameraFacingMode, setCameraFacingMode] = useState<'environment' | 'user'>('environment');
-  const [cameraDevices, setCameraDevices] = useState<CameraDeviceOption[]>([]);
-  const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
-  const [cameraZoom, setCameraZoomState] = useState<CameraZoomState>(() => ({
-    ...DEFAULT_CAMERA_ZOOM,
-  }));
-
-  const [corners, setCornersState] = useState<BoardCorners>(DEFAULT_BOARD_CORNERS);
-  const cornersRef = useRef<BoardCorners>(DEFAULT_BOARD_CORNERS);
-  const [isBoardCalibrated, setIsBoardCalibratedState] = useState<boolean>(false);
-  const isBoardCalibratedRef = useRef<boolean>(false);
-  const resetPreGameSetupStateRef = useRef<(() => void) | null>(null);
-  const setIsBoardCalibrated = useCallback((next: boolean) => {
-    const wasCalibrated = isBoardCalibratedRef.current;
-    isBoardCalibratedRef.current = next;
-    setIsBoardCalibratedState(next);
-    verifiedSetupFingerprintRef.current = null;
-    verifiedSetupFrameRef.current = null;
-    if (!next) {
-      proactivePreGameCheckPendingRef.current = false;
-      setupMismatchFingerprintRef.current = null;
-      setupRecheckChangedSinceMsRef.current = null;
-      resetPreGameSetupStateRef.current?.();
-    } else if (!wasCalibrated) {
-      const snap = stateMachineRef.current?.getSnapshot();
-      if (!snap || snap.phase === 'IDLE') {
-        proactivePreGameCheckPendingRef.current = true;
-      }
-    }
-  }, []);
-  const [boardOrientation, setBoardOrientation] = useState<BoardOrientation>('white');
-  const orientationRef = useRef<BoardOrientation>('white');
-  const [autoDetectingCorners, setAutoDetectingCorners] = useState<boolean>(false);
-  const [lightingDiagnostics, setLightingDiagnostics] = useState<LightingDiagnostics | null>(null);
-  const [lastObservation, setLastObservation] = useState<BoardObservation | null>(null);
-  const [lastHeatmap, setLastHeatmap] = useState<ExtractedHeatmap | null>(null);
-
-  // AI Vision Proxy state
-  const [aiVisionSettings, setAiVisionSettings] = useState<AiVisionSettings>(() =>
-    loadSavedAiVisionSettings()
-  );
-  const aiVisionSettingsRef = useRef<AiVisionSettings>(aiVisionSettings);
-  const [aiVisionHealth, setAiVisionHealth] = useState<VlmProxyHealth>({
-    checked: false,
-    available: false,
-    configured: false,
-  });
-  const [aiVisionHealthLoading, setAiVisionHealthLoading] = useState<boolean>(false);
-  const [aiVisionBusy, setAiVisionBusy] = useState<
-    null | 'calibrate' | 'resync' | 'periodic' | 'escalate'
-  >(null);
-  const aiVisionBusyRef = useRef<boolean>(false);
-  const [aiVisionError, setAiVisionError] = useState<string | null>(null);
-  const [aiVisionLastResult, setAiVisionLastResult] = useState<AiVisionLastResult | null>(null);
-  const [aiVisionCallCount, setAiVisionCallCount] = useState<number>(0);
-  const [shadowComparisonLog, setShadowComparisonLog] = useState<ShadowComparisonLogEntry[]>(() =>
-    loadSavedShadowLog()
-  );
-  const lastAiRunAtRef = useRef<number>(0);
-  const lastAiFingerprintRef = useRef<Float32Array | null>(null);
-  const hasCalibratedWithAiRef = useRef<boolean>(false);
-  const lastObservationRef = useRef<BoardObservation | null>(null);
-  const lastCleanFrameRef = useRef<{ imageData: ImageData; timestamp: number } | null>(null);
-  const referenceFrameImageDataRef = useRef<ImageData | null>(null);
-  const referenceFrameFenRef = useRef<string | null>(null);
-  const uncertainSinceMsRef = useRef<number | null>(null);
-  const lastEscalatedAtRef = useRef<number>(0);
-  const lastEscalatedFingerprintRef = useRef<Float32Array | null>(null);
-  const lastEscalationPosKeyRef = useRef<string>('');
-  const aiEscalationFailedRef = useRef<boolean>(false);
-  const lastAiSpokenMismatchFpRef = useRef<Float32Array | null>(null);
-  const consecutiveUnchangedRef = useRef<number>(0);
-  const consecutiveResyncMismatchRef = useRef<number>(0);
-  const resyncVerifiedCurrentPosKeyRef = useRef<string | null>(null);
-  const pendingVlmCommitRef = useRef<{
-    uci: string;
-    fenAfter: string;
-    frameImg: ImageData;
-    fp: Float32Array;
-  } | null>(null);
-  const runAiVisionTaskRef = useRef<
-    ((
-      mode: VlmMode,
-      trigger: 'manual' | 'periodic',
-      opts?: {
-        triggerReason?: string;
-        overrideFrame?: ImageData | null;
-        fromAutoEscalation?: boolean;
-      }
-    ) => Promise<void>) | null
-  >(null);
-  const runAiDisambiguateRef = useRef<
-    ((img: ImageData, obs: BoardObservation) => Promise<void>) | null
-  >(null);
-  const [boardSetupCheck, setBoardSetupCheckState] = useState<BoardSetupCheckState>(
-    DEFAULT_BOARD_SETUP_CHECK
-  );
-  const boardSetupCheckRef = useRef<BoardSetupCheckState>(DEFAULT_BOARD_SETUP_CHECK);
-  const setBoardSetupCheck = useCallback((next: BoardSetupCheckState) => {
-    boardSetupCheckRef.current = next;
-    setBoardSetupCheckState(next);
-  }, []);
-  resetPreGameSetupStateRef.current = () => {
-    if (boardSetupCheckRef.current.gameId === null) {
-      setBoardSetupCheck(DEFAULT_BOARD_SETUP_CHECK);
-    }
-  };
-  const pendingStartSetupCheckGameIdRef = useRef<string | null>(null);
-  const setupMismatchFingerprintRef = useRef<Float32Array | null>(null);
-  const setupRecheckChangedSinceMsRef = useRef<number | null>(null);
-  const lastSetupCheckAtRef = useRef<number>(0);
-  const verifiedSetupFingerprintRef = useRef<Float32Array | null>(null);
-  const verifiedSetupFrameRef = useRef<ImageData | null>(null);
-  const proactivePreGameCheckPendingRef = useRef<boolean>(false);
-  const [pendingStartGameConfig, setPendingStartGameConfigState] =
-    useState<StartGameConfig | null>(null);
-  const pendingStartGameConfigRef = useRef<StartGameConfig | null>(null);
-  const setPendingStartGameConfig = useCallback((next: StartGameConfig | null) => {
-    pendingStartGameConfigRef.current = next;
-    setPendingStartGameConfigState(next);
-  }, []);
-  const launchPlatformGameRef = useRef<((config: StartGameConfig) => Promise<void>) | null>(null);
-  const runStartSetupCheckRef = useRef<
-    ((
-      img: ImageData,
-      isRecheck: boolean,
-      opts?: { reason?: string; obs?: BoardObservation | null }
-    ) => Promise<void>) | null
-  >(null);
-
-  const [visionInvocationLog, setVisionInvocationLog] = useState<VisionInvocationLogEntry[]>(() =>
-    loadSavedInvocationLog()
-  );
-  const recordVisionInvocation = useCallback((entry: VisionInvocationLogEntry) => {
-    if (typeof console !== 'undefined' && typeof console.info === 'function') {
-      console.info(
-        `[OTB Vision] source=${entry.source} mode=${entry.mode} reason=${entry.triggerReason} outcome=${entry.outcome} latencyMs=${entry.latencyMs}${entry.model ? ` model=${entry.model}` : ''}${entry.details ? ` details=${entry.details}` : ''}`
-      );
-    }
-    if (entry.source === 'cloud_vlm') {
-      visionLatencyTrackerRef.current?.recordHydrogenCall();
-      clientTelemetry.record(
-        'hydrogen_call',
-        {
-          mode: entry.mode,
-          triggerReason: entry.triggerReason,
-          outcome: entry.outcome,
-          latencyMs: entry.latencyMs,
-          model: entry.model ?? null,
-          details: entry.details ?? null,
-          engineId: engineIdRef.current,
-          phase: stateMachineRef.current?.getSnapshot().phase ?? 'IDLE',
-        },
-        { severity: entry.outcome === 'error' ? 'warn' : 'info' }
-      );
-    }
-    setVisionInvocationLog((prev) => {
-      const next = [...prev, entry].slice(-MAX_INVOCATION_LOG_ENTRIES);
-      try {
-        window.localStorage?.setItem(AI_INVOCATION_LOG_STORAGE_KEY, JSON.stringify(next));
-      } catch {
-        // Ignore storage quota errors
-      }
-      return next;
-    });
-  }, []);
-  const clearVisionInvocationLog = useCallback(() => {
-    setVisionInvocationLog([]);
-    try {
-      window.localStorage?.removeItem(AI_INVOCATION_LOG_STORAGE_KEY);
-    } catch {
-      // Ignore storage errors
-    }
-  }, []);
-
-  // Simulator state
-  const [simPhysicalFen, setSimPhysicalFen] = useState<string>(STARTING_FEN);
-  const [simHandPresent, setSimHandPresent] = useState<boolean>(false);
+  const ctx = ctxRef.current;
 
   const syncSnapshot = useCallback(() => {
     const next = stateMachineRef.current!.getSnapshot();
@@ -822,171 +350,8 @@ export function useOtbGameController(): OtbGameController {
    * Execute every GameSyncOutputAction emitted by GameSyncStateMachine.
    */
   const executeSyncActions = useCallback(
-    (actions: GameSyncOutputAction[], verifiedFrame?: ImageData | null) => {
-      if (actions.length === 0) return;
-      const sm = stateMachineRef.current!;
-      const audio = audioManagerRef.current!;
-      const snap = sm.getSnapshot();
-
-      for (const action of actions) {
-        switch (action.type) {
-          case 'AUDIO_CUE': {
-            const obs = lastObservationRef.current;
-            const obsHasBoardChange = hasObservationBoardChange(obs, snap.currentFen);
-            const aiEscalationActive =
-              aiVisionSettingsRef.current.autoEscalateOnUncertain &&
-              !(visionEngineRef.current instanceof SimulatedCameraEngine);
-
-            // Never nag the user with opponent move repeats while they are moving, while the board
-            // has already changed / is settling for verification, or while AI is checking.
-            if (
-              action.cue.type === 'REPEAT_OPPONENT_MOVE' &&
-              (aiVisionBusyRef.current ||
-                obs?.isHandPresent ||
-                uncertainSinceMsRef.current !== null ||
-                obsHasBoardChange)
-            ) {
-              if (aiVisionBusyRef.current) {
-                sm.deferOpponentRepeat(Date.now());
-              }
-              break;
-            }
-
-            // When AI auto-escalation is enabled on a real camera, suppress raw local-CV
-            // "Check [squares]" warnings — Hydrogen will either auto-confirm the move cleanly
-            // or speak a single accurate mismatch hint (unless the proxy errors out).
-            if (
-              action.cue.type === 'MISMATCH_WARNING' &&
-              snap.phase === 'MISMATCH_RECOVERY' &&
-              snap.pendingOpponent &&
-              aiEscalationActive &&
-              !aiEscalationFailedRef.current
-            ) {
-              break;
-            }
-
-            const detail: MoveDetail | undefined =
-              (snap.pendingOpponent?.move.uci === action.cue.uci
-                ? snap.pendingOpponent?.move
-                : undefined) ??
-              (snap.pendingOutgoing?.move.uci === action.cue.uci
-                ? snap.pendingOutgoing?.move
-                : undefined) ??
-              snap.moveHistory[snap.moveHistory.length - 1];
-            const matchedDetail =
-              detail && action.cue.uci && detail.uci === action.cue.uci ? detail : undefined;
-            audio.playCue(action.cue, matchedDetail);
-            break;
-          }
-
-          case 'SUBMIT_MOVE': {
-            // Preserve pre-move clean reference so a rejected move can restore it
-            if (
-              referenceFrameImageDataRef.current &&
-              referenceFrameFenRef.current === action.move.fenBefore
-            ) {
-              preCommitRefRef.current = {
-                fen: action.move.fenBefore,
-                imageData: referenceFrameImageDataRef.current,
-              };
-            } else {
-              preCommitRefRef.current = null;
-            }
-            // New position after player move -> clear escalation cooldown & stale AI sync banner
-            pendingVlmCommitRef.current = null;
-            uncertainSinceMsRef.current = null;
-            lastEscalatedAtRef.current = 0;
-            lastEscalatedFingerprintRef.current = null;
-            aiEscalationFailedRef.current = false;
-            lastAiSpokenMismatchFpRef.current = null;
-            consecutiveUnchangedRef.current = 0;
-            consecutiveResyncMismatchRef.current = 0;
-            resyncVerifiedCurrentPosKeyRef.current = null;
-            setAiVisionError(null);
-            setAiVisionLastResult((prev) => (prev?.mode === 'calibrate' ? prev : null));
-
-            const adapter = getActivePlatform();
-            const submitGameId = snap.gameId;
-            const submittedUci = action.uci.trim().toLowerCase();
-            const submitStartedAt = Date.now();
-            void adapter.submitMove(action.uci).catch((err) => {
-              const reason = err instanceof Error ? err.message : String(err);
-              const errCode =
-                typeof err === 'object' && err !== null && 'code' in err
-                  ? String((err as { code?: unknown }).code ?? '')
-                  : '';
-              const alreadyEmittedRejection =
-                errCode === 'MOVE_REJECTED' ||
-                errCode === 'INVALID_UCI' ||
-                (lastRejectedMoveRef.current !== null &&
-                  lastRejectedMoveRef.current.uci === submittedUci &&
-                  lastRejectedMoveRef.current.atMs >= submitStartedAt &&
-                  (!submitGameId || lastRejectedMoveRef.current.gameId === submitGameId));
-
-              setPlatformError(`Failed to send ${action.move.san}: ${reason}`);
-
-              if (!alreadyEmittedRejection) {
-                // Non-400 error (429 / 5xx / network failure): adapter did not emit moveRejected.
-                // Synthesize one into the state machine to roll back out of WAITING_OPPONENT_ONLINE
-                // / GAME_OVER cleanly instead of deadlocking (and avoid double-speaking).
-                const latestSm = stateMachineRef.current!;
-                captureRefNextFrameRef.current = false;
-                const rollbackActions = latestSm.onPlatformEvent(
-                  {
-                    type: 'moveRejected',
-                    gameId: submitGameId ?? latestSm.getSnapshot().gameId ?? '',
-                    uci: action.uci,
-                    reason,
-                  },
-                  Date.now()
-                );
-                const rolledSnap = latestSm.getSnapshot();
-                if (
-                  preCommitRefRef.current &&
-                  preCommitRefRef.current.fen === rolledSnap.currentFen
-                ) {
-                  visionEngineRef.current?.setReferenceFrame?.(
-                    preCommitRefRef.current.imageData,
-                    preCommitRefRef.current.fen
-                  );
-                  referenceFrameImageDataRef.current = preCommitRefRef.current.imageData;
-                  referenceFrameFenRef.current = preCommitRefRef.current.fen;
-                }
-                executeSyncActions(rollbackActions);
-                syncSnapshot();
-              }
-            });
-            break;
-          }
-
-          case 'REQUEST_REFERENCE_FRAME': {
-            const engine = visionEngineRef.current;
-            if (engine instanceof SimulatedCameraEngine) {
-              engine.setReferenceFen(action.fen);
-              sm.acknowledgeReferenceFrame();
-              captureRefNextFrameRef.current = false;
-            } else if (verifiedFrame) {
-              // Anchor the verified hand-free frame IMMEDIATELY so fast back-to-back moves
-              // are never swallowed into a delayed future reference capture (and Hydrogen's
-              // BEFORE panel stays fresh for both Hybrid and pure Neural engines).
-              engine?.setReferenceFrame?.(verifiedFrame, action.fen);
-              referenceFrameImageDataRef.current = verifiedFrame;
-              referenceFrameFenRef.current = action.fen;
-              sm.acknowledgeReferenceFrame();
-              captureRefNextFrameRef.current = false;
-            } else {
-              captureRefNextFrameRef.current = true;
-            }
-            break;
-          }
-
-          case 'PHASE_CHANGED': {
-            break;
-          }
-        }
-      }
-    },
-    [getActivePlatform, syncSnapshot]
+    (actions: GameSyncOutputAction[], verifiedFrame?: ImageData | null) => applySyncActions(ctx, actions, verifiedFrame),
+    [ctx]
   );
 
   // StrictMode-safe resource lifecycle:
@@ -1149,171 +514,7 @@ export function useOtbGameController(): OtbGameController {
     const lichess = lichessAdapterRef.current!;
     const sm = stateMachineRef.current!;
 
-    const handlePlatformEvent = (source: PlatformId, event: PlatformEvent) => {
-      if (source !== platformIdRef.current) return;
-
-      if (event.type === 'connected') {
-        setPlatformConnected(true);
-        setPlatformError(null);
-        setPlatformStatusText(
-          event.username
-            ? `Connected as ${event.username}`
-            : source === 'maia3'
-              ? 'Maia-3 23M ready'
-              : 'Connected to Lichess'
-        );
-      } else if (event.type === 'disconnected') {
-        setPlatformConnected(false);
-        setPlatformStatusText(event.reason || 'Disconnected');
-        if (sm.getSnapshot().phase !== 'IDLE' && sm.getSnapshot().phase !== 'GAME_OVER') {
-          speakSystemError('Connection lost. Attempting to reconnect.', 'high');
-        }
-      } else if (event.type === 'error') {
-        if (event.code === 'MAIA3_LOAD_FAILED') {
-          setMaiaUsingFallback(false);
-          if (sm.getSnapshot().phase !== 'IDLE') {
-            setPlatformError(event.message);
-            speakSystemError(`Maia 3 model could not load. ${event.message}`, 'high');
-          }
-        } else {
-          setPlatformError(event.message);
-          speakSystemError(event.message, 'urgent');
-        }
-      } else if (event.type === 'moveRejected') {
-        lastRejectedMoveRef.current = {
-          gameId: event.gameId || sm.getSnapshot().gameId,
-          uci: event.uci.trim().toLowerCase(),
-          atMs: Date.now(),
-        };
-        captureRefNextFrameRef.current = false;
-      } else if (event.type === 'gameStart') {
-        setIsSeeking(false);
-        setPlatformError(null);
-        setTimeScrambleDismissedGameId(null);
-        preCommitRefRef.current = null;
-        setAiVisionLastResult((prev) => (prev?.mode === 'calibrate' ? prev : null));
-
-        const { corners: nextCorners, orientation: nextOrientation } =
-          resolveGameStartOrientationAndCorners({
-            currentCorners: cornersRef.current,
-            currentOrientation: orientationRef.current,
-            playerColor: event.playerColor,
-            isBoardCalibrated: isBoardCalibratedRef.current,
-          });
-        if (nextOrientation !== orientationRef.current) {
-          orientationRef.current = nextOrientation;
-          setBoardOrientation(nextOrientation);
-        }
-        if (nextCorners !== cornersRef.current) {
-          cornersRef.current = nextCorners;
-          setCornersState(nextCorners);
-        }
-
-        const eng = visionEngineRef.current;
-        if (eng instanceof SimulatedCameraEngine) {
-          // Initialize simulated board to current position of started game
-          const startFen =
-            event.initialFen && event.initialFen !== 'startpos' ? event.initialFen : STARTING_FEN;
-          const chess = new Chess(startFen);
-          for (const uci of event.moves) {
-            chess.move({
-              from: uci.slice(0, 2),
-              to: uci.slice(2, 4),
-              promotion: uci.length >= 5 ? (uci[4] as 'q' | 'r' | 'b' | 'n') : undefined,
-            });
-          }
-          eng.reset(chess.fen());
-          setSimPhysicalFen(chess.fen());
-          setSimHandPresent(false);
-          pendingStartSetupCheckGameIdRef.current = null;
-          setupMismatchFingerprintRef.current = null;
-          setupRecheckChangedSinceMsRef.current = null;
-          setBoardSetupCheck(DEFAULT_BOARD_SETUP_CHECK);
-        } else {
-          if (isBoardCalibratedRef.current) {
-            syncEngineOrientationAndCorners(eng, nextCorners, nextOrientation);
-          } else if (
-            eng instanceof HybridVisionEngine ||
-            eng instanceof ClassicalDiffEngine ||
-            eng instanceof NeuralWasmEngine
-          ) {
-            eng.setOrientation(nextOrientation);
-          }
-          setupMismatchFingerprintRef.current = null;
-          setupRecheckChangedSinceMsRef.current = null;
-          const isStandardStart =
-            event.moves.length === 0 &&
-            (!event.initialFen || event.initialFen === 'startpos' || event.initialFen === STARTING_FEN);
-          const alreadyVerifiedPreGame =
-            isStandardStart &&
-            Boolean(verifiedSetupFingerprintRef.current) &&
-            boardSetupCheckRef.current.status === 'ok';
-          if (alreadyVerifiedPreGame) {
-            pendingStartSetupCheckGameIdRef.current = null;
-            if (verifiedSetupFrameRef.current) {
-              if (eng && 'setReferenceFrame' in eng && typeof eng.setReferenceFrame === 'function') {
-                eng.setReferenceFrame(verifiedSetupFrameRef.current, STARTING_FEN);
-              }
-              referenceFrameImageDataRef.current = verifiedSetupFrameRef.current;
-              referenceFrameFenRef.current = STARTING_FEN;
-              captureRefNextFrameRef.current = false;
-            }
-            setBoardSetupCheck({
-              status: 'ok',
-              gameId: event.gameId,
-              hint: boardSetupCheckRef.current.hint ?? 'Board setup verified.',
-              discrepancies: [],
-              checkedAtMs: boardSetupCheckRef.current.checkedAtMs || Date.now(),
-              source: boardSetupCheckRef.current.source ?? 'cached_precheck',
-            });
-          } else if (
-            isBoardCalibratedRef.current &&
-            aiVisionSettingsRef.current.autoEscalateOnUncertain &&
-            !alreadyVerifiedPreGame
-          ) {
-            pendingStartSetupCheckGameIdRef.current = event.gameId;
-            setBoardSetupCheck({
-              status: 'checking',
-              gameId: event.gameId,
-              hint: null,
-              discrepancies: [],
-              checkedAtMs: 0,
-              source: null,
-            });
-          } else {
-            pendingStartSetupCheckGameIdRef.current = null;
-            setBoardSetupCheck(DEFAULT_BOARD_SETUP_CHECK);
-          }
-        }
-      }
-
-      if (source === 'maia3') {
-        setMaiaEval(maia.getEval());
-        setMaiaTopMoves(maia.getTopMoves(4));
-        setMaiaUsingFallback(maia.isUsingFallback());
-      } else {
-        setLichessOngoingGames(lichess.getOngoingGames());
-        setLichessChallenges(lichess.getIncomingChallenges());
-      }
-
-      const actions = sm.onPlatformEvent(event, Date.now());
-      if (event.type === 'moveRejected') {
-        const rolledSnap = sm.getSnapshot();
-        if (
-          preCommitRefRef.current &&
-          preCommitRefRef.current.fen === rolledSnap.currentFen
-        ) {
-          visionEngineRef.current?.setReferenceFrame?.(
-            preCommitRefRef.current.imageData,
-            preCommitRefRef.current.fen
-          );
-          referenceFrameImageDataRef.current = preCommitRefRef.current.imageData;
-          referenceFrameFenRef.current = preCommitRefRef.current.fen;
-        }
-      }
-      executeSyncActions(actions);
-      syncSnapshot();
-    };
+    const handlePlatformEvent = (source: PlatformId, event: PlatformEvent) => applyPlatformEvent(ctx, { maia, lichess, sm }, source, event);
 
     const unsubMaia = maia.onEvent((e) => handlePlatformEvent('maia3', e));
     const unsubMaiaProg = maia.onLoadProgress((p) => {
@@ -1463,73 +664,7 @@ export function useOtbGameController(): OtbGameController {
 
   // Periodic tick loop (~150ms): drives GameSyncStateMachine timers + Lichess rate-limit countdown
   useEffect(() => {
-    const timer = window.setInterval(() => {
-      const now = Date.now();
-      const sm = stateMachineRef.current!;
-      const beforeSnap = sm.getSnapshot();
-      const beforePhase = beforeSnap.phase;
-      const actions = sm.tick(now);
-      if (actions.length > 0) {
-        let cleanFrame: ImageData | null =
-          beforePhase === 'PENDING_SEND' &&
-          !lastObservationRef.current?.isHandPresent &&
-          lastCleanFrameRef.current &&
-          now - lastCleanFrameRef.current.timestamp <= 600
-            ? lastCleanFrameRef.current.imageData
-            : null;
-        const didSubmitMove = actions.some((a) => a.type === 'SUBMIT_MOVE');
-        const vlmPending = pendingVlmCommitRef.current;
-        if (
-          didSubmitMove &&
-          beforePhase === 'PENDING_SEND' &&
-          vlmPending &&
-          vlmPending.uci === beforeSnap.pendingOutgoing?.move.uci
-        ) {
-          if (cleanFrame) {
-            const liveFp = computeBoardFingerprint(
-              cleanFrame,
-              isBoardCalibratedRef.current ? cornersRef.current : null
-            );
-            if (computeFingerprintDiff(vlmPending.fp, liveFp) >= 0.02) {
-              cleanFrame = vlmPending.frameImg;
-            }
-          } else {
-            cleanFrame = vlmPending.frameImg;
-          }
-        }
-        executeSyncActions(actions, cleanFrame);
-        syncSnapshot();
-      } else {
-        const snap = sm.getSnapshot();
-        if (snap.phase === 'PENDING_SEND') {
-          setSnapshot(snap);
-        }
-        if (
-          snap.phase === 'AWAITING_OPPONENT_EXECUTION' &&
-          snap.pendingOpponent &&
-          !aiVisionBusyRef.current
-        ) {
-          const nextRepeatAtMs = snap.pendingOpponent.nextRepeatAtMs;
-          if (typeof nextRepeatAtMs === 'number') {
-            setRepeatCountdownMs(Math.max(0, nextRepeatAtMs - now));
-          } else {
-            const cfg = sm.getConfig();
-            if (cfg.repeatOpponentMoveMs <= 0) {
-              setRepeatCountdownMs(0);
-            } else {
-              const elapsed = now - snap.pendingOpponent.lastAnnouncedAtMs;
-              setRepeatCountdownMs(Math.max(0, cfg.repeatOpponentMoveMs - elapsed));
-            }
-          }
-        } else {
-          setRepeatCountdownMs(0);
-        }
-      }
-
-      const lichess = lichessAdapterRef.current!;
-      const rlMs = lichess.getRateLimitRemainingMs();
-      setLichessRateLimitSec(rlMs > 0 ? Math.ceil(rlMs / 1000) : 0);
-    }, 150);
+    const timer = window.setInterval(() => runSyncTick(ctx), 150);
 
     return () => window.clearInterval(timer);
   }, [executeSyncActions, syncSnapshot]);
@@ -1614,375 +749,7 @@ export function useOtbGameController(): OtbGameController {
 
       void reqEngine
         .processFrame(imageData, frameCtx)
-        .then((obs) => {
-          if (cancelled || visionEngineRef.current !== reqEngine || !streamRef.current) {
-            return;
-          }
-
-          const frameLatencyMs =
-            (typeof performance !== 'undefined' ? performance.now() : Date.now()) - frameStartMs;
-          visionLatencyTrackerRef.current?.recordFrame(frameLatencyMs, {
-            engineId: engineIdRef.current,
-            isHandPresent: obs.isHandPresent,
-          });
-
-          const currentSnap = sm.getSnapshot();
-          const isStillCleanFrame = !obs.isHandPresent && obs.motionScore <= 0.12;
-          if (
-            shouldCaptureRef &&
-            isStillCleanFrame &&
-            currentSnap.gameId === reqGameId &&
-            currentSnap.currentFen === frameCtx.fen
-          ) {
-            captureRefNextFrameRef.current = false;
-            referenceFrameImageDataRef.current = imageData;
-            referenceFrameFenRef.current = frameCtx.fen;
-            sm.acknowledgeReferenceFrame();
-          }
-          if (isStillCleanFrame) {
-            lastCleanFrameRef.current = { imageData, timestamp: obs.timestamp };
-          }
-          setLastObservation(obs);
-          lastObservationRef.current = obs;
-          setLastHeatmap(extractSquareHeatmap(obs));
-          if (
-            obs.detectedCorners &&
-            !isBoardCalibratedRef.current &&
-            (engineIdRef.current === 'neural-wasm' || engineIdRef.current === 'hybrid-neural')
-          ) {
-            cornersRef.current = obs.detectedCorners;
-            setCornersState(obs.detectedCorners);
-          }
-
-          // Abort feeding observation if logical game/position changed while processFrame was in-flight
-          const currentPosKey = `${currentSnap.gameId ?? ''}|${currentSnap.currentFen}|${currentSnap.phase}|${currentSnap.pendingOpponent?.move.uci ?? ''}`;
-          if (currentPosKey !== reqPosKey) {
-            return;
-          }
-
-          // Silence repetitive opponent-move reminders as soon as a hand enters the frame,
-          // but NEVER cut off an active MISMATCH_WARNING ("Wrong move..." / "Illegal move...")
-          // while the player is still listening to which square needs to be fixed.
-          if (obs.isHandPresent && currentSnap.pendingOpponent) {
-            audioManagerRef.current?.cancelSpeechForTypes(['REPEAT_OPPONENT_MOVE']);
-          }
-
-          // Pre-game (IDLE) proactive post-calibration verification & auto-recheck after fixing pieces
-          if (currentSnap.phase === 'IDLE' && isBoardCalibratedRef.current) {
-            if (
-              boardSetupCheckRef.current.status === 'mismatch' &&
-              boardSetupCheckRef.current.gameId === null
-            ) {
-              if (isStillCleanFrame && !aiVisionBusyRef.current) {
-                const boardFp = computeBoardFingerprint(imageData, cornersRef.current);
-                const fpDiff = computeFingerprintDiff(setupMismatchFingerprintRef.current, boardFp);
-                const nowMs = Date.now();
-                if (fpDiff >= 0.02) {
-                  if (setupRecheckChangedSinceMsRef.current === null) {
-                    setupRecheckChangedSinceMsRef.current = nowMs;
-                  }
-                  if (
-                    nowMs - setupRecheckChangedSinceMsRef.current >= 1000 &&
-                    nowMs - lastSetupCheckAtRef.current >= 4000
-                  ) {
-                    setupRecheckChangedSinceMsRef.current = null;
-                    void runStartSetupCheckRef.current?.(imageData, true, {
-                      reason: 'pre_game_recheck_auto',
-                      obs,
-                    });
-                  }
-                } else {
-                  setupRecheckChangedSinceMsRef.current = null;
-                }
-              } else {
-                setupRecheckChangedSinceMsRef.current = null;
-              }
-            } else if (
-              proactivePreGameCheckPendingRef.current &&
-              isStillCleanFrame &&
-              !aiVisionBusyRef.current &&
-              aiVisionSettingsRef.current.autoEscalateOnUncertain
-            ) {
-              proactivePreGameCheckPendingRef.current = false;
-              void runStartSetupCheckRef.current?.(imageData, false, {
-                reason: 'pre_game_post_calibration',
-                obs,
-              });
-            }
-          }
-
-          // While a game-start board setup mismatch is active, pause move tracking so resetting
-          // misplaced pieces never submits a phantom move, and automatically re-verify once settled.
-          if (
-            currentSnap.gameId &&
-            boardSetupCheckRef.current.status === 'mismatch' &&
-            boardSetupCheckRef.current.gameId === currentSnap.gameId &&
-            currentSnap.phase !== 'TIME_SCRAMBLE' &&
-            currentSnap.phase !== 'GAME_OVER' &&
-            currentSnap.phase !== 'IDLE'
-          ) {
-            if (isStillCleanFrame && !aiVisionBusyRef.current) {
-              const boardFp = computeBoardFingerprint(
-                imageData,
-                isBoardCalibratedRef.current ? cornersRef.current : null
-              );
-              const fpDiff = computeFingerprintDiff(setupMismatchFingerprintRef.current, boardFp);
-              const nowMs = Date.now();
-              if (fpDiff >= 0.02) {
-                if (setupRecheckChangedSinceMsRef.current === null) {
-                  setupRecheckChangedSinceMsRef.current = nowMs;
-                }
-                if (
-                  nowMs - setupRecheckChangedSinceMsRef.current >= 1000 &&
-                  nowMs - lastSetupCheckAtRef.current >= 4000
-                ) {
-                  setupRecheckChangedSinceMsRef.current = null;
-                  void runStartSetupCheckRef.current?.(imageData, true, {
-                    reason: 'in_game_recheck_auto',
-                    obs,
-                  });
-                }
-              } else {
-                setupRecheckChangedSinceMsRef.current = null;
-              }
-            } else {
-              setupRecheckChangedSinceMsRef.current = null;
-            }
-            return;
-          }
-
-          // Guard VLM-initiated PENDING_SEND during its 1.5s undo window: if the player physically
-          // moved/undid pieces relative to the VLM-verified frame (even when local CV cannot classify
-          // the change cleanly), cancel immediately instead of committing & poisoning BEFORE!
-          if (
-            isStillCleanFrame &&
-            currentSnap.phase === 'PENDING_SEND' &&
-            currentSnap.pendingOutgoing?.source === 'vlm' &&
-            pendingVlmCommitRef.current &&
-            pendingVlmCommitRef.current.uci === currentSnap.pendingOutgoing.move.uci
-          ) {
-            const livePendingFp = computeBoardFingerprint(
-              imageData,
-              isBoardCalibratedRef.current ? cornersRef.current : null
-            );
-            if (computeFingerprintDiff(pendingVlmCommitRef.current.fp, livePendingFp) >= 0.022) {
-              pendingVlmCommitRef.current = null;
-              lastEscalatedFingerprintRef.current = null;
-              lastEscalatedAtRef.current = Date.now() - 6000;
-              uncertainSinceMsRef.current = null;
-              const cancelActs = sm.cancelPendingSend(obs.timestamp);
-              if (cancelActs.length > 0) executeSyncActions(cancelActs);
-              setSnapshot(sm.getSnapshot());
-              return;
-            }
-          }
-
-          const actions = sm.onObservation(obs);
-          if (actions.length > 0) {
-            for (const act of actions) {
-              if (
-                act.type === 'AUDIO_CUE' &&
-                (act.cue.type === 'PENDING_SEND_READOUT' ||
-                  act.cue.type === 'CONFIRM_OPPONENT_PLACED')
-              ) {
-                visionLatencyTrackerRef.current?.recordLocalMove();
-              }
-            }
-            let verifiedFrameForActions: ImageData | null = isStillCleanFrame ? imageData : null;
-            const didSubmitMove = actions.some((a) => a.type === 'SUBMIT_MOVE');
-            const vlmPending = pendingVlmCommitRef.current;
-            if (
-              didSubmitMove &&
-              currentSnap.phase === 'PENDING_SEND' &&
-              vlmPending &&
-              vlmPending.uci === currentSnap.pendingOutgoing?.move.uci
-            ) {
-              if (verifiedFrameForActions) {
-                const liveFp = computeBoardFingerprint(
-                  verifiedFrameForActions,
-                  isBoardCalibratedRef.current ? cornersRef.current : null
-                );
-                if (computeFingerprintDiff(vlmPending.fp, liveFp) >= 0.02) {
-                  verifiedFrameForActions = vlmPending.frameImg;
-                }
-              } else {
-                verifiedFrameForActions = vlmPending.frameImg;
-              }
-            }
-            executeSyncActions(actions, verifiedFrameForActions);
-          }
-          const nextSnap = sm.getSnapshot();
-          if (nextSnap.phase !== 'PENDING_SEND') {
-            pendingVlmCommitRef.current = null;
-          }
-          setSnapshot(nextSnap);
-          if (nextSnap.phase === 'GAME_OVER') {
-            const summary = visionLatencyTrackerRef.current?.snapshotAndReset();
-            if (summary) {
-              clientTelemetry.record('vision_metrics', { ...summary }, { severity: 'info' });
-            }
-          }
-
-          // Kick off one-shot automatic board setup verification on the first clean frame of a new game
-          // (fallback for resumed games or when game started bypassing pre-game check)
-          if (
-            pendingStartSetupCheckGameIdRef.current &&
-            pendingStartSetupCheckGameIdRef.current === nextSnap.gameId &&
-            isStillCleanFrame &&
-            !aiVisionBusyRef.current
-          ) {
-            pendingStartSetupCheckGameIdRef.current = null;
-            if (
-              nextSnap.moveHistory.length === 0 &&
-              nextSnap.phase !== 'GAME_OVER' &&
-              nextSnap.phase !== 'IDLE' &&
-              nextSnap.phase !== 'TIME_SCRAMBLE'
-            ) {
-              void runStartSetupCheckRef.current?.(imageData, false, {
-                reason: 'in_game_start_check',
-                obs,
-              });
-            } else {
-              setBoardSetupCheck(DEFAULT_BOARD_SETUP_CHECK);
-            }
-          }
-
-          // Hybrid self-healing: when Classical Diff sees global lighting/shadow drift
-          // (>=12 mild squares, peak <0.55) while MobileNetV4 confirms every square still
-          // matches currentFen, refresh Classical Diff's baseline locally at 0ms / $0!
-          if (
-            isStillCleanFrame &&
-            obs.probs &&
-            obs.diffScores &&
-            nextSnap.phase === 'YOUR_TURN' &&
-            !nextSnap.pendingOpponent &&
-            !nextSnap.candidateMove &&
-            obs.confidence >= 0.78
-          ) {
-            let mildDiffCount = 0;
-            let peakDiff = 0;
-            for (let i = 0; i < obs.diffScores.length; i++) {
-              const v = obs.diffScores[i] ?? 0;
-              if (v > peakDiff) peakDiff = v;
-              if (v >= 0.25) mildDiffCount++;
-            }
-            if (mildDiffCount >= 12 && peakDiff < 0.55) {
-              const probScores = computeObservationSquareChangeScores(
-                { probs: obs.probs, diffScores: null },
-                nextSnap.currentFen
-              );
-              let maxProbDisagree = 0;
-              if (probScores) {
-                for (let i = 0; i < probScores.length; i++) {
-                  if (probScores[i] > maxProbDisagree) maxProbDisagree = probScores[i];
-                }
-              }
-              if (probScores && maxProbDisagree < 0.35) {
-                reqEngine.setReferenceFrame?.(imageData, nextSnap.currentFen);
-                referenceFrameImageDataRef.current = imageData;
-                referenceFrameFenRef.current = nextSnap.currentFen;
-              }
-            }
-          }
-
-          // Reset auto-escalation cooldown and stale AI sync banner whenever position advances
-          const posKey = `${nextSnap.gameId ?? ''}|${nextSnap.currentFen}|${nextSnap.pendingOpponent?.move.uci ?? ''}`;
-          if (posKey !== lastEscalationPosKeyRef.current) {
-            lastEscalationPosKeyRef.current = posKey;
-            uncertainSinceMsRef.current = null;
-            lastEscalatedAtRef.current = 0;
-            lastEscalatedFingerprintRef.current = null;
-            aiEscalationFailedRef.current = false;
-            lastAiSpokenMismatchFpRef.current = null;
-            consecutiveUnchangedRef.current = 0;
-            consecutiveResyncMismatchRef.current = 0;
-            resyncVerifiedCurrentPosKeyRef.current = null;
-            setAiVisionError(null);
-            setAiVisionLastResult((prev) => (prev?.mode === 'calibrate' ? prev : null));
-          }
-
-          // Event-driven auto-escalation to Hydrogen when local CV is stuck/uncertain
-          const nowMs = Date.now();
-          const hasDiffChange = hasMeaningfulBoardChange(obs.diffScores);
-          if (hasDiffChange) {
-            resyncVerifiedCurrentPosKeyRef.current = null;
-          }
-          const hasBoardChange = hasObservationBoardChange(obs, nextSnap.currentFen);
-          const escalationMode = chooseVlmEscalationMode(obs, nextSnap.currentFen);
-          const alreadyVerifiedCurrentByResync =
-            escalationMode === 'resync' &&
-            resyncVerifiedCurrentPosKeyRef.current === posKey &&
-            nextSnap.phase !== 'MISMATCH_RECOVERY';
-          const localUncertain =
-            !obs.isHandPresent &&
-            !alreadyVerifiedCurrentByResync &&
-            (nextSnap.phase === 'MISMATCH_RECOVERY' ||
-              (nextSnap.phase === 'YOUR_TURN' && hasBoardChange && !nextSnap.candidateMove) ||
-              (nextSnap.phase === 'AWAITING_OPPONENT_EXECUTION' &&
-                hasBoardChange &&
-                !nextSnap.candidateMove));
-
-          if (localUncertain) {
-            if (uncertainSinceMsRef.current === null) {
-              uncertainSinceMsRef.current = nowMs;
-            }
-            const uncertainDurationMs = nowMs - uncertainSinceMsRef.current;
-            const fp = computeBoardFingerprint(
-              imageData,
-              isBoardCalibratedRef.current ? cornersRef.current : null
-            );
-            const fpDiff = computeFingerprintDiff(lastEscalatedFingerprintRef.current, fp);
-            // If the physical board genuinely changed after an earlier escalation, allow a prompt re-check
-            // while keeping the full 8s cooldown + same_frame dedupe for static frames. With 3x3
-            // homography-warped board fingerprints, stationary jitter stays <= 0.008 while real
-            // single-piece moves score >= 0.025, so backoff thresholds (0.022-0.025) block stationary
-            // resync loops without ever locking out a real piece move or mismatch fix.
-            const effectiveCooldownMs = fpDiff >= 0.022 ? 2500 : 8000;
-            const effectiveMinFrameDiff =
-              consecutiveUnchangedRef.current >= 2
-                ? 0.025
-                : consecutiveResyncMismatchRef.current >= 1
-                  ? 0.022
-                  : 0.015;
-            const gate = shouldAutoEscalateToVlm({
-              enabled: aiVisionSettingsRef.current.autoEscalateOnUncertain,
-              cameraActive: Boolean(streamRef.current),
-              tabVisible:
-                typeof document === 'undefined' ? true : document.visibilityState === 'visible',
-              isBusy: aiVisionBusyRef.current,
-              isHandPresent: obs.isHandPresent,
-              phase: nextSnap.phase,
-              uncertainDurationMs,
-              nowMs,
-              lastEscalatedAtMs: lastEscalatedAtRef.current,
-              frameDiffSinceLastEscalation: fpDiff,
-              cooldownMs: effectiveCooldownMs,
-              minFrameDiff: effectiveMinFrameDiff,
-            });
-            if (gate.shouldRun) {
-              if (escalationMode === 'resync' && runAiVisionTaskRef.current) {
-                lastEscalatedAtRef.current = nowMs;
-                lastEscalatedFingerprintRef.current = fp;
-                void runAiVisionTaskRef.current('resync', 'periodic', {
-                  triggerReason: 'escalate_resync_diff_flat',
-                  overrideFrame: imageData,
-                  fromAutoEscalation: true,
-                });
-              } else if (runAiDisambiguateRef.current) {
-                void runAiDisambiguateRef.current(imageData, obs);
-              }
-            }
-          } else {
-            uncertainSinceMsRef.current = null;
-            if (
-              isStillCleanFrame &&
-              !hasBoardChange &&
-              (nextSnap.phase === 'YOUR_TURN' || nextSnap.phase === 'AWAITING_OPPONENT_EXECUTION')
-            ) {
-              lastAiSpokenMismatchFpRef.current = null;
-            }
-          }
-        })
+        .then((obs) => handleFrameObservation(ctx, { cancelled, sm, shouldCaptureRef, frameCtx, imageData, reqEngine, reqGameId, reqPosKey, frameStartMs }, obs))
         .catch((err) => {
           if (cancelled || visionEngineRef.current !== reqEngine) return;
           const msg = err instanceof Error ? err.message : String(err);
@@ -2552,565 +1319,14 @@ export function useOtbGameController(): OtbGameController {
   );
 
   const runAiVisionTask = useCallback(
-    async (
-      mode: VlmMode,
+    (mode: VlmMode,
       trigger: 'manual' | 'periodic',
       opts?: {
         triggerReason?: string;
         overrideFrame?: ImageData | null;
         fromAutoEscalation?: boolean;
-      }
-    ) => {
-      if (aiVisionBusyRef.current) return;
-
-      const img = opts?.overrideFrame ?? captureCurrentFrameImageData();
-      if (!img) {
-        if (trigger === 'manual') {
-          setAiVisionError('Start the camera first to run AI Vision calibration or sync.');
-        }
-        return;
-      }
-      if (!opts?.overrideFrame && trigger === 'periodic' && lastObservationRef.current?.isHandPresent) {
-        return;
-      }
-
-      aiVisionBusyRef.current = true;
-      setAiVisionBusy(
-        opts?.fromAutoEscalation
-          ? 'escalate'
-          : trigger === 'periodic'
-            ? 'periodic'
-            : mode === 'resync'
-              ? 'resync'
-              : 'calibrate'
-      );
-      if (trigger === 'manual') {
-        setAiVisionError(null);
-      }
-
-      const settings = aiVisionSettingsRef.current;
-      const sm = stateMachineRef.current!;
-      const snap = sm.getSnapshot();
-      const startCameraReqId = cameraReqIdRef.current;
-      const startCornerEpoch = cornerEpochRef.current;
-      const fingerprint = computeFrameFingerprint(
-        img,
-        16,
-        isBoardCalibratedRef.current ? cornersRef.current : null
-      );
-      let boardFp = computeBoardFingerprint(
-        img,
-        isBoardCalibratedRef.current ? cornersRef.current : null
-      );
-      let skipEscalationCooldownUpdate = false;
-
-      const isCameraOrEngineStale = () =>
-        !streamRef.current ||
-        cameraReqIdRef.current !== startCameraReqId ||
-        engineIdRef.current === 'simulated' ||
-        visionEngineRef.current instanceof SimulatedCameraEngine;
-
-      const recordShadow = (r: Awaited<ReturnType<typeof requestVisionProxy>>) => {
-        const shadowEntry = buildShadowLogEntry(r);
-        if (!shadowEntry) return;
-        setShadowComparisonLog((prev) => {
-          const next = [...prev, shadowEntry].slice(-MAX_SHADOW_LOG_ENTRIES);
-          try {
-            window.localStorage?.setItem(AI_SHADOW_LOG_STORAGE_KEY, JSON.stringify(next));
-          } catch {
-            // Ignore storage quota errors
-          }
-          return next;
-        });
-      };
-
-      try {
-        const activeShadowModel =
-          settings.shadowCompareEnabled && settings.shadowModel !== settings.model
-            ? settings.shadowModel
-            : undefined;
-        const expectedFenForLog = snap.pendingOpponent?.move.fenAfter ?? snap.currentFen;
-
-        let cornersUpdated = false;
-        let refinedLocally = false;
-        let meanRefinementShift = 0;
-        let totalLatencyMs = 0;
-        let activeCorners = cornersRef.current;
-        let resp: Awaited<ReturnType<typeof requestVisionProxy>>;
-
-        // Step 1 (calibrate or calibrate_and_sync): locate outer board corners on the raw full frame
-        if (mode === 'calibrate' || mode === 'calibrate_and_sync') {
-          const rawImageBase64 = encodeFrameForVlm(img, 768, 0.82);
-          const calResp = await requestVisionProxy({
-            mode: 'calibrate',
-            imageBase64: rawImageBase64,
-            model: settings.model,
-            shadowModel: activeShadowModel,
-            expectedOrientation: orientationRef.current,
-            hintCorners: hasCalibratedWithAiRef.current ? cornersRef.current : undefined,
-            triggerReason: `${trigger}_${mode}`,
-          });
-          setAiVisionCallCount((c) => c + 1);
-          totalLatencyMs += calResp.latencyMs;
-          recordShadow(calResp);
-          recordVisionInvocation({
-            timestamp: Date.now(),
-            source: 'cloud_vlm',
-            mode: 'calibrate',
-            triggerReason: `${trigger}_${mode}`,
-            latencyMs: calResp.latencyMs,
-            outcome: calResp.boardVisible && calResp.corners ? 'ok' : 'skipped',
-            model: calResp.model,
-            details: `conf=${calResp.confidence.toFixed(2)}`,
-          });
-          resp = calResp;
-
-          if (isCameraOrEngineStale()) {
-            skipEscalationCooldownUpdate = true;
-            return;
-          }
-
-          const manualCornersEditedInFlight = cornerEpochRef.current !== startCornerEpoch;
-          if (
-            !manualCornersEditedInFlight &&
-            calResp.boardVisible &&
-            !calResp.handPresent &&
-            calResp.corners
-          ) {
-            let finalCorners = calResp.corners;
-            if (settings.autoRefineCorners) {
-              const refined = refineBoardCornersLocally(img, calResp.corners);
-              finalCorners = refined.corners;
-              refinedLocally = refined.improved;
-              meanRefinementShift = refined.meanShift;
-            }
-
-            const resolvedOrientation = inferOrientationFromCorners(
-              finalCorners,
-              calResp.orientation
-            );
-            const shiftFromCurrent = computeMeanCornerShift(cornersRef.current, finalCorners);
-            const orientationChanged = resolvedOrientation !== orientationRef.current;
-            const shouldApplyCorners =
-              (mode === 'calibrate' && trigger === 'manual') ||
-              !hasCalibratedWithAiRef.current ||
-              shiftFromCurrent >= 0.012 ||
-              orientationChanged;
-
-            if (shouldApplyCorners) {
-              orientationRef.current = resolvedOrientation;
-              setBoardOrientation(resolvedOrientation);
-              cornersRef.current = finalCorners;
-              setCornersState(finalCorners);
-              syncEngineOrientationAndCorners(
-                visionEngineRef.current,
-                finalCorners,
-                resolvedOrientation
-              );
-              cornersUpdated = true;
-              hasCalibratedWithAiRef.current = true;
-              setIsBoardCalibrated(true);
-              activeCorners = finalCorners;
-              // Recompute boardFp under the newly calibrated corners so Step 2's live-frame
-              // staleness check & escalation fingerprint compare apples to apples!
-              boardFp = computeBoardFingerprint(img, activeCorners);
-
-              // Only anchor the diff baseline immediately on pure calibrate BEFORE a game starts;
-              // mid-game, avoid baking an unconfirmed opponent/player move into S_prev — re-project
-              // the existing clean pre-move baseline onto the newly corrected corners instead.
-              if (mode === 'calibrate') {
-                const latestCalSnap = sm.getSnapshot();
-                const isPreGame =
-                  latestCalSnap.phase === 'IDLE' ||
-                  latestCalSnap.phase === 'CALIBRATING' ||
-                  latestCalSnap.phase === 'GAME_OVER';
-                if (isPreGame) {
-                  const eng = visionEngineRef.current;
-                  eng?.setReferenceFrame?.(img, latestCalSnap.currentFen);
-                  referenceFrameImageDataRef.current = img;
-                  referenceFrameFenRef.current = latestCalSnap.currentFen;
-                  sm.acknowledgeReferenceFrame();
-                  captureRefNextFrameRef.current = false;
-                } else {
-                  reprojectReferenceFrameIfValid(visionEngineRef.current);
-                }
-              } else {
-                // For calibrate_and_sync, preserve clean BEFORE reference under new corners until Step 2 finishes
-                reprojectReferenceFrameIfValid(visionEngineRef.current);
-              }
-            }
-          }
-
-          // Step 2 (calibrate_and_sync): audit pieces on upright cropped cyan-gridded board with square labels
-          if (mode === 'calibrate_and_sync' && calResp.boardVisible && !calResp.handPresent) {
-            const hasValidCorners = isConvexQuad(activeCorners, 0.01);
-            const syncImageBase64 = hasValidCorners
-              ? encodeBoardComparisonForVlm(null, img, activeCorners, {
-                  maxPanelDim: 768,
-                  quality: 0.87,
-                  showSquareLabels: true,
-                }).dataUrl
-              : rawImageBase64;
-            const syncExpectedOrientation = hasValidCorners
-              ? inferUprightPanelOrientation(
-                  activeCorners,
-                  img.width,
-                  img.height,
-                  orientationRef.current
-                )
-              : orientationRef.current;
-            const syncResp = await requestVisionProxy({
-              mode: 'resync',
-              imageBase64: syncImageBase64,
-              hasGridOverlay: hasValidCorners,
-              model: settings.model,
-              shadowModel: activeShadowModel,
-              expectedFen: expectedFenForLog,
-              expectedOrientation: syncExpectedOrientation,
-              triggerReason: `${trigger}_calibrate_and_sync_step2`,
-            });
-            setAiVisionCallCount((c) => c + 1);
-            totalLatencyMs += syncResp.latencyMs;
-            recordShadow(syncResp);
-            recordVisionInvocation({
-              timestamp: Date.now(),
-              source: 'cloud_vlm',
-              mode: 'resync',
-              triggerReason: `${trigger}_calibrate_and_sync_step2`,
-              latencyMs: syncResp.latencyMs,
-              outcome: syncResp.boardVisible && syncResp.fenPlacement ? 'ok' : 'skipped',
-              model: syncResp.model,
-              details: `conf=${syncResp.confidence.toFixed(2)}`,
-            });
-            resp = syncResp;
-            if (isCameraOrEngineStale()) {
-              return;
-            }
-          }
-        } else {
-          // Pure resync: send upright cropped cyan-gridded board with per-square labels when calibrated
-          const hasValidCorners = isConvexQuad(activeCorners, 0.01);
-          const syncImageBase64 = hasValidCorners
-            ? encodeBoardComparisonForVlm(null, img, activeCorners, {
-                maxPanelDim: 768,
-                quality: 0.87,
-                showSquareLabels: true,
-              }).dataUrl
-            : encodeFrameForVlm(img, 768, 0.82);
-          const syncExpectedOrientation = hasValidCorners
-            ? inferUprightPanelOrientation(
-                activeCorners,
-                img.width,
-                img.height,
-                orientationRef.current
-              )
-            : orientationRef.current;
-          const resyncReason = opts?.triggerReason ?? `${trigger}_resync`;
-          resp = await requestVisionProxy({
-            mode: 'resync',
-            imageBase64: syncImageBase64,
-            hasGridOverlay: hasValidCorners,
-            model: settings.model,
-            shadowModel: activeShadowModel,
-            expectedFen: expectedFenForLog,
-            expectedOrientation: syncExpectedOrientation,
-            triggerReason: resyncReason,
-          });
-          setAiVisionCallCount((c) => c + 1);
-          totalLatencyMs += resp.latencyMs;
-          recordShadow(resp);
-          recordVisionInvocation({
-            timestamp: Date.now(),
-            source: 'cloud_vlm',
-            mode: 'resync',
-            triggerReason: resyncReason,
-            latencyMs: resp.latencyMs,
-            outcome: resp.boardVisible && resp.fenPlacement ? 'ok' : 'skipped',
-            model: resp.model,
-            details: `conf=${resp.confidence.toFixed(2)}`,
-          });
-          if (isCameraOrEngineStale()) {
-            skipEscalationCooldownUpdate = true;
-            return;
-          }
-        }
-
-        lastAiFingerprintRef.current = fingerprint;
-
-        setAiVisionHealth((prev) => ({
-          ...prev,
-          checked: true,
-          available: true,
-          configured: true,
-          error: undefined,
-        }));
-
-        // Compare blind VLM-read board placement against logical game state deterministically
-        let syncKind: VlmSyncMatchKind | null = null;
-        let discrepancies: VlmDiscrepancy[] = resp.discrepancies;
-        let matchedLegalMove: MoveDetail | null = null;
-        let hint: string | null = resp.suggestedHint;
-        let startedPendingSend = false;
-
-        if (mode !== 'calibrate' && resp.boardVisible && !resp.handPresent && resp.fenPlacement) {
-          const latestSnap = sm.getSnapshot();
-          const stateUnchanged =
-            latestSnap.gameId === snap.gameId &&
-            latestSnap.currentFen === snap.currentFen &&
-            (latestSnap.pendingOpponent?.move.uci ?? null) ===
-              (snap.pendingOpponent?.move.uci ?? null) &&
-            latestSnap.phase !== 'PENDING_SEND' &&
-            latestSnap.phase !== 'TIME_SCRAMBLE' &&
-            latestSnap.phase !== 'GAME_OVER' &&
-            latestSnap.phase !== 'IDLE';
-
-          const cmp = compareVlmPlacementWithGame(
-            resp.fenPlacement,
-            snap.currentFen,
-            snap.pendingOpponent?.move ?? null
-          );
-          syncKind = cmp.kind;
-          discrepancies = cmp.discrepancies;
-          matchedLegalMove = cmp.matchedLegalMove;
-          // Deterministic chess comparison ALWAYS takes priority over any free-form model text
-          hint = cmp.hint || resp.suggestedHint;
-
-          if (stateUnchanged) {
-            const clearStartSetupIfBlocking = () => {
-              if (
-                boardSetupCheckRef.current.status === 'mismatch' &&
-                boardSetupCheckRef.current.gameId === latestSnap.gameId
-              ) {
-                setupMismatchFingerprintRef.current = null;
-                setupRecheckChangedSinceMsRef.current = null;
-                setBoardSetupCheck({
-                  status: 'ok',
-                  gameId: latestSnap.gameId,
-                  hint: null,
-                  discrepancies: [],
-                  checkedAtMs: Date.now(),
-                });
-              }
-            };
-
-            if (
-              cmp.kind === 'matched_opponent_move' &&
-              resp.confidence >= 0.75 &&
-              latestSnap.pendingOpponent
-            ) {
-              clearStartSetupIfBlocking();
-              const actions = sm.confirmOpponentMoveManually(Date.now());
-              executeSyncActions(actions, img);
-              syncSnapshot();
-              uncertainSinceMsRef.current = null;
-              lastEscalatedAtRef.current = 0;
-              lastEscalatedFingerprintRef.current = null;
-              lastAiSpokenMismatchFpRef.current = null;
-              consecutiveUnchangedRef.current = 0;
-              consecutiveResyncMismatchRef.current = 0;
-              skipEscalationCooldownUpdate = true;
-            } else if (
-              cmp.kind === 'matched_opponent_and_player_move' &&
-              cmp.matchedLegalMove &&
-              resp.confidence >= 0.85 &&
-              latestSnap.pendingOpponent
-            ) {
-              if (!isLiveBoardStillMatchingAnalyzedFrame(boardFp)) {
-                // Physical board changed while resync was in-flight (e.g. user undid reply) — do not commit stale move!
-                lastEscalatedFingerprintRef.current = null;
-                lastEscalatedAtRef.current = Date.now() - 6000;
-                uncertainSinceMsRef.current = null;
-                skipEscalationCooldownUpdate = true;
-                hint = 'Board changed while verifying — re-checking...';
-              } else {
-                clearStartSetupIfBlocking();
-                const oppSan = latestSnap.pendingOpponent.move.san;
-                const { result, actions } = sm.confirmOpponentAndStartPendingSend(
-                  cmp.matchedLegalMove.uci,
-                  Date.now(),
-                  'vlm'
-                );
-                if (actions.length > 0) executeSyncActions(actions);
-                syncSnapshot();
-                if (result.ok) {
-                  startedPendingSend = true;
-                  pendingVlmCommitRef.current = {
-                    uci: cmp.matchedLegalMove.uci,
-                    fenAfter: cmp.matchedLegalMove.fenAfter,
-                    frameImg: img,
-                    fp: boardFp,
-                  };
-                  uncertainSinceMsRef.current = null;
-                  lastAiSpokenMismatchFpRef.current = null;
-                  consecutiveUnchangedRef.current = 0;
-                  consecutiveResyncMismatchRef.current = 0;
-                  hint = `AI confirmed opponent's ${oppSan} — sending ${cmp.matchedLegalMove.san}.`;
-                }
-              }
-            } else if (
-              cmp.kind === 'matched_legal_move' &&
-              cmp.matchedLegalMove &&
-              resp.confidence >= 0.85 &&
-              !latestSnap.pendingOpponent &&
-              latestSnap.phase === 'YOUR_TURN'
-            ) {
-              if (!isLiveBoardStillMatchingAnalyzedFrame(boardFp)) {
-                lastEscalatedFingerprintRef.current = null;
-                lastEscalatedAtRef.current = Date.now() - 6000;
-                uncertainSinceMsRef.current = null;
-                skipEscalationCooldownUpdate = true;
-                hint = 'Board changed while verifying — re-checking...';
-              } else {
-                clearStartSetupIfBlocking();
-                const { result, actions } = sm.startPendingSendFromVlm(
-                  cmp.matchedLegalMove.uci,
-                  Date.now()
-                );
-                if (actions.length > 0) executeSyncActions(actions);
-                syncSnapshot();
-                if (result.ok) {
-                  startedPendingSend = true;
-                  pendingVlmCommitRef.current = {
-                    uci: cmp.matchedLegalMove.uci,
-                    fenAfter: cmp.matchedLegalMove.fenAfter,
-                    frameImg: img,
-                    fp: boardFp,
-                  };
-                  uncertainSinceMsRef.current = null;
-                  lastAiSpokenMismatchFpRef.current = null;
-                  consecutiveUnchangedRef.current = 0;
-                  consecutiveResyncMismatchRef.current = 0;
-                  hint = `AI detected ${cmp.matchedLegalMove.san} (${cmp.matchedLegalMove.from} → ${cmp.matchedLegalMove.to}) — sending...`;
-                }
-              }
-            } else if (cmp.kind === 'matched_current') {
-              clearStartSetupIfBlocking();
-              const shouldHealPendingBefore =
-                Boolean(latestSnap.pendingOpponent) &&
-                resp.confidence >= 0.85 &&
-                (latestSnap.phase === 'MISMATCH_RECOVERY' ||
-                  hasMeaningfulBoardChange(lastObservationRef.current?.diffScores));
-              if (!latestSnap.pendingOpponent || shouldHealPendingBefore) {
-                const eng = visionEngineRef.current;
-                eng?.setReferenceFrame?.(img, latestSnap.currentFen);
-                referenceFrameImageDataRef.current = img;
-                referenceFrameFenRef.current = latestSnap.currentFen;
-                sm.acknowledgeReferenceFrame();
-                captureRefNextFrameRef.current = false;
-              }
-              consecutiveUnchangedRef.current = 0;
-              consecutiveResyncMismatchRef.current = 0;
-              uncertainSinceMsRef.current = null;
-              lastAiSpokenMismatchFpRef.current = null;
-              resyncVerifiedCurrentPosKeyRef.current = `${latestSnap.gameId ?? ''}|${latestSnap.currentFen}|${latestSnap.pendingOpponent?.move.uci ?? ''}`;
-              lastEscalatedAtRef.current = Date.now();
-              lastEscalatedFingerprintRef.current = boardFp;
-            } else if (cmp.kind === 'mismatch') {
-              consecutiveResyncMismatchRef.current += 1;
-              sm.deferOpponentRepeat(Date.now());
-              if (opts?.fromAutoEscalation) {
-                const speakDecision = shouldSpeakDisambiguateMismatch({
-                  phase: latestSnap.phase,
-                  hint,
-                  frameDiffSinceLastSpoken: computeFingerprintDiff(
-                    lastAiSpokenMismatchFpRef.current,
-                    boardFp
-                  ),
-                });
-                if (speakDecision.shouldSpeak && speakDecision.text) {
-                  lastAiSpokenMismatchFpRef.current = boardFp;
-                  audioManagerRef.current?.playCue({
-                    type: 'MISMATCH_WARNING',
-                    text: speakDecision.text,
-                    priority: 'high',
-                    timestamp: Date.now(),
-                  });
-                }
-              }
-            }
-          } else {
-            // Game state changed while resync was in-flight: never stamp old boardFp onto new state!
-            skipEscalationCooldownUpdate = true;
-          }
-        } else if (mode !== 'calibrate' && resp.handPresent && opts?.fromAutoEscalation) {
-          lastEscalatedFingerprintRef.current = null;
-          lastEscalatedAtRef.current = Date.now() - 6000;
-          uncertainSinceMsRef.current = null;
-          skipEscalationCooldownUpdate = true;
-          sm.deferOpponentRepeat(Date.now());
-        }
-
-        if (trigger === 'manual') {
-          if (!resp.boardVisible) {
-            const issueMsg = resp.issues[0] ?? 'Chessboard not clearly visible in camera frame.';
-            setAiVisionError(issueMsg);
-          } else if (resp.handPresent) {
-            setAiVisionError('Hand detected over the board — remove hand and try again.');
-          } else if (mode !== 'calibrate' && hint && !startedPendingSend) {
-            audioManagerRef.current?.playCue({
-              type: syncKind === 'mismatch' ? 'MISMATCH_WARNING' : 'GAME_EVENT',
-              text: hint,
-              priority: syncKind === 'mismatch' ? 'high' : 'normal',
-              timestamp: Date.now(),
-            });
-          }
-        }
-
-        setAiVisionLastResult({
-          mode,
-          trigger,
-          timestamp: Date.now(),
-          latencyMs: totalLatencyMs,
-          model: resp.model,
-          boardVisible: resp.boardVisible,
-          handPresent: resp.handPresent,
-          orientation: resp.orientation,
-          confidence: resp.confidence,
-          cornersUpdated,
-          refinedLocally,
-          meanRefinementShift,
-          issues: resp.issues,
-          fenPlacement: resp.fenPlacement,
-          syncKind,
-          discrepancies,
-          matchedLegalMove,
-          hint,
-          fallbackUsed: Boolean(resp.fallbackUsed),
-          fallbackFromModel: resp.fallbackFromModel ?? null,
-          shadowComparison: resp.shadowComparison ?? null,
-          fen: snap.currentFen,
-          gameId: snap.gameId,
-        });
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        setAiVisionError(msg);
-        if (opts?.fromAutoEscalation) {
-          aiEscalationFailedRef.current = true;
-          // Apply cooldown on transient error, but NEVER lock out retries via same_frame!
-          lastEscalatedAtRef.current = Date.now();
-          lastEscalatedFingerprintRef.current = null;
-          skipEscalationCooldownUpdate = true;
-        }
-      } finally {
-        const finishedAt = Date.now();
-        lastAiRunAtRef.current = finishedAt;
-        if (opts?.fromAutoEscalation && !skipEscalationCooldownUpdate) {
-          lastEscalatedAtRef.current = finishedAt;
-          lastEscalatedFingerprintRef.current = boardFp;
-        }
-        aiVisionBusyRef.current = false;
-        setAiVisionBusy(null);
-      }
-    },
-    [
-      captureCurrentFrameImageData,
-      executeSyncActions,
-      isLiveBoardStillMatchingAnalyzedFrame,
-      reprojectReferenceFrameIfValid,
-      setBoardSetupCheck,
-      setIsBoardCalibrated,
-      syncSnapshot,
-    ]
+      }) => runAiVisionTaskImpl(ctx, mode, trigger, opts),
+    [ctx]
   );
 
   runAiVisionTaskRef.current = runAiVisionTask;
@@ -3138,396 +1354,10 @@ export function useOtbGameController(): OtbGameController {
   // 2) Instant ~0ms local MobileNetV4 64-square fast-path when loaded and confident,
   // 3) Fast cloud VLM `resync` (low reasoning) with full triggerReason logging if neural is unavailable or flags a square.
   const runStartSetupCheck = useCallback(
-    async (
-      frameImg: ImageData,
+    (frameImg: ImageData,
       isRecheck: boolean,
-      opts?: { reason?: string; obs?: BoardObservation | null }
-    ) => {
-      if (aiVisionBusyRef.current) return;
-
-      const sm = stateMachineRef.current!;
-      const snap = sm.getSnapshot();
-      const isPreGame = snap.phase === 'IDLE';
-      if (
-        !isPreGame &&
-        (!snap.gameId || snap.phase === 'GAME_OVER' || snap.phase === 'TIME_SCRAMBLE')
-      ) {
-        setBoardSetupCheck(DEFAULT_BOARD_SETUP_CHECK);
-        return;
-      }
-
-      const targetGameId = isPreGame ? null : snap.gameId;
-      const expectedFen = isPreGame ? STARTING_FEN : snap.currentFen;
-      const baseReason =
-        opts?.reason ??
-        (isPreGame
-          ? isRecheck
-            ? 'pre_game_recheck'
-            : 'pre_game_start_check'
-          : isRecheck
-            ? 'in_game_recheck'
-            : 'in_game_start_check');
-
-      const activeCorners = cornersRef.current;
-      const hasValidCorners = isConvexQuad(activeCorners, 0.01);
-      const boardFp = computeBoardFingerprint(frameImg, hasValidCorners ? activeCorners : null);
-
-      const maybeAutoLaunchPending = () => {
-        if (!isPreGame) return;
-        const queued = pendingStartGameConfigRef.current;
-        if (queued) {
-          setPendingStartGameConfig(null);
-          void launchPlatformGameRef.current?.(queued);
-        }
-      };
-
-      // 1) Cached post-calibration fingerprint fast-path (0ms, $0)
-      if (
-        isPreGame &&
-        !isRecheck &&
-        verifiedSetupFingerprintRef.current &&
-        computeFingerprintDiff(verifiedSetupFingerprintRef.current, boardFp) < 0.025
-      ) {
-        recordVisionInvocation({
-          timestamp: Date.now(),
-          source: 'cached_precheck',
-          mode: 'setup_check',
-          triggerReason: `${baseReason}:cached_fingerprint`,
-          latencyMs: 0,
-          outcome: 'ok',
-        });
-        setBoardSetupCheck({
-          status: 'ok',
-          gameId: null,
-          hint: 'Board setup verified.',
-          discrepancies: [],
-          checkedAtMs: Date.now(),
-          source: 'cached_precheck',
-        });
-        maybeAutoLaunchPending();
-        return;
-      }
-
-      // 2) On-device MobileNetV4 64-square fast-path (~0ms, $0)
-      const activeObs = opts?.obs ?? lastObservationRef.current;
-      const obsFreshAndClean =
-        Boolean(activeObs?.probs) &&
-        !activeObs!.isHandPresent &&
-        Date.now() - activeObs!.timestamp < 2500;
-      const localCheck = verifyBoardSetupLocally(
-        obsFreshAndClean ? activeObs!.probs : null,
-        expectedFen
-      );
-
-      if (localCheck.passed) {
-        setupMismatchFingerprintRef.current = null;
-        setupRecheckChangedSinceMsRef.current = null;
-        if (isPreGame) {
-          verifiedSetupFingerprintRef.current = boardFp;
-          verifiedSetupFrameRef.current = frameImg;
-        } else {
-          const eng = visionEngineRef.current;
-          eng?.setReferenceFrame?.(frameImg, expectedFen);
-          referenceFrameImageDataRef.current = frameImg;
-          referenceFrameFenRef.current = expectedFen;
-          sm.acknowledgeReferenceFrame();
-          captureRefNextFrameRef.current = false;
-        }
-        recordVisionInvocation({
-          timestamp: Date.now(),
-          source: 'local_neural',
-          mode: 'setup_check',
-          triggerReason: `${baseReason}:${localCheck.reason}`,
-          latencyMs: 0,
-          outcome: 'ok',
-          details: `mean=${localCheck.meanConfidence.toFixed(2)}`,
-        });
-        setBoardSetupCheck({
-          status: 'ok',
-          gameId: targetGameId,
-          hint: 'Board setup verified.',
-          discrepancies: [],
-          checkedAtMs: Date.now(),
-          source: 'local_neural',
-        });
-        if (isRecheck) {
-          audioManagerRef.current?.playBoardLockedChime();
-          audioManagerRef.current?.playCue({
-            type: 'GAME_EVENT',
-            text: 'Board setup verified.',
-            priority: 'normal',
-            timestamp: Date.now(),
-          });
-        }
-        maybeAutoLaunchPending();
-        return;
-      }
-
-      // 3) Cloud VLM escalation (low reasoning effort -> ~3-5s)
-      const triggerReason = `${baseReason}:${localCheck.reason}`;
-      aiVisionBusyRef.current = true;
-      lastSetupCheckAtRef.current = Date.now();
-      setAiVisionBusy('resync');
-      setBoardSetupCheck({
-        status: 'checking',
-        gameId: targetGameId,
-        hint: isRecheck ? 'Re-checking board setup...' : null,
-        discrepancies: boardSetupCheckRef.current.discrepancies,
-        checkedAtMs: boardSetupCheckRef.current.checkedAtMs,
-        source: null,
-      });
-
-      const settings = aiVisionSettingsRef.current;
-      const cloudStartMs = Date.now();
-      try {
-        const imageBase64 = hasValidCorners
-          ? encodeBoardComparisonForVlm(null, frameImg, activeCorners, {
-              maxPanelDim: 768,
-              quality: 0.87,
-              showSquareLabels: true,
-            }).dataUrl
-          : encodeFrameForVlm(frameImg, 768, 0.82);
-        const expectedOrientation = hasValidCorners
-          ? inferUprightPanelOrientation(
-              activeCorners,
-              frameImg.width,
-              frameImg.height,
-              orientationRef.current
-            )
-          : orientationRef.current;
-
-        const resp = await requestVisionProxy({
-          mode: 'resync',
-          imageBase64,
-          hasGridOverlay: hasValidCorners,
-          model: settings.model,
-          expectedFen,
-          expectedOrientation,
-          triggerReason,
-        });
-
-        setAiVisionCallCount((c) => c + 1);
-        const cloudLatencyMs = resp.latencyMs || Date.now() - cloudStartMs;
-
-        const latestSnap = sm.getSnapshot();
-        if (isPreGame) {
-          if (latestSnap.phase !== 'IDLE') {
-            return;
-          }
-        } else if (
-          latestSnap.gameId !== snap.gameId ||
-          latestSnap.currentFen !== snap.currentFen ||
-          latestSnap.phase === 'IDLE' ||
-          latestSnap.phase === 'GAME_OVER' ||
-          latestSnap.phase === 'TIME_SCRAMBLE'
-        ) {
-          setBoardSetupCheck(DEFAULT_BOARD_SETUP_CHECK);
-          return;
-        }
-
-        if (!resp.boardVisible || resp.handPresent || resp.confidence < 0.7 || !resp.fenPlacement) {
-          recordVisionInvocation({
-            timestamp: Date.now(),
-            source: 'cloud_vlm',
-            mode: 'resync',
-            triggerReason,
-            latencyMs: cloudLatencyMs,
-            outcome: 'skipped',
-            model: resp.model,
-            details: resp.handPresent
-              ? 'hand_present'
-              : !resp.boardVisible
-                ? 'board_not_visible'
-                : `low_conf(${resp.confidence.toFixed(2)})`,
-          });
-          if (!isRecheck && resp.handPresent) {
-            if (isPreGame) {
-              proactivePreGameCheckPendingRef.current = true;
-            } else {
-              pendingStartSetupCheckGameIdRef.current = latestSnap.gameId;
-            }
-          } else {
-            setBoardSetupCheck(
-              isRecheck
-                ? {
-                    ...boardSetupCheckRef.current,
-                    status: 'mismatch',
-                    checkedAtMs: Date.now(),
-                  }
-                : DEFAULT_BOARD_SETUP_CHECK
-            );
-            if (!isRecheck && isPreGame && pendingStartGameConfigRef.current) {
-              maybeAutoLaunchPending();
-            }
-          }
-          return;
-        }
-
-        const evalRes = evaluateStartBoardSetup(
-          resp.fenPlacement,
-          expectedFen,
-          isPreGame ? null : (latestSnap.pendingOpponent?.move ?? null),
-          { allowAlreadyMoved: !isPreGame }
-        );
-
-        if (evalRes.status === 'ok') {
-          setupMismatchFingerprintRef.current = null;
-          setupRecheckChangedSinceMsRef.current = null;
-          let appliedAlreadyMoved = false;
-          if (isPreGame) {
-            verifiedSetupFingerprintRef.current = boardFp;
-            verifiedSetupFrameRef.current = frameImg;
-          } else if (!evalRes.alreadyMoved) {
-            const eng = visionEngineRef.current;
-            eng?.setReferenceFrame?.(frameImg, latestSnap.currentFen);
-            referenceFrameImageDataRef.current = frameImg;
-            referenceFrameFenRef.current = latestSnap.currentFen;
-            sm.acknowledgeReferenceFrame();
-            captureRefNextFrameRef.current = false;
-          } else if (resp.confidence >= 0.85) {
-            if (evalRes.matchKind === 'matched_opponent_move' && latestSnap.pendingOpponent) {
-              const actions = sm.confirmOpponentMoveManually(Date.now());
-              executeSyncActions(actions, frameImg);
-              syncSnapshot();
-              appliedAlreadyMoved = true;
-            } else if (
-              evalRes.matchKind === 'matched_opponent_and_player_move' &&
-              evalRes.matchedMove &&
-              latestSnap.pendingOpponent &&
-              isLiveBoardStillMatchingAnalyzedFrame(boardFp)
-            ) {
-              const { result, actions } = sm.confirmOpponentAndStartPendingSend(
-                evalRes.matchedMove.uci,
-                Date.now(),
-                'vlm'
-              );
-              if (actions.length > 0) executeSyncActions(actions);
-              syncSnapshot();
-              appliedAlreadyMoved = result.ok;
-              if (result.ok) {
-                pendingVlmCommitRef.current = {
-                  uci: evalRes.matchedMove.uci,
-                  fenAfter: evalRes.matchedMove.fenAfter,
-                  frameImg,
-                  fp: boardFp,
-                };
-              }
-            } else if (
-              evalRes.matchKind === 'matched_legal_move' &&
-              evalRes.matchedMove &&
-              latestSnap.phase === 'YOUR_TURN' &&
-              !latestSnap.pendingOpponent &&
-              isLiveBoardStillMatchingAnalyzedFrame(boardFp)
-            ) {
-              const { result, actions } = sm.startPendingSendFromVlm(
-                evalRes.matchedMove.uci,
-                Date.now()
-              );
-              if (actions.length > 0) executeSyncActions(actions);
-              syncSnapshot();
-              appliedAlreadyMoved = result.ok;
-              if (result.ok) {
-                pendingVlmCommitRef.current = {
-                  uci: evalRes.matchedMove.uci,
-                  fenAfter: evalRes.matchedMove.fenAfter,
-                  frameImg,
-                  fp: boardFp,
-                };
-              }
-            }
-          }
-          recordVisionInvocation({
-            timestamp: Date.now(),
-            source: 'cloud_vlm',
-            mode: 'resync',
-            triggerReason,
-            latencyMs: cloudLatencyMs,
-            outcome: 'ok',
-            model: resp.model,
-            details: `conf=${resp.confidence.toFixed(2)}`,
-          });
-          setBoardSetupCheck({
-            status: 'ok',
-            gameId: targetGameId,
-            hint: evalRes.hint,
-            discrepancies: [],
-            checkedAtMs: Date.now(),
-            source: 'cloud_vlm',
-          });
-          if (isRecheck && !appliedAlreadyMoved) {
-            audioManagerRef.current?.playBoardLockedChime();
-            audioManagerRef.current?.playCue({
-              type: 'GAME_EVENT',
-              text: 'Board setup verified.',
-              priority: 'normal',
-              timestamp: Date.now(),
-            });
-          }
-          maybeAutoLaunchPending();
-        } else if (evalRes.status === 'mismatch') {
-          verifiedSetupFingerprintRef.current = null;
-          verifiedSetupFrameRef.current = null;
-          setupMismatchFingerprintRef.current = boardFp;
-          setupRecheckChangedSinceMsRef.current = null;
-          recordVisionInvocation({
-            timestamp: Date.now(),
-            source: 'cloud_vlm',
-            mode: 'resync',
-            triggerReason,
-            latencyMs: cloudLatencyMs,
-            outcome: 'mismatch',
-            model: resp.model,
-            details: `${evalRes.discrepancies.length}_discrepancies`,
-          });
-          setBoardSetupCheck({
-            status: 'mismatch',
-            gameId: targetGameId,
-            hint: evalRes.hint,
-            discrepancies: evalRes.discrepancies,
-            checkedAtMs: Date.now(),
-            source: 'cloud_vlm',
-          });
-          const shouldSpeak = !isPreGame || isRecheck || Boolean(pendingStartGameConfigRef.current);
-          if (evalRes.hint && shouldSpeak) {
-            audioManagerRef.current?.playCue({
-              type: 'MISMATCH_WARNING',
-              text: evalRes.hint,
-              priority: 'high',
-              timestamp: Date.now(),
-            });
-          }
-        } else {
-          setBoardSetupCheck(DEFAULT_BOARD_SETUP_CHECK);
-          maybeAutoLaunchPending();
-        }
-      } catch (err) {
-        recordVisionInvocation({
-          timestamp: Date.now(),
-          source: 'cloud_vlm',
-          mode: 'resync',
-          triggerReason,
-          latencyMs: Date.now() - cloudStartMs,
-          outcome: 'error',
-          model: settings.model,
-          details: err instanceof Error ? err.message.slice(0, 80) : 'proxy_error',
-        });
-        // Network/proxy failure must never lock the user out of playing
-        setBoardSetupCheck(DEFAULT_BOARD_SETUP_CHECK);
-        maybeAutoLaunchPending();
-      } finally {
-        lastSetupCheckAtRef.current = Date.now();
-        aiVisionBusyRef.current = false;
-        setAiVisionBusy(null);
-      }
-    },
-    [
-      executeSyncActions,
-      isLiveBoardStillMatchingAnalyzedFrame,
-      recordVisionInvocation,
-      setBoardSetupCheck,
-      setPendingStartGameConfig,
-      syncSnapshot,
-    ]
+      opts?: { reason?: string; obs?: BoardObservation | null }) => runStartSetupCheckImpl(ctx, frameImg, isRecheck, opts),
+    [ctx]
   );
 
   runStartSetupCheckRef.current = runStartSetupCheck;
@@ -3588,437 +1418,8 @@ export function useOtbGameController(): OtbGameController {
   // Event-driven Hydrogen disambiguation when local CV is stuck/uncertain:
   // sends tightly cropped BEFORE|AFTER board composite + exact legal move list (~2-4s).
   const runAiDisambiguate = useCallback(
-    async (frameImg: ImageData, obs: BoardObservation) => {
-      if (aiVisionBusyRef.current) return;
-
-      const sm = stateMachineRef.current!;
-      const snap = sm.getSnapshot();
-      const startCameraReqId = cameraReqIdRef.current;
-      const fp = computeBoardFingerprint(
-        frameImg,
-        isBoardCalibratedRef.current ? cornersRef.current : null
-      );
-
-      // Silence repetitive opponent-move reminders and push back repeat timer, but NEVER
-      // chop off an active MISMATCH_WARNING ("Wrong move..." / "Illegal move...") mid-sentence!
-      audioManagerRef.current?.cancelSpeechForTypes(['REPEAT_OPPONENT_MOVE']);
-      sm.deferOpponentRepeat(Date.now());
-
-      aiVisionBusyRef.current = true;
-      lastEscalatedAtRef.current = Date.now();
-      lastEscalatedFingerprintRef.current = fp;
-      setAiVisionBusy('escalate');
-
-      const settings = aiVisionSettingsRef.current;
-      let shouldTriggerFollowUpResync = false;
-      let skipEscalationCooldownUpdate = false;
-      try {
-        const { dataUrl, hasBeforeAfterSplit } = encodeBoardComparisonForVlm(
-          referenceFrameImageDataRef.current,
-          frameImg,
-          cornersRef.current,
-          { showSquareLabels: true }
-        );
-
-        const pendingMove = snap.pendingOpponent?.move ?? null;
-        // Always supply legal moves: during opponent verification this lets Hydrogen detect
-        // fast play where the user executed BOTH the opponent's move and their own reply.
-        const legalMovesList = pendingMove
-          ? enumerateLegalMoves(pendingMove.fenAfter).map((m) => `${m.uci} (${m.san})`)
-          : enumerateLegalMoves(snap.currentFen).map((m) => `${m.uci} (${m.san})`);
-        const effectiveSquareScores = computeObservationSquareChangeScores(obs, snap.currentFen);
-        const changedSquaresHint = extractDisambiguationChangedSquares(effectiveSquareScores);
-        const activeShadowModel =
-          settings.shadowCompareEnabled && settings.shadowModel !== settings.model
-            ? settings.shadowModel
-            : undefined;
-
-        const hasValidCorners = isConvexQuad(cornersRef.current, 0.01);
-        const panelExpectedOrientation = hasValidCorners
-          ? inferUprightPanelOrientation(
-              cornersRef.current,
-              frameImg.width,
-              frameImg.height,
-              orientationRef.current
-            )
-          : orientationRef.current;
-
-        const disambiguateReason = `escalate_${pendingMove ? 'opponent' : 'player'}_${snap.phase.toLowerCase()}${changedSquaresHint.length > 0 ? `(${changedSquaresHint.slice(0, 3).join(',')})` : ''}`;
-        const resp = await requestVisionProxy({
-          mode: 'disambiguate',
-          imageBase64: dataUrl,
-          hasBeforeAfterSplit,
-          hasGridOverlay: hasValidCorners,
-          model: settings.model,
-          shadowModel: activeShadowModel,
-          expectedFen: snap.currentFen,
-          expectedOrientation: panelExpectedOrientation,
-          pendingOpponentMove: pendingMove
-            ? `${pendingMove.uci} (${pendingMove.san})`
-            : undefined,
-          legalMoves: legalMovesList,
-          changedSquaresHint,
-          triggerReason: disambiguateReason,
-        });
-
-        aiEscalationFailedRef.current = false;
-        setAiVisionError(null);
-        setAiVisionCallCount((c) => c + 1);
-        lastAiFingerprintRef.current = fp;
-        recordVisionInvocation({
-          timestamp: Date.now(),
-          source: 'cloud_vlm',
-          mode: 'disambiguate',
-          triggerReason: disambiguateReason,
-          latencyMs: resp.latencyMs,
-          outcome: resp.verdict === 'mismatch' ? 'mismatch' : 'ok',
-          model: resp.model,
-          details: `verdict=${resp.verdict ?? 'none'}${resp.detectedUci ? ` uci=${resp.detectedUci}` : ''}`,
-        });
-
-        const shadowEntry = buildShadowLogEntry(resp);
-        if (shadowEntry) {
-          setShadowComparisonLog((prev) => {
-            const next = [...prev, shadowEntry].slice(-MAX_SHADOW_LOG_ENTRIES);
-            try {
-              window.localStorage?.setItem(AI_SHADOW_LOG_STORAGE_KEY, JSON.stringify(next));
-            } catch {
-              // Ignore storage quota errors
-            }
-            return next;
-          });
-        }
-
-        // Verify camera/engine and game state did not already advance or exit play while waiting for AI
-        if (
-          !streamRef.current ||
-          cameraReqIdRef.current !== startCameraReqId ||
-          engineIdRef.current === 'simulated' ||
-          visionEngineRef.current instanceof SimulatedCameraEngine
-        ) {
-          skipEscalationCooldownUpdate = true;
-          return;
-        }
-
-        const latestSnap = sm.getSnapshot();
-        if (
-          latestSnap.gameId !== snap.gameId ||
-          latestSnap.currentFen !== snap.currentFen ||
-          (latestSnap.pendingOpponent?.move.uci ?? null) !==
-            (snap.pendingOpponent?.move.uci ?? null) ||
-          latestSnap.phase === 'PENDING_SEND' ||
-          latestSnap.phase === 'TIME_SCRAMBLE' ||
-          latestSnap.phase === 'GAME_OVER' ||
-          latestSnap.phase === 'IDLE'
-        ) {
-          skipEscalationCooldownUpdate = true;
-          return;
-        }
-
-        const verdict = resp.verdict ?? null;
-        let syncKind: VlmSyncMatchKind | null = null;
-        let matchedLegalMove: MoveDetail | null = null;
-        let hint = resp.suggestedHint;
-
-        if (
-          (verdict === 'matched_opponent_move' ||
-            verdict === 'matched_opponent_and_player_move') &&
-          resp.confidence >= 0.72 &&
-          latestSnap.pendingOpponent
-        ) {
-          consecutiveUnchangedRef.current = 0;
-          const oppMove = latestSnap.pendingOpponent.move;
-          const decision = resolveOpponentVlmDisambiguation({
-            verdict,
-            confidence: resp.confidence,
-            detectedUci: resp.detectedUci,
-            opponentMove: oppMove,
-            diffScores: effectiveSquareScores,
-            perspectiveBleedDir: obs.perspectiveBleedDir,
-            localMismatchHint: latestSnap.mismatch?.hint,
-            probs: obs.probs,
-          });
-
-          if (decision.action === 'confirm_opponent_and_pending_send' && decision.replyMove) {
-            if (!isLiveBoardStillMatchingAnalyzedFrame(fp)) {
-              // Physical board changed while disambiguate was in-flight (e.g. user took back reply
-              // after an earlier mismatch warning) — discard stale move so we never poison BEFORE!
-              lastEscalatedFingerprintRef.current = null;
-              lastEscalatedAtRef.current = Date.now() - 6000;
-              uncertainSinceMsRef.current = null;
-              skipEscalationCooldownUpdate = true;
-              hint = 'Board changed while verifying — re-checking...';
-            } else {
-              // Route through cancelable PENDING_SEND (spoken readout + 1.5s undo window + Cancel)
-              // rather than silently committing immediately.
-              syncKind = 'matched_opponent_and_player_move';
-              matchedLegalMove = decision.replyMove;
-              const { result, actions } = sm.confirmOpponentAndStartPendingSend(
-                decision.replyMove.uci,
-                Date.now(),
-                'vlm'
-              );
-              if (actions.length > 0) executeSyncActions(actions);
-              syncSnapshot();
-              if (result.ok) {
-                pendingVlmCommitRef.current = {
-                  uci: decision.replyMove.uci,
-                  fenAfter: decision.replyMove.fenAfter,
-                  frameImg,
-                  fp,
-                };
-                uncertainSinceMsRef.current = null;
-                lastAiSpokenMismatchFpRef.current = null;
-                consecutiveResyncMismatchRef.current = 0;
-                hint = `AI confirmed opponent's ${oppMove.san} — sending ${decision.replyMove.san}.`;
-              }
-            }
-          } else if (decision.action === 'confirm_opponent') {
-            syncKind = 'matched_opponent_move';
-            matchedLegalMove = oppMove;
-            const actions = sm.confirmOpponentMoveManually(Date.now());
-            executeSyncActions(actions, frameImg);
-            syncSnapshot();
-            uncertainSinceMsRef.current = null;
-            lastEscalatedAtRef.current = 0;
-            lastEscalatedFingerprintRef.current = null;
-            lastAiSpokenMismatchFpRef.current = null;
-            consecutiveResyncMismatchRef.current = 0;
-            skipEscalationCooldownUpdate = true;
-            if (verdict === 'matched_opponent_and_player_move') {
-              hint = `Confirmed opponent's ${oppMove.san} on the board.`;
-            }
-          } else if (decision.action === 'needs_resync') {
-            // Opponent move occurred, but local diff also shows unexplained changes outside the
-            // move footprint (e.g. a fast player reply missed by VLM, or a poisoned BEFORE reference).
-            // Keep the BEFORE reference intact and run a blind single-frame resync directly on `frameImg`.
-            syncKind = null;
-            matchedLegalMove = null;
-            hint = 'Verifying full board state...';
-            sm.deferOpponentRepeat(Date.now());
-            shouldTriggerFollowUpResync = true;
-            skipEscalationCooldownUpdate = true;
-          } else if (decision.action === 'reject_mismatch') {
-            // Local physical diff contradicts VLM's opponent confirmation (e.g. pawn placed on d6
-            // instead of e6, or bishop missing from e7): keep reference frame untouched and warn!
-            syncKind = 'mismatch';
-            matchedLegalMove = null;
-            hint = decision.mismatchHint;
-            sm.deferOpponentRepeat(Date.now());
-            const speakDecision = shouldSpeakDisambiguateMismatch({
-              phase: latestSnap.phase,
-              hint: decision.mismatchHint,
-              frameDiffSinceLastSpoken: computeFingerprintDiff(
-                lastAiSpokenMismatchFpRef.current,
-                fp
-              ),
-            });
-            if (speakDecision.shouldSpeak && speakDecision.text) {
-              lastAiSpokenMismatchFpRef.current = fp;
-              audioManagerRef.current?.playCue({
-                type: 'MISMATCH_WARNING',
-                text: speakDecision.text,
-                priority: 'high',
-                timestamp: Date.now(),
-              });
-            }
-          } else {
-            // Untouched board with glare/noise where VLM falsely claimed opponent moved
-            syncKind = 'matched_current';
-            matchedLegalMove = null;
-            hint = null;
-            uncertainSinceMsRef.current = null;
-            sm.deferOpponentRepeat(Date.now());
-          }
-        } else if (
-          verdict === 'matched_legal_move' &&
-          resp.detectedUci &&
-          latestSnap.phase === 'YOUR_TURN'
-        ) {
-          consecutiveUnchangedRef.current = 0;
-          const resolved = resolveUciMove(latestSnap.currentFen, resp.detectedUci);
-          if (resolved) {
-            const diffCheck = verifyVlmMoveAgainstLocalDiff(
-              resolved,
-              effectiveSquareScores,
-              obs.perspectiveBleedDir,
-              { probs: obs.probs }
-            );
-            if (resp.confidence >= 0.78 && diffCheck.supported) {
-              if (!isLiveBoardStillMatchingAnalyzedFrame(fp)) {
-                lastEscalatedFingerprintRef.current = null;
-                lastEscalatedAtRef.current = Date.now() - 6000;
-                uncertainSinceMsRef.current = null;
-                skipEscalationCooldownUpdate = true;
-                hint = 'Board changed while verifying — re-checking...';
-              } else {
-                syncKind = 'matched_legal_move';
-                matchedLegalMove = resolved;
-                // Route through spoken, cancelable PENDING_SEND ("Sending ..." + 1.5s Cancel window)
-                // instead of silently submitting immediately.
-                const { result, actions } = sm.startPendingSendFromVlm(resolved.uci, Date.now());
-                if (actions.length > 0) executeSyncActions(actions);
-                syncSnapshot();
-                if (result.ok) {
-                  pendingVlmCommitRef.current = {
-                    uci: resolved.uci,
-                    fenAfter: resolved.fenAfter,
-                    frameImg,
-                    fp,
-                  };
-                  uncertainSinceMsRef.current = null;
-                  lastAiSpokenMismatchFpRef.current = null;
-                  consecutiveResyncMismatchRef.current = 0;
-                  hint = `AI detected ${resolved.san} (${resolved.from} → ${resolved.to}) — sending...`;
-                }
-              }
-            } else {
-              // Reject unverified hallucination (e.g. single-square flicker where destination had 0 diff or empty neural)
-              syncKind = 'matched_current';
-              matchedLegalMove = null;
-              hint = null;
-              uncertainSinceMsRef.current = null;
-            }
-          }
-        } else if (verdict === 'hand_present' || resp.handPresent) {
-          consecutiveUnchangedRef.current = 0;
-          // Hand was caught mid-move — allow a prompt retry (~2s) once the hand clears
-          // instead of sitting on the full cooldown.
-          lastEscalatedFingerprintRef.current = null;
-          lastEscalatedAtRef.current = Date.now() - 6000;
-          uncertainSinceMsRef.current = null;
-          skipEscalationCooldownUpdate = true;
-          sm.deferOpponentRepeat(Date.now());
-        } else if (
-          verdict === 'unchanged' &&
-          resp.confidence >= 0.72 &&
-          !latestSnap.pendingOpponent &&
-          latestSnap.phase === 'YOUR_TURN'
-        ) {
-          syncKind = 'matched_current';
-          consecutiveUnchangedRef.current += 1;
-          let mildChanged = 0;
-          let peakDiff = 0;
-          if (obs.diffScores) {
-            for (let i = 0; i < obs.diffScores.length; i++) {
-              const v = obs.diffScores[i];
-              if (v > peakDiff) peakDiff = v;
-              if (v >= 0.25) mildChanged++;
-            }
-          }
-          const isGlobalLightingDrift = Boolean(obs.diffScores) && mildChanged >= 12 && peakDiff < 0.55;
-          const isHandClearedFromBefore =
-            resp.confidence >= 0.9 &&
-            !resp.handPresent &&
-            (/\b(hand|arm|finger)\b/i.test(hint || '') ||
-              consecutiveUnchangedRef.current === 2);
-          if (isGlobalLightingDrift || isHandClearedFromBefore) {
-            const eng = visionEngineRef.current;
-            eng?.setReferenceFrame?.(frameImg, latestSnap.currentFen);
-            referenceFrameImageDataRef.current = frameImg;
-            referenceFrameFenRef.current = latestSnap.currentFen;
-            sm.acknowledgeReferenceFrame();
-            captureRefNextFrameRef.current = false;
-            hint =
-              hint ||
-              (isGlobalLightingDrift
-                ? 'Lighting drift healed — refreshed camera reference.'
-                : 'Refreshed clean camera reference.');
-          }
-          uncertainSinceMsRef.current = null;
-          lastAiSpokenMismatchFpRef.current = null;
-        } else if (verdict === 'mismatch') {
-          consecutiveUnchangedRef.current = 0;
-          syncKind = 'mismatch';
-          sm.deferOpponentRepeat(Date.now());
-          const speakDecision = shouldSpeakDisambiguateMismatch({
-            phase: latestSnap.phase,
-            hint,
-            frameDiffSinceLastSpoken: computeFingerprintDiff(
-              lastAiSpokenMismatchFpRef.current,
-              fp
-            ),
-          });
-          if (speakDecision.shouldSpeak && speakDecision.text) {
-            lastAiSpokenMismatchFpRef.current = fp;
-            audioManagerRef.current?.playCue({
-              type: 'MISMATCH_WARNING',
-              text: speakDecision.text,
-              priority: 'high',
-              timestamp: Date.now(),
-            });
-          }
-        } else if (verdict === 'unchanged' && latestSnap.pendingOpponent) {
-          consecutiveUnchangedRef.current += 1;
-          sm.deferOpponentRepeat(Date.now());
-          // Also heal a hand-poisoned BEFORE reference frame while awaiting opponent execution
-          if (
-            resp.confidence >= 0.9 &&
-            !resp.handPresent &&
-            /\b(hand|arm|finger)\b/i.test(hint || '')
-          ) {
-            const eng = visionEngineRef.current;
-            eng?.setReferenceFrame?.(frameImg, latestSnap.currentFen);
-            referenceFrameImageDataRef.current = frameImg;
-            referenceFrameFenRef.current = latestSnap.currentFen;
-            sm.acknowledgeReferenceFrame();
-            captureRefNextFrameRef.current = false;
-          }
-        }
-
-        setAiVisionLastResult({
-          mode: 'disambiguate',
-          trigger: 'periodic',
-          timestamp: Date.now(),
-          latencyMs: resp.latencyMs,
-          model: resp.model,
-          boardVisible: resp.boardVisible,
-          handPresent: resp.handPresent,
-          orientation: resp.orientation,
-          confidence: resp.confidence,
-          cornersUpdated: false,
-          refinedLocally: false,
-          meanRefinementShift: 0,
-          issues: resp.issues,
-          fenPlacement: resp.fenPlacement,
-          syncKind,
-          discrepancies: resp.discrepancies,
-          matchedLegalMove,
-          hint,
-          fallbackUsed: Boolean(resp.fallbackUsed),
-          fallbackFromModel: resp.fallbackFromModel ?? null,
-          shadowComparison: resp.shadowComparison ?? null,
-          fen: snap.currentFen,
-          gameId: snap.gameId,
-        });
-      } catch (err) {
-        // Fallback: if AI escalation fails while in MISMATCH_RECOVERY, unblock local mismatch cue & banner,
-        // and apply cooldown without locking out future retries via same_frame.
-        aiEscalationFailedRef.current = true;
-        lastEscalatedAtRef.current = Date.now();
-        lastEscalatedFingerprintRef.current = null;
-        skipEscalationCooldownUpdate = true;
-        setAiVisionError(err instanceof Error ? err.message : 'AI vision check failed.');
-      } finally {
-        const finishedAt = Date.now();
-        lastAiRunAtRef.current = finishedAt;
-        if (!skipEscalationCooldownUpdate) {
-          lastEscalatedAtRef.current = finishedAt;
-          lastEscalatedFingerprintRef.current = fp;
-        }
-        aiVisionBusyRef.current = false;
-        setAiVisionBusy(null);
-      }
-
-      if (shouldTriggerFollowUpResync && runAiVisionTaskRef.current) {
-        void runAiVisionTaskRef.current('resync', 'periodic', {
-          triggerReason: 'followup_resync_extra_diff',
-          overrideFrame: frameImg,
-          fromAutoEscalation: true,
-        });
-      }
-    },
-    [executeSyncActions, isLiveBoardStillMatchingAnalyzedFrame, syncSnapshot]
+    (frameImg: ImageData, obs: BoardObservation) => runAiDisambiguateImpl(ctx, frameImg, obs),
+    [ctx]
   );
 
   runAiDisambiguateRef.current = runAiDisambiguate;
@@ -4819,6 +2220,22 @@ export function useOtbGameController(): OtbGameController {
   const dismissTimeScrambleOffer = useCallback(() => {
     setTimeScrambleDismissedGameId(snapshot.gameId ?? 'dismissed');
   }, [snapshot.gameId]);
+
+  // Late-bound cross-domain ports for the extracted orchestration functions (ADR-001 §4.1).
+  // Refreshed every render; read only at call time, never placed in dependency arrays.
+  Object.assign(ctx.ports, {
+    executeSyncActions,
+    syncSnapshot,
+    speakSystemError,
+    getActivePlatform,
+    reprojectReferenceFrameIfValid,
+    captureCurrentFrameImageData,
+    isLiveBoardStillMatchingAnalyzedFrame,
+    runAiVisionTask,
+    runStartSetupCheck,
+    runAiDisambiguate,
+    launchPlatformGame,
+  } satisfies ControllerCtx['ports']);
 
   return {
     snapshot,
