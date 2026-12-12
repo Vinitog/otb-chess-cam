@@ -522,6 +522,12 @@ export interface GameSyncConfig {
   mismatchSettleMs: number;
   /** Repeat interval (ms) for mismatch warnings if board remains wrong. Default: 8000. */
   mismatchRepeatMs: number;
+  /**
+   * Max sustained duration (ms) that PENDING_SEND may stay paused on an invalid/ambiguous
+   * board before auto-canceling back to YOUR_TURN so local CV or AI vision can recover.
+   * Set to 0 to disable auto-cancel. Default: 2000.
+   */
+  pendingInvalidCancelMs?: number;
   /** Optional tracker tuning overrides. */
   tracker?: Partial<LegalMoveTrackerConfig>;
 }
@@ -533,6 +539,10 @@ export interface PendingOutgoingMove {
   remainingUndoMs: number;
   /** True when countdown is paused due to hand returning to frame. */
   pausedByHand: boolean;
+  /** True when countdown is paused because the board is temporarily ambiguous/invalid. */
+  pausedByInvalidBoard?: boolean;
+  /** True when countdown is paused because camera frames stopped arriving. */
+  pausedByStaleCamera?: boolean;
   /** Origin of the detection: local CV tracker or VLM disambiguation. */
   source?: 'local' | 'vlm';
 }

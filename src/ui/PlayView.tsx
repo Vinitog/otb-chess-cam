@@ -1459,7 +1459,11 @@ export function PlayView({
                     <span>
                       {snapshot.pendingOutgoing.pausedByHand
                         ? 'PAUSED — HAND DETECTED'
-                        : 'SENDING MOVE'}
+                        : snapshot.pendingOutgoing.pausedByInvalidBoard
+                          ? 'PAUSED — VERIFYING BOARD'
+                          : snapshot.pendingOutgoing.pausedByStaleCamera
+                            ? 'PAUSED — WAITING FOR CAMERA'
+                            : 'SENDING MOVE'}
                     </span>
                     <span className="banner-timer" aria-live="off">
                       {(snapshot.pendingOutgoing.remainingUndoMs / 1000).toFixed(1)}s
@@ -1477,6 +1481,15 @@ export function PlayView({
                     </div>
                   </div>
                   <div className="banner-actions">
+                    <button
+                      type="button"
+                      className="btn btn-emerald"
+                      onClick={() =>
+                        controller.submitManualBoardMove(snapshot.pendingOutgoing!.move.uci)
+                      }
+                    >
+                      <CheckCircle2 size={16} /> Send Now
+                    </button>
                     <button
                       type="button"
                       className="btn btn-rose"

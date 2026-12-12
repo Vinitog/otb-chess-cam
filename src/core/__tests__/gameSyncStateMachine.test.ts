@@ -1278,4 +1278,108 @@ describe('GameSyncStateMachine — Adversarial review regressions (C3/M2, C5, M1
       recoveryActs.some((a) => a.type === 'REQUEST_REFERENCE_FRAME' && a.fen === nf6.fenAfter)
     ).toBe(true);
   });
+
+  it('auto-cancels PENDING_SEND back to YOUR_TURN on sustained MISMATCH/AMBIGUOUS instead of deadlocking halfway', () => {
+    const submitted: string[] = [];
+    const sm = new GameSyncStateMachine(
+      { outgoingStabilityMs: 600, undoWindowMs: 1500, pendingInvalidCancelMs: 2000 },
+      { onSubmitMove: (uci) => submitted.push(uci) }
+    );
+    const fen = 'rnb2rk1/pp2q1pp/8/2p5/4n3/4PN2/PP4PP/R2QKB1R w KQ - 1 13';
+    sm.startGame({ gameId: 'g-bc4-hang', playerColor: 'w', initialFen: fen, nowMs: 0 });
+    const bc4 = resolveUciMove(fen, 'f1c4')!;
+
+    // Detect Bc4+ and advance halfway through undo window
+    sm.onObservation(obs(100, bc4.fenAfter));
+    sm.onObservation(obs(750, bc4.fenAfter));
+    expect(sm.getSnapshot().phase).toBe('PENDING_SEND');
+    expect(sm.getSnapshot().pendingOutgoing?.move.san).toBe('Bc4+');
+
+    sm.onObservation(obs(1450, bc4.fenAfter));
+    expect(sm.getSnapshot().pendingOutgoing?.remainingUndoMs).toBe(800);
+
+    // Hand passes over, then leaves into a mismatched/ambiguous board (e.g. 8th rank discrepancy)
+    sm.onObservation(obs(1550, bc4.fenAfter, { isHandPresent: true }));
+    expect(sm.getSnapshot().pendingOutgoing?.pausedByHand).toBe(true);
+
+    const mismatchedProbs = probsFromFen(bc4.fenAfter, 0.96, {
+      g8: { [PieceClassIndex.Empty]: 0.96 },
+      e8: { [PieceClassIndex.bK]: 0.96 },
+      h8: { [PieceClassIndex.bR]: 0.96 },
+    });
+    const invalidObs = (ts: number): BoardObservation => ({
+      timestamp: ts,
+      isHandPresent: false,
+      motionScore: 0.01,
+      probs: mismatchedProbs,
+      confidence: 0.95,
+      latencyMs: 10,
+      engineId: 'hybrid-neural',
+    });
+
+    // First invalid frame clears pausedByHand and exposes pausedByInvalidBoard
+    sm.onObservation(invalidObs(1700));
+    expect(sm.getSnapshot().phase).toBe('PENDING_SEND');
+    expect(sm.getSnapshot().pendingOutgoing?.pausedByHand).toBe(false);
+    expect(sm.getSnapshot().pendingOutgoing?.pausedByInvalidBoard).toBe(true);
+    expect(sm.getSnapshot().pendingOutgoing?.remainingUndoMs).toBe(800);
+
+    // Still paused before pendingInvalidCancelMs (2000ms)
+    sm.onObservation(invalidObs(3200));
+    expect(sm.getSnapshot().phase).toBe('PENDING_SEND');
+    expect(sm.getSnapshot().pendingOutgoing?.pausedByInvalidBoard).toBe(true);
+    expect(submitted).toEqual([]);
+
+    // At >= 2000ms of sustained invalid frames, auto-cancels back to YOUR_TURN so AI/CV can recover
+    const cancelActs = sm.onObservation(invalidObs(3750));
+    expect(sm.getSnapshot().phase).toBe('YOUR_TURN');
+    expect(sm.getSnapshot().pendingOutgoing).toBeNull();
+    expect(
+      cancelActs.some((a) => a.type === 'AUDIO_CUE' && a.cue.type === 'SEND_CANCELED')
+    ).toBe(true);
+    expect(submitted).toEqual([]);
+
+    // Does NOT set sticky canceledPendingUci — if Bc4+ becomes cleanly readable again, it can re-enter PENDING_SEND
+    sm.onObservation(obs(4000, bc4.fenAfter));
+    sm.onObservation(obs(4650, bc4.fenAfter));
+    expect(sm.getSnapshot().phase).toBe('PENDING_SEND');
+    expect(sm.getSnapshot().pendingOutgoing?.move.uci).toBe('f1c4');
+
+    // Transient invalid flicker (< 2000ms) pauses briefly, then resumes and commits when board clears
+    sm.onObservation(invalidObs(5000));
+    expect(sm.getSnapshot().pendingOutgoing?.pausedByInvalidBoard).toBe(true);
+    sm.onObservation(obs(5500, bc4.fenAfter));
+    expect(sm.getSnapshot().pendingOutgoing?.pausedByInvalidBoard).toBe(false);
+    sm.onObservation(obs(7100, bc4.fenAfter));
+    expect(sm.getSnapshot().phase).toBe('WAITING_OPPONENT_ONLINE');
+    expect(submitted).toEqual(['f1c4']);
+  });
+
+  it('exposes pausedByStaleCamera on tick() timeout and allows Send Now manual commit while paused', () => {
+    const submitted: string[] = [];
+    const sm = new GameSyncStateMachine(
+      { outgoingStabilityMs: 500, undoWindowMs: 1500, pendingInvalidCancelMs: 2000 },
+      { onSubmitMove: (uci) => submitted.push(uci) }
+    );
+    sm.startGame({ gameId: 'g-stale-send-now', playerColor: 'w', nowMs: 0 });
+    const e4 = resolveUciMove(STARTING_FEN, 'e2e4')!;
+
+    sm.onObservation(obs(100, e4.fenAfter));
+    sm.onObservation(obs(650, e4.fenAfter));
+    expect(sm.getSnapshot().phase).toBe('PENDING_SEND');
+
+    // Advance partway, then stop observations so tick() hits stale-camera guard
+    sm.tick(1250);
+    expect(sm.getSnapshot().pendingOutgoing?.pausedByStaleCamera).toBe(false);
+    sm.tick(2600);
+    expect(sm.getSnapshot().phase).toBe('PENDING_SEND');
+    expect(sm.getSnapshot().pendingOutgoing?.pausedByStaleCamera).toBe(true);
+    expect(submitted).toEqual([]);
+
+    // User taps "Send Now" -> immediately submits and leaves PENDING_SEND
+    const { result } = sm.submitManualMove('e2e4', 2700);
+    expect(result.ok).toBe(true);
+    expect(sm.getSnapshot().phase).toBe('WAITING_OPPONENT_ONLINE');
+    expect(submitted).toEqual(['e2e4']);
+  });
 });
