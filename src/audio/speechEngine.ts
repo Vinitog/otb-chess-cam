@@ -109,6 +109,13 @@ export interface AudioFeedbackManagerOptions {
   speechSynthesis?: SpeechSynthesisLike | null;
   /** Optional utterance factory override for deterministic testing. */
   utteranceFactory?: (text: string) => SpeechSynthesisUtteranceLike;
+  /**
+   * Delay in ms between `speechSynthesis.cancel()` and the next `speechSynthesis.speak()`
+   * when preempting an active utterance. Defaults to 60ms in real browsers (prevents Android
+   * Chrome's async `TextToSpeech.stop()` IPC from swallowing the new utterance) and 0ms when
+   * an injected mock `speechSynthesis` is provided.
+   */
+  postCancelDelayMs?: number;
 }
 
 export const DEFAULT_AUDIO_SETTINGS: AudioFeedbackSettings = {
@@ -257,9 +264,14 @@ export class AudioFeedbackManager implements AudioCueHandler {
   private readonly synth: SpeechSynthesisLike | null;
   private readonly utteranceFactory: (text: string) => SpeechSynthesisUtteranceLike;
   private readonly maxLogEntries: number;
+  private readonly postCancelDelayMs: number;
 
   private selectedVoice: SpeechSynthesisVoiceLike | null = null;
+  private avoidExplicitVoice = false;
+  private lastSpeechError: string | null = null;
   private speechUnlocked = false;
+  private primerUtterance: SpeechSynthesisUtteranceLike | null = null;
+  private pendingSpeakTimer: ReturnType<typeof setTimeout> | null = null;
   private activeUtterances = new Map<
     SpeechSynthesisUtteranceLike,
     { priority: AudioCuePriority; cueType: AudioCueType | null }
@@ -298,6 +310,12 @@ export class AudioFeedbackManager implements AudioCueHandler {
         ? options.speechSynthesis
         : getDefaultSpeechSynthesis();
     this.utteranceFactory = options.utteranceFactory ?? defaultUtteranceFactory;
+    this.postCancelDelayMs =
+      options.postCancelDelayMs !== undefined
+        ? Math.max(0, options.postCancelDelayMs)
+        : options.speechSynthesis === undefined
+          ? 60
+          : 0;
 
     this.syncSoundEffectsState();
     this.refreshVoice();
@@ -311,24 +329,47 @@ export class AudioFeedbackManager implements AudioCueHandler {
   /**
    * Unlock and prime both Web Audio API and Web Speech API on the first user gesture.
    * Mandatory for reliable playback on iOS Safari and mobile Chrome.
+   *
+   * Skips queuing a silent primer once speech is already unlocked, while speech is active,
+   * or when the caller is about to speak a real utterance immediately (`skipSpeechPrimer: true`)
+   * so Android Chrome never hits a primer-then-cancel race.
    */
-  public unlock(): Promise<UnlockResult> {
+  public unlock(options: { skipSpeechPrimer?: boolean } = {}): Promise<UnlockResult> {
     const audioPromise = this.soundEffects.unlockAudio();
-    let speechUnlocked = false;
+    let speechUnlocked = this.speechUnlocked;
 
     if (this.synth) {
       try {
         this.refreshVoice();
-        const primer = this.utteranceFactory('');
-        primer.volume = 0;
-        primer.rate = 1;
-        primer.lang = this.selectedVoice?.lang || 'en-US';
-        if (this.selectedVoice) {
-          primer.voice = this.selectedVoice;
+        if (this.synth.paused && typeof this.synth.resume === 'function') {
+          this.synth.resume();
         }
-        this.synth.speak(primer);
-        this.speechUnlocked = true;
-        speechUnlocked = true;
+        const synthBusy = Boolean(
+          this.synth.speaking ||
+            this.synth.pending ||
+            this.activeUtterances.size > 0 ||
+            this.pendingSpeakTimer !== null
+        );
+        if (!this.speechUnlocked && !options.skipSpeechPrimer && !synthBusy) {
+          const primer = this.utteranceFactory('');
+          primer.volume = 0;
+          primer.rate = 1;
+          primer.lang = this.selectedVoice?.lang || 'en-US';
+          if (this.selectedVoice && !this.avoidExplicitVoice) {
+            primer.voice = this.selectedVoice;
+          }
+          const clearPrimer = () => {
+            if (this.primerUtterance === primer) {
+              this.primerUtterance = null;
+            }
+          };
+          primer.onend = clearPrimer;
+          primer.onerror = clearPrimer;
+          this.primerUtterance = primer;
+          this.synth.speak(primer);
+          this.speechUnlocked = true;
+          speechUnlocked = true;
+        }
       } catch {
         speechUnlocked = false;
       }
@@ -338,6 +379,10 @@ export class AudioFeedbackManager implements AudioCueHandler {
       audioUnlocked,
       speechUnlocked,
     }));
+  }
+
+  public getLastSpeechError(): string | null {
+    return this.lastSpeechError;
   }
 
   public isUnlocked(): UnlockResult {
@@ -634,6 +679,19 @@ export class AudioFeedbackManager implements AudioCueHandler {
       preserveActiveCueTypes?: readonly AudioCueType[];
     } = {}
   ): boolean {
+    return this.speakInternal(text, options, false);
+  }
+
+  private speakInternal(
+    text: string,
+    options: {
+      priority?: AudioCuePriority;
+      cancelPending?: boolean;
+      cueType?: AudioCueType | null;
+      preserveActiveCueTypes?: readonly AudioCueType[];
+    },
+    retriedWithDefaultVoice: boolean
+  ): boolean {
     const trimmed = text.trim();
     if (!trimmed) return false;
     if (this.settings.muted || !this.settings.speechEnabled || this.settings.volume <= 0) {
@@ -643,10 +701,27 @@ export class AudioFeedbackManager implements AudioCueHandler {
       return false;
     }
 
+    // Recover from mobile Chrome/Safari utterances whose `onend` callback never fired (>15s stale)
+    if (
+      this.activeUtterances.size > 0 &&
+      this.activeStartedAtMs > 0 &&
+      Date.now() - this.activeStartedAtMs > 15_000
+    ) {
+      this.activeUtterances.clear();
+      this.activePriority = null;
+      this.activeCueType = null;
+      this.activeStartedAtMs = 0;
+    }
+
     const priority: AudioCuePriority = options.priority ?? 'normal';
     const incomingRank = PRIORITY_RANK[priority];
     const activeRank = this.activePriority ? PRIORITY_RANK[this.activePriority] : 0;
-    const isBusy = Boolean(this.synth.speaking || this.synth.pending || this.activeUtterances.size > 0);
+    const isBusy = Boolean(
+      this.synth.speaking ||
+        this.synth.pending ||
+        this.activeUtterances.size > 0 ||
+        this.pendingSpeakTimer !== null
+    );
 
     // Never let a lower-priority repeat interrupt or pile up behind a higher-priority active announcement
     if (isBusy && !options.cancelPending && incomingRank < activeRank) {
@@ -674,14 +749,19 @@ export class AudioFeedbackManager implements AudioCueHandler {
       options.preserveActiveCueTypes!.includes(this.activeCueType) &&
       Date.now() - this.activeStartedAtMs < 6500;
 
-    // Cancel stale queued/active utterances on priority state changes or equal/higher priority preemption
+    // Cancel stale queued/active utterances ONLY when speechSynthesis is actually busy.
+    // Calling `synth.cancel()` unconditionally when idle triggers an Android Chrome race where
+    // the async `TextToSpeech.stop()` IPC swallows the immediately following `synth.speak()`.
+    let didCancel = false;
     if (
       !preserveActive &&
+      isBusy &&
       (options.cancelPending ||
         incomingRank >= PRIORITY_RANK.high ||
-        (isBusy && incomingRank >= activeRank))
+        incomingRank >= activeRank)
     ) {
       this.cancelSpeech();
+      didCancel = true;
     }
 
     // Work around Chromium/Safari stuck paused speechSynthesis state
@@ -693,20 +773,23 @@ export class AudioFeedbackManager implements AudioCueHandler {
       }
     }
 
-    if (!this.selectedVoice) {
+    if (!this.selectedVoice && !this.avoidExplicitVoice) {
       this.refreshVoice();
     }
 
     const utterance = this.utteranceFactory(trimmed);
-    utterance.lang = this.selectedVoice?.lang || 'en-US';
+    const useExplicitVoice = Boolean(
+      this.selectedVoice && !this.avoidExplicitVoice && !retriedWithDefaultVoice
+    );
+    utterance.lang = (useExplicitVoice ? this.selectedVoice?.lang : null) || 'en-US';
     utterance.rate = this.settings.speechRate;
     utterance.pitch = 1.0;
     utterance.volume = this.settings.volume;
-    if (this.selectedVoice) {
+    if (useExplicitVoice && this.selectedVoice) {
       utterance.voice = this.selectedVoice;
     }
 
-    // Keep strong reference until finished to prevent mobile WebKit GC mid-utterance
+    // Keep strong reference until finished to prevent mobile WebKit/Chromium GC mid-utterance
     const cueType = options.cueType ?? null;
     this.activeUtterances.set(utterance, { priority, cueType });
     if (!preserveActive) {
@@ -716,6 +799,8 @@ export class AudioFeedbackManager implements AudioCueHandler {
     }
 
     utterance.onstart = () => {
+      this.lastSpeechError = null;
+      this.speechUnlocked = true;
       this.activePriority = priority;
       this.activeCueType = cueType;
       this.activeStartedAtMs = Date.now();
@@ -735,15 +820,52 @@ export class AudioFeedbackManager implements AudioCueHandler {
       }
     };
     utterance.onend = cleanup;
-    utterance.onerror = cleanup;
-
-    try {
-      this.synth.speak(utterance);
-      return true;
-    } catch {
+    utterance.onerror = (ev: unknown) => {
       cleanup();
-      return false;
+      const errCode =
+        typeof ev === 'object' && ev !== null && 'error' in ev && typeof (ev as { error?: unknown }).error === 'string'
+          ? (ev as { error: string }).error
+          : null;
+      if (errCode === 'canceled' || errCode === 'interrupted') {
+        return;
+      }
+      this.lastSpeechError = errCode ?? 'unknown';
+      // If an explicitly selected voice failed on Android/desktop Chrome (e.g. voice-unavailable,
+      // synthesis-failed, network), fall back to the OS default voice and retry once.
+      if (useExplicitVoice && !retriedWithDefaultVoice) {
+        this.avoidExplicitVoice = true;
+        this.speakInternal(trimmed, { ...options, cancelPending: false }, true);
+      }
+    };
+
+    const dispatchSpeak = (): boolean => {
+      if (!this.synth) {
+        cleanup();
+        return false;
+      }
+      try {
+        if (this.synth.paused && typeof this.synth.resume === 'function') {
+          this.synth.resume();
+        }
+        this.synth.speak(utterance);
+        this.speechUnlocked = true;
+        return true;
+      } catch {
+        cleanup();
+        return false;
+      }
+    };
+
+    if (didCancel && this.postCancelDelayMs > 0) {
+      this.pendingSpeakTimer = setTimeout(() => {
+        this.pendingSpeakTimer = null;
+        if (!this.activeUtterances.has(utterance)) return;
+        dispatchSpeak();
+      }, this.postCancelDelayMs);
+      return true;
     }
+
+    return dispatchSpeak();
   }
 
   /**
@@ -825,6 +947,11 @@ export class AudioFeedbackManager implements AudioCueHandler {
    * ======================================================================== */
 
   private cancelSpeech(): void {
+    if (this.pendingSpeakTimer !== null) {
+      clearTimeout(this.pendingSpeakTimer);
+      this.pendingSpeakTimer = null;
+    }
+    this.primerUtterance = null;
     this.activeUtterances.clear();
     this.activePriority = null;
     this.activeCueType = null;

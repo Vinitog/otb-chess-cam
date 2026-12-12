@@ -669,7 +669,7 @@ describe('AudioFeedbackManager — TTS hygiene, voice ranking, settings & captio
       utteranceFactory: speechMock.utteranceFactory,
     });
 
-    // 1. Incoming opponent move arrives (high priority)
+    // 1. Incoming opponent move arrives (high priority) on idle synth -> speaks without spurious cancel()
     manager.handleCue({
       type: 'ANNOUNCE_OPPONENT_MOVE',
       text: 'Knight from g8 to f6',
@@ -679,7 +679,7 @@ describe('AudioFeedbackManager — TTS hygiene, voice ranking, settings & captio
       san: 'Nf6',
     });
     expect(speechMock.spokenUtterances.map((u) => u.text)).toEqual(['Knight g 8 to f 6']);
-    expect(speechMock.getCancelCount()).toBe(1);
+    expect(speechMock.getCancelCount()).toBe(0);
 
     // 2. While high-priority announcement is still speaking, a normal-priority repeat should NOT interrupt/pile up
     manager.handleCue({
@@ -700,7 +700,7 @@ describe('AudioFeedbackManager — TTS hygiene, voice ranking, settings & captio
       timestamp: 2500,
       details: { wrongSquares: ['f6'], isPartialCastle: false },
     });
-    expect(speechMock.getCancelCount()).toBe(2);
+    expect(speechMock.getCancelCount()).toBe(1);
     expect(speechMock.spokenUtterances.map((u) => u.text)).toEqual([
       'Knight g 8 to f 6',
       'Check f 6',
@@ -716,7 +716,7 @@ describe('AudioFeedbackManager — TTS hygiene, voice ranking, settings & captio
       uci: 'g8f6',
       san: 'Nf6',
     });
-    expect(speechMock.getCancelCount()).toBe(3);
+    expect(speechMock.getCancelCount()).toBe(2);
     expect(speechMock.spokenUtterances.length).toBe(2); // no new speech
     expect(audioMock.oscillators.length).toBeGreaterThan(oscBeforeConfirm);
 
@@ -742,7 +742,7 @@ describe('AudioFeedbackManager — TTS hygiene, voice ranking, settings & captio
       san: 'Nf3',
     });
     expect(speechMock.spokenUtterances[3].text).toBe('Canceled');
-    expect(speechMock.getCancelCount()).toBe(5);
+    expect(speechMock.getCancelCount()).toBe(3);
   });
 
   it('enforces mute, chimesEnabled, speechEnabled, verbosity, speechRate, and volume clamping', () => {
@@ -1029,7 +1029,8 @@ describe('AudioFeedbackManager — TTS hygiene, voice ranking, settings & captio
     }
 
     // GAME_EVENT must queue behind ANNOUNCE_OPPONENT_MOVE instead of canceling it!
-    expect(speechMock.getCancelCount()).toBe(cancelsBefore + 1); // only initial ANNOUNCE_OPPONENT_MOVE cancels prior
+    // Neither cue cancels because synth was idle for the first and GAME_EVENT preserves active ANNOUNCE_OPPONENT_MOVE.
+    expect(speechMock.getCancelCount()).toBe(cancelsBefore);
     expect(speechMock.spokenUtterances.map((u) => u.text)).toEqual([
       'Queen d 8 to h 4, checkmate',
       'Checkmate. Black wins.',
@@ -1153,6 +1154,95 @@ describe('AudioFeedbackManager — TTS hygiene, voice ranking, settings & captio
     const canceled = manager.cancelSpeechForTypes(['REPEAT_OPPONENT_MOVE', 'MISMATCH_WARNING']);
     expect(canceled).toBe(true);
     expect(speechMock.getCancelCount()).toBe(cancelsBefore + 1);
+
+    manager.dispose();
+  });
+
+  it('does not re-speak empty primers after unlock or when skipSpeechPrimer is set', async () => {
+    const audioMock = createMockAudioContext('suspended');
+    const speechMock = createMockSpeechSynthesis([
+      { name: 'Samantha', lang: 'en-US', localService: true, default: true },
+    ]);
+    const manager = new AudioFeedbackManager({
+      soundEffects: new SoundEffects({ audioContextFactory: () => audioMock.ctx }),
+      speechSynthesis: speechMock.synth,
+      utteranceFactory: speechMock.utteranceFactory,
+    });
+
+    // Skip primer when caller is about to speak a real utterance immediately (e.g. Test Voice)
+    await manager.unlock({ skipSpeechPrimer: true });
+    expect(speechMock.spokenUtterances).toHaveLength(0);
+
+    // First normal unlock queues one silent primer
+    await manager.unlock();
+    expect(speechMock.spokenUtterances).toHaveLength(1);
+    expect(speechMock.spokenUtterances[0].text).toBe('');
+
+    // Subsequent unlock calls do NOT queue redundant empty primers
+    await manager.unlock();
+    expect(speechMock.spokenUtterances).toHaveLength(1);
+
+    manager.dispose();
+  });
+
+  it('defers synth.speak after cancel when postCancelDelayMs > 0 (Android Chrome race guard)', () => {
+    vi.useFakeTimers();
+    try {
+      const audioMock = createMockAudioContext('running');
+      const speechMock = createMockSpeechSynthesis();
+      const manager = new AudioFeedbackManager({
+        soundEffects: new SoundEffects({ audioContextFactory: () => audioMock.ctx }),
+        speechSynthesis: speechMock.synth,
+        utteranceFactory: speechMock.utteranceFactory,
+        postCancelDelayMs: 60,
+      });
+
+      // Idle synth -> speaks synchronously with 0 cancel calls
+      manager.speak('First move', { priority: 'high', cancelPending: true });
+      expect(speechMock.getCancelCount()).toBe(0);
+      expect(speechMock.spokenUtterances.map((u) => u.text)).toEqual(['First move']);
+
+      // Preempting active utterance -> cancels immediately, defers speak by postCancelDelayMs
+      manager.speak('Second move', { priority: 'urgent', cancelPending: true });
+      expect(speechMock.getCancelCount()).toBe(1);
+      expect(speechMock.spokenUtterances.map((u) => u.text)).toEqual(['First move']);
+
+      vi.advanceTimersByTime(60);
+      expect(speechMock.spokenUtterances.map((u) => u.text)).toEqual(['First move', 'Second move']);
+
+      manager.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('falls back to OS default voice once when an explicit voice fails with onerror', () => {
+    const audioMock = createMockAudioContext('running');
+    const speechMock = createMockSpeechSynthesis([
+      { name: 'Broken Voice', lang: 'en-US', localService: true, default: true },
+    ]);
+    const manager = new AudioFeedbackManager({
+      soundEffects: new SoundEffects({ audioContextFactory: () => audioMock.ctx }),
+      speechSynthesis: speechMock.synth,
+      utteranceFactory: speechMock.utteranceFactory,
+    });
+
+    manager.speak('Knight g 8 to f 6', { priority: 'high' });
+    expect(speechMock.spokenUtterances).toHaveLength(1);
+    expect(speechMock.spokenUtterances[0].voice?.name).toBe('Broken Voice');
+
+    // Simulate Android TTS failure for the explicit voice
+    speechMock.spokenUtterances[0].onerror?.({ error: 'synthesis-failed' });
+    expect(manager.getLastSpeechError()).toBe('synthesis-failed');
+    expect(speechMock.spokenUtterances).toHaveLength(2);
+    expect(speechMock.spokenUtterances[1].voice).toBeNull();
+    expect(speechMock.spokenUtterances[1].text).toBe('Knight g 8 to f 6');
+
+    // Subsequent utterances keep using OS default voice (voice = null)
+    speechMock.finishCurrentSpeech();
+    manager.speak('Pawn e 2 to e 4', { priority: 'high' });
+    expect(speechMock.spokenUtterances).toHaveLength(3);
+    expect(speechMock.spokenUtterances[2].voice).toBeNull();
 
     manager.dispose();
   });

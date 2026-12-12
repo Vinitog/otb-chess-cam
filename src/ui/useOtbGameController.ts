@@ -1023,13 +1023,13 @@ export function useOtbGameController(): OtbGameController {
   }, []);
 
   // Unlock Web Audio + TTS on first user tap anywhere
-  const unlockAudio = useCallback(async () => {
+  const unlockAudio = useCallback(async (opts?: { skipSpeechPrimer?: boolean }) => {
     if (audioDisposedRef.current || !audioManagerRef.current) {
       audioManagerRef.current = new AudioFeedbackManager({ settings: audioSettingsRef.current });
       audioDisposedRef.current = false;
     }
     const audio = audioManagerRef.current;
-    const res = await audio.unlock();
+    const res = await audio.unlock(opts);
     setAudioUnlocked(res.audioUnlocked || res.speechUnlocked);
   }, []);
 
@@ -4077,7 +4077,7 @@ export function useOtbGameController(): OtbGameController {
 
   // Manual sync & voice controls
   const repeatOpponentAnnouncement = useCallback(() => {
-    void unlockAudio();
+    void unlockAudio({ skipSpeechPrimer: true });
     const snap = stateMachineRef.current!.getSnapshot();
     if (!snap.pendingOpponent) return;
     const move = snap.pendingOpponent.move;
@@ -4191,7 +4191,7 @@ export function useOtbGameController(): OtbGameController {
   }, []);
 
   const testVoiceCue = useCallback(() => {
-    void unlockAudio();
+    void unlockAudio({ skipSpeechPrimer: true });
     audioManagerRef.current!.playCue({
       type: 'ANNOUNCE_OPPONENT_MOVE',
       text: 'Knight g8 to f6',
