@@ -205,15 +205,20 @@ export function watchStreamEnded(
   const tracks = stream?.getVideoTracks?.() ?? [];
   if (tracks.length === 0) return () => {};
   let fired = false;
+  let active = true;
   const cleanups: Array<() => void> = [];
-  const unsubscribe = () => {
+  const detachListeners = () => {
     while (cleanups.length > 0) cleanups.pop()!();
+  };
+  const unsubscribe = () => {
+    active = false;
+    detachListeners();
   };
   for (const track of tracks) {
     const handler = () => {
-      if (fired) return;
+      if (fired || !active) return;
       fired = true;
-      unsubscribe();
+      detachListeners();
       onEnded(track);
     };
     track.addEventListener('ended', handler);
@@ -223,8 +228,10 @@ export function watchStreamEnded(
   const alreadyEnded = tracks.find((t) => t.readyState === 'ended');
   if (alreadyEnded) {
     fired = true;
-    unsubscribe();
-    queueMicrotask(() => onEnded(alreadyEnded));
+    detachListeners();
+    queueMicrotask(() => {
+      if (active) onEnded(alreadyEnded);
+    });
   }
   return unsubscribe;
 }

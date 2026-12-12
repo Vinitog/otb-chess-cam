@@ -1072,7 +1072,7 @@ export class LichessPlatformAdapter implements PlatformAdapter {
       client_id: clientId,
     });
 
-    const response = await this.fetchFn(`${this.baseUrl}/api/token`, {
+    const response = await this.fetchWithTimeout(`${this.baseUrl}/api/token`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/x-www-form-urlencoded',
@@ -1159,7 +1159,7 @@ export class LichessPlatformAdapter implements PlatformAdapter {
     await this.disconnect();
     if (revokeRemoteToken && tokenToRevoke) {
       try {
-        await this.fetchFn(`${this.baseUrl}/api/token`, {
+        await this.fetchWithTimeout(`${this.baseUrl}/api/token`, {
           method: 'DELETE',
           headers: { Authorization: `Bearer ${tokenToRevoke}` },
         });
@@ -2816,9 +2816,13 @@ export class LichessPlatformAdapter implements PlatformAdapter {
     try {
       return await this.fetchFn(url, { ...init, signal: controller.signal });
     } catch (err) {
-      if (timedOut) {
+      if (timedOut && !outer?.aborted) {
+        const durLabel =
+          this.requestTimeoutMs >= 1000
+            ? `${Math.round(this.requestTimeoutMs / 1000)}s`
+            : `${this.requestTimeoutMs}ms`;
         throw new LichessApiError(
-          `Lichess request timed out after ${Math.round(this.requestTimeoutMs / 1000)}s`,
+          `Lichess request timed out after ${durLabel}`,
           0,
           'REQUEST_TIMEOUT'
         );

@@ -1005,6 +1005,31 @@ describe('Move Submission, Sequential Request Queue & Game Actions', () => {
     await adapter.disconnect();
   });
 
+  it('times out a hung DELETE /api/token during logout(true) and still clears local credentials', async () => {
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/api/token' && init?.method === 'DELETE') {
+        return new Promise<Response>((_, reject) => {
+          init?.signal?.addEventListener('abort', () =>
+            reject(new DOMException('aborted', 'AbortError'))
+          );
+        });
+      }
+      return jsonResponse({ ok: true });
+    };
+
+    const adapter = new LichessPlatformAdapter({
+      fetchFn: mockFetch,
+      storage: new MemoryStorage(),
+      requestTimeoutMs: 25,
+    });
+    adapter.setPersonalToken('lip_test');
+    expect(adapter.isAuthenticated()).toBe(true);
+
+    await adapter.logout(true);
+    expect(adapter.isAuthenticated()).toBe(false);
+  });
+
   it('emits moveRejected on HTTP 400 without tearing down the game stream', async () => {
     const eventStream = createControlledStream();
     const gameStream = createControlledStream();

@@ -13,8 +13,7 @@
  *   2. Ports are read at call time (`ctx.ports.x(...)` / destructured inside the function
  *      body), never captured at module scope and never placed in a hook dependency array.
  */
-import type { GameSyncOutputAction, GameSyncSnapshot, BoardVisionEngine, BoardObservation, StartGameConfig } from '../../types/index.ts';
-import type { VlmMode } from '../../cv/index.ts';
+import type { GameSyncOutputAction, GameSyncSnapshot, BoardVisionEngine } from '../../types/index.ts';
 import type { Maia3PlatformAdapter } from '../../platform/maia3.ts';
 import type { LichessPlatformAdapter } from '../../platform/lichess.ts';
 import type { ControllerRefs, ControllerSetters } from './useControllerStore.ts';
@@ -27,18 +26,6 @@ export interface ControllerPorts {
   reprojectReferenceFrameIfValid: (eng: BoardVisionEngine | null) => void;
   captureCurrentFrameImageData: () => ImageData | null;
   isLiveBoardStillMatchingAnalyzedFrame: (analyzedBoardFp: Float32Array, maxDiff?: number) => boolean;
-  runAiVisionTask: (
-    mode: VlmMode,
-    trigger: 'manual' | 'periodic',
-    opts?: { triggerReason?: string; overrideFrame?: ImageData | null; fromAutoEscalation?: boolean }
-  ) => Promise<void>;
-  runStartSetupCheck: (
-    frameImg: ImageData,
-    isRecheck: boolean,
-    opts?: { reason?: string; obs?: BoardObservation | null }
-  ) => Promise<void>;
-  runAiDisambiguate: (frameImg: ImageData, obs: BoardObservation) => Promise<void>;
-  launchPlatformGame: (config: StartGameConfig) => Promise<void>;
 }
 
 export type ControllerCtx = ControllerRefs & ControllerSetters & { ports: ControllerPorts };

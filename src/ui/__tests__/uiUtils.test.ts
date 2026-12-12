@@ -26,6 +26,7 @@ import {
   stopMediaStreamTracks,
   syncEngineOrientationAndCorners,
   transitionCanonicalCorners,
+  watchStreamEnded,
 } from '../cameraUtils.ts';
 import { isConvexQuad } from '../../cv/homography.ts';
 import { ClassicalDiffEngine } from '../../cv/classicalDiffEngine.ts';
@@ -888,5 +889,47 @@ describe('UI & Camera Utilities', () => {
     });
     expect(timedOut.nextState.needsReposition).toBe(false);
     expect(timedOut.nextState.steadySinceMs).toBe(25_000);
+  });
+
+  it('watchStreamEnded fires once on ended, handles already-ended tracks, and respects unsubscribe before microtask', async () => {
+    // 1. Live track firing ended event once
+    const listeners = new Map<string, Set<() => void>>();
+    const liveTrack = {
+      readyState: 'live',
+      addEventListener(type: string, fn: () => void) {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type)!.add(fn);
+      },
+      removeEventListener(type: string, fn: () => void) {
+        listeners.get(type)?.delete(fn);
+      },
+    } as unknown as MediaStreamTrack;
+    const onEnded = vi.fn();
+    watchStreamEnded({ getVideoTracks: () => [liveTrack] } as unknown as MediaStream, onEnded);
+    for (const fn of [...(listeners.get('ended') ?? [])]) fn();
+    for (const fn of [...(listeners.get('ended') ?? [])]) fn();
+    expect(onEnded).toHaveBeenCalledTimes(1);
+    expect(listeners.get('ended')?.size ?? 0).toBe(0);
+
+    // 2. Already-ended track fires via microtask unless unsubscribed first
+    const deadTrack = {
+      readyState: 'ended',
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    } as unknown as MediaStreamTrack;
+    const onDead = vi.fn();
+    watchStreamEnded({ getVideoTracks: () => [deadTrack] } as unknown as MediaStream, onDead);
+    expect(onDead).not.toHaveBeenCalled();
+    await Promise.resolve();
+    expect(onDead).toHaveBeenCalledTimes(1);
+
+    const onCanceled = vi.fn();
+    const unsub = watchStreamEnded(
+      { getVideoTracks: () => [deadTrack] } as unknown as MediaStream,
+      onCanceled
+    );
+    unsub();
+    await Promise.resolve();
+    expect(onCanceled).not.toHaveBeenCalled();
   });
 });

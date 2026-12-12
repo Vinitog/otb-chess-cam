@@ -348,6 +348,12 @@ export function enforceBoardOrientation(
 function openModelIdb(): Promise<IDBDatabase | null> {
   if (typeof indexedDB === 'undefined') return Promise.resolve(null);
   return new Promise((resolve) => {
+    let settled = false;
+    const finish = (db: IDBDatabase | null) => {
+      if (settled) return;
+      settled = true;
+      resolve(db);
+    };
     try {
       const req = indexedDB.open(IDB_NAME, 1);
       req.onupgradeneeded = () => {
@@ -356,10 +362,11 @@ function openModelIdb(): Promise<IDBDatabase | null> {
           db.createObjectStore(IDB_STORE);
         }
       };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => resolve(null);
+      req.onsuccess = () => finish(req.result);
+      req.onerror = () => finish(null);
+      req.onblocked = () => finish(null);
     } catch {
-      resolve(null);
+      finish(null);
     }
   });
 }
@@ -368,23 +375,31 @@ async function readFromIdb(key: string): Promise<Uint8Array | null> {
   const db = await openModelIdb();
   if (!db) return null;
   return new Promise((resolve) => {
+    let settled = false;
+    const finish = (value: Uint8Array | null) => {
+      if (settled) return;
+      settled = true;
+      try {
+        db.close();
+      } catch {
+        // Ignore close errors
+      }
+      resolve(value);
+    };
     try {
       const tx = db.transaction(IDB_STORE, 'readonly');
       const req = tx.objectStore(IDB_STORE).get(key);
       req.onsuccess = () => {
         const val = req.result;
-        db.close();
-        if (val instanceof ArrayBuffer) resolve(new Uint8Array(val));
-        else if (val instanceof Uint8Array) resolve(val);
-        else resolve(null);
+        if (val instanceof ArrayBuffer) finish(new Uint8Array(val));
+        else if (val instanceof Uint8Array) finish(val);
+        else finish(null);
       };
-      req.onerror = () => {
-        db.close();
-        resolve(null);
-      };
+      req.onerror = () => finish(null);
+      tx.onerror = () => finish(null);
+      tx.onabort = () => finish(null);
     } catch {
-      db.close();
-      resolve(null);
+      finish(null);
     }
   });
 }
@@ -393,29 +408,30 @@ async function writeToIdb(key: string, bytes: Uint8Array): Promise<void> {
   const db = await openModelIdb();
   if (!db) return;
   await new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      try {
+        db.close();
+      } catch {
+        // Ignore close errors
+      }
+      resolve();
+    };
     try {
       const tx = db.transaction(IDB_STORE, 'readwrite');
       // Copy into plain ArrayBuffer for broad Safari IDB compatibility
       const copy = new Uint8Array(bytes.byteLength);
       copy.set(bytes);
       tx.objectStore(IDB_STORE).put(copy.buffer, key);
-      tx.oncomplete = () => {
-        db.close();
-        resolve();
-      };
-      tx.onerror = () => {
-        db.close();
-        resolve();
-      };
+      tx.oncomplete = finish;
+      tx.onerror = finish;
       // Quota / commit-time failures fire ONLY `abort` (no `error`). Without this handler the
       // promise never settles and NeuralWasmEngine.init() hangs forever on iOS / private mode.
-      tx.onabort = () => {
-        db.close();
-        resolve();
-      };
+      tx.onabort = finish;
     } catch {
-      db.close();
-      resolve();
+      finish();
     }
   });
 }
@@ -473,20 +489,25 @@ export async function clearNeuralModelCache(url = CHESSCAM_MODEL_V5_URL): Promis
   const db = await openModelIdb();
   if (db) {
     await new Promise<void>((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        try {
+          db.close();
+        } catch {
+          // Ignore close errors
+        }
+        resolve();
+      };
       try {
         const tx = db.transaction(IDB_STORE, 'readwrite');
         tx.objectStore(IDB_STORE).delete(url);
-        tx.oncomplete = () => {
-          db.close();
-          resolve();
-        };
-        tx.onerror = () => {
-          db.close();
-          resolve();
-        };
+        tx.oncomplete = finish;
+        tx.onerror = finish;
+        tx.onabort = finish;
       } catch {
-        db.close();
-        resolve();
+        finish();
       }
     });
   }

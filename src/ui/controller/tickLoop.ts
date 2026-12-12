@@ -8,8 +8,8 @@ import type { ControllerCtx } from './context.ts';
 /**
  * One ~150 ms sync tick: drive GameSyncStateMachine timers (PENDING_SEND commit with verified-frame substitution, opponent repeat countdown) and the Lichess rate-limit countdown.
  *
- * Moved verbatim out of useOtbGameController.ts (ADR-001); only the ctx / scope
- * destructuring header was added. `scope` carries the effect-local values the body closed over.
+ * Moved verbatim out of useOtbGameController.ts (ADR-001); only the ctx
+ * destructuring header was added.
  */
 export function runSyncTick(ctx: ControllerCtx) {
   const {

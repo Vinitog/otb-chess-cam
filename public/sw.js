@@ -50,7 +50,7 @@ self.addEventListener('fetch', (event) => {
   if (request.method !== 'GET') return;
 
   const url = new URL(request.url);
-  // Never intercept Lichess API streams, local CV server API/WS, Vision proxy, or cross-origin model downloads
+  // Never intercept Lichess API streams, Vision proxy, or cross-origin model downloads
   if (url.origin !== self.location.origin || url.pathname.startsWith('/api/')) {
     return;
   }

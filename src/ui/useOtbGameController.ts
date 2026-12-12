@@ -419,6 +419,7 @@ export function useOtbGameController(): OtbGameController {
           .catch((err) => {
             if (!cancelled && visionEngineRef.current === eng) {
               setEngineError(err instanceof Error ? err.message : String(err));
+              setEngineReady(false);
               setEngineLoading(false);
             }
           });
@@ -435,6 +436,7 @@ export function useOtbGameController(): OtbGameController {
           .catch((err) => {
             if (!cancelled && visionEngineRef.current === eng) {
               setEngineError(err instanceof Error ? err.message : String(err));
+              setEngineReady(false);
               setEngineLoading(false);
             }
           });
@@ -538,7 +540,7 @@ export function useOtbGameController(): OtbGameController {
       unsubLichess();
       unsubLichessRich();
     };
-  }, [executeSyncActions, setBoardSetupCheck, speakSystemError, syncSnapshot]);
+  }, [ctx]);
 
   // Handle Lichess OAuth 2.0 PKCE callback URL (?code=...&state=...) on startup
   useEffect(() => {
@@ -667,7 +669,7 @@ export function useOtbGameController(): OtbGameController {
     const timer = window.setInterval(() => runSyncTick(ctx), 150);
 
     return () => window.clearInterval(timer);
-  }, [executeSyncActions, syncSnapshot]);
+  }, [ctx]);
 
   // Capture current video frame into an ImageData object (capped at 720p)
   const captureCurrentFrameImageData = useCallback((): ImageData | null => {
@@ -690,10 +692,10 @@ export function useOtbGameController(): OtbGameController {
       canvas.width = w;
       canvas.height = h;
     }
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
-    if (!ctx) return null;
-    ctx.drawImage(video, 0, 0, w, h);
-    return ctx.getImageData(0, 0, w, h);
+    const canvasCtx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!canvasCtx) return null;
+    canvasCtx.drawImage(video, 0, 0, w, h);
+    return canvasCtx.getImageData(0, 0, w, h);
   }, []);
 
   // Vision processing loop: ~12 FPS (~85ms) for camera engines, ~150ms for Simulated dry-run
@@ -767,7 +769,7 @@ export function useOtbGameController(): OtbGameController {
       window.clearInterval(timer);
       inFlightFrameRef.current = false;
     };
-  }, [engineId, cameraActive, captureCurrentFrameImageData, executeSyncActions, setBoardSetupCheck]);
+  }, [ctx, engineId, cameraActive, captureCurrentFrameImageData, executeSyncActions]);
 
   // Camera controls (strictly stops previous tracks before requesting new camera!)
   const refreshCameraDevices = useCallback(async () => {
@@ -792,7 +794,14 @@ export function useOtbGameController(): OtbGameController {
     setCameraStream(null);
     setCameraActive(false);
     setCameraZoomState({ ...DEFAULT_CAMERA_ZOOM });
-  }, []);
+    // Never let a PENDING_SEND countdown blindly commit after the camera stopped or disconnected.
+    const sm = stateMachineRef.current;
+    if (sm && sm.getSnapshot().phase === 'PENDING_SEND') {
+      const actions = sm.cancelPendingSend();
+      if (actions.length > 0) executeSyncActions(actions);
+      syncSnapshot();
+    }
+  }, [executeSyncActions, syncSnapshot]);
 
   const setCameraZoom = useCallback(async (zoom: number) => {
     const stream = streamRef.current;
@@ -814,6 +823,11 @@ export function useOtbGameController(): OtbGameController {
       void unlockAudio();
       setCameraError(null);
       const reqId = ++cameraReqIdRef.current;
+      // Clear any pending visibility auto-resume and detach the previous stream's ended watcher
+      // before stopping prevStream tracks, so an `ended` event on prevStream cannot abort this switch.
+      resumeCameraOnVisibleRef.current = false;
+      streamEndedUnsubRef.current?.();
+      streamEndedUnsubRef.current = null;
       const prevStream = streamRef.current;
       const prevTrackDeviceId =
         prevStream?.getVideoTracks?.()[0]?.getSettings?.().deviceId ?? null;
@@ -852,7 +866,6 @@ export function useOtbGameController(): OtbGameController {
             prevTrackDeviceId !== nextTrackDeviceId);
 
         streamRef.current = nextStream;
-        streamEndedUnsubRef.current?.();
         streamEndedUnsubRef.current = watchStreamEnded(nextStream, () => {
           // The OS / browser reclaimed the camera (backgrounding, phone call, unplugged USB).
           // Tear down explicitly so the UI stops claiming "Camera Ready" over a frozen frame.
@@ -900,6 +913,8 @@ export function useOtbGameController(): OtbGameController {
 
         if (reqId !== cameraReqIdRef.current) {
           if (streamRef.current === nextStream) {
+            streamEndedUnsubRef.current?.();
+            streamEndedUnsubRef.current = null;
             stopMediaStreamTracks(nextStream);
             streamRef.current = null;
           }
@@ -2231,10 +2246,6 @@ export function useOtbGameController(): OtbGameController {
     reprojectReferenceFrameIfValid,
     captureCurrentFrameImageData,
     isLiveBoardStillMatchingAnalyzedFrame,
-    runAiVisionTask,
-    runStartSetupCheck,
-    runAiDisambiguate,
-    launchPlatformGame,
   } satisfies ControllerCtx['ports']);
 
   return {

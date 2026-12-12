@@ -38,6 +38,7 @@ jobs:
           ORT_VERSION=$(node -p "require('./node_modules/onnxruntime-web/package.json').version")
           ls -lh "public/ort/$ORT_VERSION/"
           test -f "public/ort/$ORT_VERSION/ort-wasm-simd-threaded.wasm"
+          test -f "public/ort/$ORT_VERSION/ort-wasm-simd-threaded.jsep.wasm"
 
       - name: Typecheck
         run: npm run typecheck
@@ -62,7 +63,9 @@ jobs:
           test -f dist/index.html
           test -f dist/sw.js
           test -f dist/litert/2.6.0/litert_wasm_internal.wasm
-          test -f "dist/ort/$(node -p "require('./node_modules/onnxruntime-web/package.json').version")/ort-wasm-simd-threaded.wasm"
+          ORT_VERSION=$(node -p "require('./node_modules/onnxruntime-web/package.json').version")
+          test -f "dist/ort/$ORT_VERSION/ort-wasm-simd-threaded.wasm"
+          test -f "dist/ort/$ORT_VERSION/ort-wasm-simd-threaded.jsep.wasm"
 
       - name: Check Firebase deployment configuration
         id: firebase-config

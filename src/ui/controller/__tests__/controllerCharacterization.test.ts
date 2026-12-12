@@ -7,7 +7,7 @@
  * ref starts with exactly the initial value the app uses; only the singletons that would talk
  * to the outside world (audio, platform, engine, state machine) are replaced by fakes.
  */
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('react', () => ({
   useRef: <T,>(init: T) => ({ current: init }),
@@ -260,11 +260,21 @@ describe('applySyncActions (executeSyncActions)', () => {
 
 describe('runSyncTick', () => {
   const submit: GameSyncOutputAction = { type: 'SUBMIT_MOVE', uci: 'e2e4', move: move() };
+  const FIXED_NOW = 1_700_000_000_000;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(FIXED_NOW);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
 
   it('commits a PENDING_SEND move with a fresh hand-free frame as the verified frame', () => {
     const f = makeCtx(snapshot({ phase: 'PENDING_SEND' }));
     const clean = fakeImage(1);
-    f.ctx.lastCleanFrameRef.current = { imageData: clean, timestamp: Date.now() - 100 };
+    f.ctx.lastCleanFrameRef.current = { imageData: clean, timestamp: FIXED_NOW - 100 };
     f.sm.tick.mockReturnValue([submit]);
     runSyncTick(f.ctx);
     expect(f.ctx.ports.executeSyncActions).toHaveBeenCalledWith([submit], clean);
@@ -273,11 +283,11 @@ describe('runSyncTick', () => {
   it('does not use a clean frame older than 600 ms or one taken while a hand is present', () => {
     const f = makeCtx(snapshot({ phase: 'PENDING_SEND' }));
     f.sm.tick.mockReturnValue([submit]);
-    f.ctx.lastCleanFrameRef.current = { imageData: fakeImage(1), timestamp: Date.now() - 5_000 };
+    f.ctx.lastCleanFrameRef.current = { imageData: fakeImage(1), timestamp: FIXED_NOW - 5_000 };
     runSyncTick(f.ctx);
     expect(f.ctx.ports.executeSyncActions).toHaveBeenLastCalledWith([submit], null);
 
-    f.ctx.lastCleanFrameRef.current = { imageData: fakeImage(1), timestamp: Date.now() };
+    f.ctx.lastCleanFrameRef.current = { imageData: fakeImage(1), timestamp: FIXED_NOW };
     f.ctx.lastObservationRef.current = { isHandPresent: true } as never;
     runSyncTick(f.ctx);
     expect(f.ctx.ports.executeSyncActions).toHaveBeenLastCalledWith([submit], null);
@@ -300,17 +310,19 @@ describe('runSyncTick', () => {
   });
 
   it('publishes the opponent-repeat countdown while awaiting physical execution', () => {
-    const now = Date.now();
     const f = makeCtx(
       snapshot({
         phase: 'AWAITING_OPPONENT_EXECUTION',
-        pendingOpponent: { move: move(), nextRepeatAtMs: now + 4_000, lastAnnouncedAtMs: now } as never,
+        pendingOpponent: {
+          move: move(),
+          nextRepeatAtMs: FIXED_NOW + 4_000,
+          lastAnnouncedAtMs: FIXED_NOW,
+        } as never,
       })
     );
     runSyncTick(f.ctx);
     const ms = (f.ctx.setRepeatCountdownMs as Mock).mock.calls[0][0] as number;
-    expect(ms).toBeGreaterThan(3_800);
-    expect(ms).toBeLessThanOrEqual(4_000);
+    expect(ms).toBe(4_000);
     expect(f.ctx.ports.executeSyncActions).not.toHaveBeenCalled();
   });
 });
