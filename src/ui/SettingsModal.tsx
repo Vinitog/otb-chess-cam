@@ -5,7 +5,6 @@ import {
   Camera,
   ChevronDown,
   ChevronUp,
-  Copy,
   Cpu,
   Download,
   EyeOff,
@@ -27,10 +26,7 @@ import {
 } from '../platform/maia3.ts';
 import {
   VISION_ENGINE_CATALOG,
-  VLM_MODEL_OPTIONS,
-  type PeriodicSyncIntervalSec,
   type VisionEngineId,
-  type VlmModelId,
 } from '../cv/index.ts';
 import type { BoardTheme } from './ChessBoard2D.tsx';
 import type { OtbGameController } from './useOtbGameController.ts';
@@ -98,18 +94,7 @@ export function SettingsModal({
 }: SettingsModalProps) {
   const [devMode, setDevMode] = useState<boolean>(() => loadInitialDevMode());
   const [devToolsExpanded, setDevToolsExpanded] = useState<boolean>(() => loadInitialDevMode());
-  const [copiedShadow, setCopiedShadow] = useState<boolean>(false);
   const versionTapTimesRef = useRef<number[]>([]);
-  const copyTimeoutRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (copyTimeoutRef.current !== null) {
-        window.clearTimeout(copyTimeoutRef.current);
-        copyTimeoutRef.current = null;
-      }
-    };
-  }, []);
 
   useEffect(() => {
     if (!open) return;
@@ -142,31 +127,6 @@ export function SettingsModal({
     setDevMode(false);
     setDevToolsExpanded(false);
     saveDevMode(false);
-  };
-
-  const handleCopyShadowLog = async () => {
-    try {
-      await navigator.clipboard.writeText(
-        JSON.stringify(
-          {
-            summary: controller.shadowComparisonSummary,
-            runs: controller.shadowComparisonLog,
-          },
-          null,
-          2
-        )
-      );
-      setCopiedShadow(true);
-      if (copyTimeoutRef.current !== null) {
-        window.clearTimeout(copyTimeoutRef.current);
-      }
-      copyTimeoutRef.current = window.setTimeout(() => {
-        copyTimeoutRef.current = null;
-        setCopiedShadow(false);
-      }, 1800);
-    } catch {
-      // Ignore clipboard failures
-    }
   };
 
   const isReminderOptionActive = (optionMs: number): boolean => {
@@ -457,31 +417,11 @@ export function SettingsModal({
                       <span className="pill-sm">{controller.aiVisionCallCount} calls</span>
                     </div>
 
-                    <div className="field-group">
-                      <label htmlFor="settings-primary-model" className="field-label">
-                        Primary Vision Model
-                      </label>
-                      <select
-                        id="settings-primary-model"
-                        className="select-input"
-                        value={controller.aiVisionSettings.model}
-                        onChange={(e) =>
-                          controller.updateAiVisionSettings({ model: e.target.value as VlmModelId })
-                        }
-                      >
-                        {VLM_MODEL_OPTIONS.map((opt) => (
-                          <option key={opt.id} value={opt.id}>
-                            {opt.label}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-
                     <label className="toggle-row">
                       <span>
                         <strong>Auto-Ask AI When Unsure</strong>
                         <small>
-                          Send a cropped Before/After check to cloud VLM when local tracking is
+                          Send a cropped Before/After check to cloud vision when local tracking is
                           uncertain or sees a mismatch
                         </small>
                       </span>
@@ -491,44 +431,6 @@ export function SettingsModal({
                         onChange={(e) =>
                           controller.updateAiVisionSettings({
                             autoEscalateOnUncertain: e.target.checked,
-                          })
-                        }
-                      />
-                    </label>
-
-                    <div className="field-group">
-                      <span className="field-label">Periodic Auto-Align &amp; Sync</span>
-                      <div className="chip-row">
-                        {([0, 30, 60, 120] as PeriodicSyncIntervalSec[]).map((sec) => (
-                          <button
-                            key={sec}
-                            type="button"
-                            className={`chip-btn ${
-                              controller.aiVisionSettings.periodicIntervalSec === sec
-                                ? 'active'
-                                : ''
-                            }`}
-                            onClick={() =>
-                              controller.updateAiVisionSettings({ periodicIntervalSec: sec })
-                            }
-                          >
-                            {sec === 0 ? 'Off' : `Every ${sec}s`}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-
-                    <label className="toggle-row">
-                      <span>
-                        <strong>Smart Change Gate</strong>
-                        <small>Skip periodic cloud calls while the board is static &amp; synced</small>
-                      </span>
-                      <input
-                        type="checkbox"
-                        checked={controller.aiVisionSettings.onlyWhenChangedOrUncertain}
-                        onChange={(e) =>
-                          controller.updateAiVisionSettings({
-                            onlyWhenChangedOrUncertain: e.target.checked,
                           })
                         }
                       />
@@ -549,128 +451,6 @@ export function SettingsModal({
                         }
                       />
                     </label>
-                  </div>
-
-                  {/* Shadow Comparison Block */}
-                  <div className="subcard stack-sm">
-                    <label className="toggle-row">
-                      <span>
-                        <strong>Shadow Mode Comparison</strong>
-                        <small>Run a second model in parallel to log accuracy, speed &amp; cost</small>
-                      </span>
-                      <input
-                        type="checkbox"
-                        checked={controller.aiVisionSettings.shadowCompareEnabled}
-                        onChange={(e) =>
-                          controller.updateAiVisionSettings({
-                            shadowCompareEnabled: e.target.checked,
-                          })
-                        }
-                      />
-                    </label>
-
-                    {controller.aiVisionSettings.shadowCompareEnabled && (
-                      <div className="field-group">
-                        <label htmlFor="settings-shadow-model" className="field-label">
-                          Shadow Model
-                        </label>
-                        <select
-                          id="settings-shadow-model"
-                          className="select-input"
-                          value={controller.aiVisionSettings.shadowModel}
-                          onChange={(e) =>
-                            controller.updateAiVisionSettings({
-                              shadowModel: e.target.value as VlmModelId,
-                            })
-                          }
-                        >
-                          {VLM_MODEL_OPTIONS.map((opt) => (
-                            <option key={opt.id} value={opt.id}>
-                              {opt.label}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                    )}
-
-                    {controller.shadowComparisonSummary.totalRuns > 0 && (
-                      <div className="stack-xs">
-                        <div className="row-between">
-                          <span className="field-label">
-                            Logged Runs ({controller.shadowComparisonSummary.totalRuns})
-                          </span>
-                          <div className="btn-row">
-                            <button
-                              type="button"
-                              className="btn btn-ghost btn-sm"
-                              onClick={() => void handleCopyShadowLog()}
-                            >
-                              <Copy size={12} /> {copiedShadow ? 'Copied!' : 'Copy JSON'}
-                            </button>
-                            <button
-                              type="button"
-                              className="btn btn-ghost btn-sm"
-                              onClick={controller.clearShadowComparisonLog}
-                            >
-                              <Trash2 size={12} /> Clear
-                            </button>
-                          </div>
-                        </div>
-                        <div className="muted-sm">
-                          Latency: Primary{' '}
-                          <strong>{controller.shadowComparisonSummary.avgPrimaryLatencyMs}ms</strong>{' '}
-                          vs Shadow{' '}
-                          <strong>{controller.shadowComparisonSummary.avgShadowLatencyMs}ms</strong>
-                        </div>
-                        <div className="muted-sm">
-                          {controller.shadowComparisonSummary.orientationAgreementRate !== null && (
-                            <>
-                              Orient match:{' '}
-                              <strong>
-                                {Math.round(
-                                  controller.shadowComparisonSummary.orientationAgreementRate * 100
-                                )}
-                                %
-                              </strong>
-                            </>
-                          )}
-                          {controller.shadowComparisonSummary.avgMeanCornerDelta !== null && (
-                            <>
-                              {' '}
-                              · Corner Δ:{' '}
-                              <strong>
-                                {(
-                                  controller.shadowComparisonSummary.avgMeanCornerDelta * 100
-                                ).toFixed(2)}
-                                %
-                              </strong>
-                            </>
-                          )}
-                          {controller.shadowComparisonSummary.fenExactMatchRate !== null && (
-                            <>
-                              {' '}
-                              · FEN match:{' '}
-                              <strong>
-                                {Math.round(
-                                  controller.shadowComparisonSummary.fenExactMatchRate * 100
-                                )}
-                                %
-                              </strong>
-                            </>
-                          )}
-                        </div>
-                        <div className="muted-sm">
-                          Cost: Primary{' '}
-                          <strong>
-                            ${controller.shadowComparisonSummary.totalPrimaryCostUsd.toFixed(4)}
-                          </strong>{' '}
-                          vs Shadow{' '}
-                          <strong>
-                            ${controller.shadowComparisonSummary.totalShadowCostUsd.toFixed(4)}
-                          </strong>
-                        </div>
-                      </div>
-                    )}
                   </div>
 
                   {/* Local Move-Tracking Engine */}
@@ -872,7 +652,7 @@ export function SettingsModal({
                         }`}
                       >
                         {controller.aiVisionHealth.available && controller.aiVisionHealth.configured
-                          ? `Proxy Ready (default: ${controller.aiVisionHealth.defaultModel ?? 'configured'})`
+                          ? 'Cloud Vision Proxy Ready'
                           : controller.aiVisionHealth.error ?? 'Proxy unavailable'}
                       </div>
                     )}

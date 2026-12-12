@@ -1,0 +1,424 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+vi.mock('react', () => ({
+  useRef: <T,>(init: T) => ({ current: init }),
+  useState: <T,>(init: T | (() => T)) => [
+    typeof init === 'function' ? (init as () => T)() : init,
+    vi.fn(),
+  ],
+  useCallback: <T,>(fn: T) => fn,
+  useMemo: <T,>(fn: () => T) => fn(),
+}));
+
+import type {
+  BoardCorners,
+  BoardObservation,
+  BoardVisionEngine,
+  GameSyncSnapshot,
+} from '../../../types/index.ts';
+import { STARTING_FEN, resolveUciMove, squareToIndex } from '../../../core/legalMoveTracker.ts';
+import { DEFAULT_SHADOW_VLM_MODEL, DEFAULT_VLM_MODEL } from '../../../cv/index.ts';
+import { fenToSyntheticProbs } from '../../../cv/simulatedEngine.ts';
+import { useControllerStore } from '../useControllerStore.ts';
+import { createControllerCtx, type ControllerCtx } from '../context.ts';
+import { AI_VISION_SETTINGS_STORAGE_KEY, loadSavedAiVisionSettings } from '../persistence.ts';
+import { runAiVisionTaskImpl } from '../aiVisionTask.ts';
+import { runStartSetupCheckImpl } from '../setupCheck.ts';
+import { runAiDisambiguateImpl } from '../disambiguate.ts';
+
+const FEN_AFTER_E4 = 'rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1';
+const FEN_AFTER_E4_E5 = 'rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2';
+
+const VALID_CORNERS: BoardCorners = [
+  [0.2, 0.15],
+  [0.8, 0.15],
+  [0.88, 0.85],
+  [0.12, 0.85],
+];
+
+function fakeImage(fill = 120, w = 64, h = 64): ImageData {
+  const data = new Uint8ClampedArray(w * h * 4).fill(fill);
+  return { data, width: w, height: h, colorSpace: 'srgb' } as ImageData;
+}
+
+function makeSnapshot(patch: Partial<GameSyncSnapshot> = {}): GameSyncSnapshot {
+  return {
+    phase: 'YOUR_TURN',
+    gameId: 'g-test-1',
+    currentFen: FEN_AFTER_E4,
+    playerColor: 'w',
+    moveHistory: [],
+    pendingOpponent: null,
+    pendingOutgoing: null,
+    candidateMove: null,
+    mismatch: null,
+    needsReferenceRefresh: false,
+    ...patch,
+  } as unknown as GameSyncSnapshot;
+}
+
+function makeObs(patch: Partial<BoardObservation> = {}): BoardObservation {
+  return {
+    timestamp: Date.now(),
+    isHandPresent: false,
+    motionScore: 0,
+    diffScores: new Array(64).fill(0),
+    probs: null,
+    confidence: 0.9,
+    latencyMs: 6,
+    engineId: 'hybrid-neural',
+    ...patch,
+  };
+}
+
+function makeHarness(snap: GameSyncSnapshot = makeSnapshot()) {
+  const store = useControllerStore();
+  const ctx = createControllerCtx(store.refs, store.setters);
+
+  const sm = {
+    getSnapshot: vi.fn(() => snap),
+    acknowledgeReferenceFrame: vi.fn(),
+    deferOpponentRepeat: vi.fn(),
+    confirmOpponentMoveManually: vi.fn(() => []),
+    confirmOpponentAndStartPendingSend: vi.fn(() => ({ result: { ok: true }, actions: [] })),
+    startPendingSendFromVlm: vi.fn(() => ({ result: { ok: true }, actions: [] })),
+  };
+  const audio = {
+    playCue: vi.fn(),
+    cancelSpeechForTypes: vi.fn(),
+    playBoardLockedChime: vi.fn(),
+  };
+  const engine = {
+    id: 'hybrid-neural',
+    setReferenceFrame: vi.fn(),
+  } as unknown as BoardVisionEngine;
+
+  ctx.stateMachineRef.current = sm as never;
+  ctx.audioManagerRef.current = audio as never;
+  ctx.visionEngineRef.current = engine;
+  ctx.streamRef.current = {} as MediaStream;
+  ctx.engineIdRef.current = 'hybrid-neural';
+  ctx.cornersRef.current = VALID_CORNERS;
+  ctx.isBoardCalibratedRef.current = true;
+  ctx.orientationRef.current = 'white';
+
+  const frame = fakeImage();
+  ctx.ports.executeSyncActions = vi.fn();
+  ctx.ports.syncSnapshot = vi.fn(() => snap);
+  ctx.ports.speakSystemError = vi.fn();
+  ctx.ports.reprojectReferenceFrameIfValid = vi.fn();
+  ctx.ports.captureCurrentFrameImageData = vi.fn(() => frame);
+  ctx.ports.isLiveBoardStillMatchingAnalyzedFrame = vi.fn(() => true);
+
+  return { ctx, sm, audio, engine, frame };
+}
+
+function installFakeCanvasDom(): () => void {
+  const origDoc = globalThis.document;
+  const fakeCtx = {
+    save: vi.fn(),
+    restore: vi.fn(),
+    fillRect: vi.fn(),
+    strokeRect: vi.fn(),
+    fillText: vi.fn(),
+    beginPath: vi.fn(),
+    arc: vi.fn(),
+    fill: vi.fn(),
+    stroke: vi.fn(),
+    moveTo: vi.fn(),
+    lineTo: vi.fn(),
+    rect: vi.fn(),
+    clip: vi.fn(),
+    translate: vi.fn(),
+    rotate: vi.fn(),
+    drawImage: vi.fn(),
+    putImageData: vi.fn(),
+    measureText: vi.fn(() => ({ width: 50 })),
+    fillStyle: '',
+    strokeStyle: '',
+    lineWidth: 1,
+    font: '',
+    textAlign: 'left',
+    textBaseline: 'alphabetic',
+    imageSmoothingEnabled: true,
+    imageSmoothingQuality: 'high',
+  };
+  const fakeCanvas = {
+    width: 0,
+    height: 0,
+    getContext: vi.fn(() => fakeCtx),
+    toDataURL: vi.fn(() => 'data:image/jpeg;base64,' + 'A'.repeat(200)),
+  };
+  (globalThis as unknown as { document: unknown }).document = {
+    createElement: vi.fn(() => ({ ...fakeCanvas })),
+  };
+  return () => {
+    (globalThis as unknown as { document: unknown }).document = origDoc;
+  };
+}
+
+function mockVisionFetch(responseBody: Record<string, unknown>) {
+  const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
+  const fetchMock = vi.fn(async (url: string | URL, init?: RequestInit) => {
+    const parsed = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+    calls.push({ url: String(url), body: parsed });
+    return new Response(JSON.stringify({ ok: true, latencyMs: 120, model: DEFAULT_VLM_MODEL, ...responseBody }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  });
+  vi.stubGlobal('fetch', fetchMock);
+  return { calls, fetchMock };
+}
+
+describe('AI Vision Upgrade & Smart Manual Rescan', () => {
+  let restoreDom: (() => void) | null = null;
+  const origWindow = globalThis.window;
+
+  beforeEach(() => {
+    restoreDom = installFakeCanvasDom();
+  });
+
+  afterEach(() => {
+    restoreDom?.();
+    restoreDom = null;
+    (globalThis as unknown as { window: unknown }).window = origWindow;
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it('loadSavedAiVisionSettings locks model, shadow compare, and periodic sync off even when legacy storage exists', () => {
+    const store = new Map<string, string>();
+    store.set(
+      AI_VISION_SETTINGS_STORAGE_KEY,
+      JSON.stringify({
+        model: 'google/gemini-4-hydrogen',
+        shadowModel: 'qwen/qwen4-35b-a3b',
+        shadowCompareEnabled: true,
+        periodicIntervalSec: 60,
+        autoEscalateOnUncertain: false,
+        onlyWhenChangedOrUncertain: false,
+        autoRefineCorners: false,
+      })
+    );
+    (globalThis as unknown as { window: unknown }).window = {
+      localStorage: {
+        getItem: (k: string) => store.get(k) ?? null,
+      },
+    };
+
+    const loaded = loadSavedAiVisionSettings();
+    expect(loaded.model).toBe(DEFAULT_VLM_MODEL);
+    expect(loaded.shadowModel).toBe(DEFAULT_SHADOW_VLM_MODEL);
+    expect(loaded.shadowCompareEnabled).toBe(false);
+    expect(loaded.periodicIntervalSec).toBe(0);
+    expect(loaded.autoEscalateOnUncertain).toBe(false);
+    expect(loaded.autoRefineCorners).toBe(false);
+  });
+
+  it('runAiVisionTaskImpl preserves BEFORE on matched_current echo when MobileNetV4 disagrees (even if ref was null), and omits model fields', async () => {
+    const { ctx, sm, engine, frame } = makeHarness(makeSnapshot({ currentFen: STARTING_FEN }));
+    const oldRef = fakeImage(11, 64, 64);
+    ctx.referenceFrameImageDataRef.current = oldRef;
+    ctx.referenceFrameFenRef.current = STARTING_FEN;
+    ctx.lastObservationRef.current = makeObs({
+      timestamp: Date.now(),
+      probs: fenToSyntheticProbs(FEN_AFTER_E4_E5, 0.02),
+    });
+
+    const { calls } = mockVisionFetch({
+      mode: 'resync',
+      boardVisible: true,
+      handPresent: false,
+      orientation: 'white',
+      fenPlacement: STARTING_FEN.split(' ')[0],
+      matchesExpected: true,
+      discrepancies: [],
+      suggestedHint: null,
+      confidence: 0.95,
+      issues: [],
+    });
+
+    await runAiVisionTaskImpl(ctx, 'resync', 'manual', { overrideFrame: frame });
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0].body.model).toBeUndefined();
+    expect(calls[0].body.shadowModel).toBeUndefined();
+    expect(calls[0].body.hasExpectedDiagram).toBe(true);
+    expect(calls[0].body.perspectiveLeanAxis).toBe('1_to_8');
+    expect(calls[0].body.diagramLayout).toBe('ranks_8_to_1_files_a_to_h');
+    // BEFORE baseline MUST NOT be overwritten when neural detector strongly disagrees with currentFen
+    expect(ctx.referenceFrameImageDataRef.current).toBe(oldRef);
+    expect(engine.setReferenceFrame).not.toHaveBeenCalled();
+    expect(sm.acknowledgeReferenceFrame).not.toHaveBeenCalled();
+
+    // Also protects when referenceFrameImageDataRef was null (refuses to anchor a moved frame as BEFORE)
+    ctx.referenceFrameImageDataRef.current = null;
+    await runAiVisionTaskImpl(ctx, 'resync', 'manual', { overrideFrame: frame });
+    expect(ctx.referenceFrameImageDataRef.current).toBeNull();
+    expect(engine.setReferenceFrame).not.toHaveBeenCalled();
+  });
+
+  it('runAiVisionTaskImpl discards conservation-violating mismatch reads cleanly', async () => {
+    const { ctx, frame } = makeHarness(makeSnapshot({ currentFen: STARTING_FEN }));
+    // Impossible board: 9 black pawns (extra black pawn added on d5 with all 8 on 7th rank)
+    const bogusPlacement = 'rnbqkbnr/pppppppp/8/3p4/4P3/8/PPPP1PPP/RNBQKBNR';
+    mockVisionFetch({
+      mode: 'resync',
+      boardVisible: true,
+      handPresent: false,
+      orientation: 'white',
+      fenPlacement: bogusPlacement,
+      matchesExpected: false,
+      discrepancies: [],
+      suggestedHint: null,
+      confidence: 0.93,
+      issues: [],
+    });
+
+    const setErrSpy = vi.spyOn(ctx, 'setAiVisionError');
+    const setLastSpy = vi.spyOn(ctx, 'setAiVisionLastResult');
+
+    await runAiVisionTaskImpl(ctx, 'resync', 'manual', { overrideFrame: frame });
+
+    expect(ctx.consecutiveResyncMismatchRef.current).toBe(0);
+    expect(setErrSpy).toHaveBeenCalledWith(expect.stringContaining('Discarded impossible cloud board read'));
+    expect(setLastSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        syncKind: 'no_fen',
+        discrepancies: [],
+      })
+    );
+  });
+
+  it('runStartSetupCheckImpl fast-fails locally on pre-game unreset board and omits model/pendingOpponentMove on manual cloud recheck', async () => {
+    const preGameSnap = makeSnapshot({ phase: 'IDLE', gameId: null, currentFen: STARTING_FEN });
+    const { ctx, frame } = makeHarness(preGameSnap);
+    const unresetFen = 'r2q1rk1/pp1n1ppp/2pNpn2/6B1/3P4/3Q1N2/PPP2PPP/R4RK1 b - - 0 12';
+    const { fetchMock } = mockVisionFetch({
+      mode: 'resync',
+      boardVisible: true,
+      handPresent: false,
+      orientation: 'white',
+      fenPlacement: STARTING_FEN.split(' ')[0],
+      discrepancies: [],
+      suggestedHint: null,
+      confidence: 0.96,
+      issues: [],
+    });
+
+    const setSetupSpy = vi.spyOn(ctx, 'setBoardSetupCheck');
+
+    // Non-manual pre-game check sees 6+ severe mismatches -> $0/0ms local fast-fail without cloud call
+    await runStartSetupCheckImpl(ctx, frame, false, {
+      reason: 'pre_game_start_check',
+      obs: makeObs({
+        timestamp: Date.now(),
+        confidence: 0.85,
+        probs: fenToSyntheticProbs(unresetFen, 0.02),
+      }),
+    });
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(setSetupSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        status: 'mismatch',
+        source: 'local_neural',
+      })
+    );
+
+    // Manual recheck bypasses fast-fail and calls cloud resync without model or pendingOpponentMove
+    ctx.setupMismatchFingerprintRef.current = null;
+    await runStartSetupCheckImpl(ctx, frame, true, {
+      reason: 'pre_game_recheck_manual',
+      obs: makeObs({
+        timestamp: Date.now(),
+        confidence: 0.85,
+        probs: fenToSyntheticProbs(unresetFen, 0.02),
+      }),
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const sentBody = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body ?? '{}'));
+    expect(sentBody.model).toBeUndefined();
+    expect(sentBody.pendingOpponentMove).toBeUndefined();
+    expect(sentBody.hasExpectedDiagram).toBe(true);
+  });
+
+  it('runAiDisambiguateImpl manual trigger awaits resync fallback on unchanged and aborts without fallback on hand_present', async () => {
+    const { ctx, audio, frame } = makeHarness(makeSnapshot({ currentFen: STARTING_FEN }));
+    ctx.referenceFrameImageDataRef.current = fakeImage(50, 64, 64);
+    ctx.referenceFrameFenRef.current = STARTING_FEN;
+
+    const e2Idx = squareToIndex('e2');
+    const e4Idx = squareToIndex('e4');
+    const diffScores = new Array<number>(64).fill(0.01);
+    diffScores[e2Idx] = 0.85;
+    diffScores[e4Idx] = 0.85;
+    const obs = makeObs({ timestamp: Date.now(), diffScores, probs: fenToSyntheticProbs(FEN_AFTER_E4, 0.03) });
+
+    let fallbackWasBusyWhenCalled: boolean | null = null;
+    const followUpSpy = vi.fn(async () => {
+      fallbackWasBusyWhenCalled = ctx.aiVisionBusyRef.current;
+    });
+    ctx.runAiVisionTaskRef.current = followUpSpy as unknown as ControllerCtx['runAiVisionTaskRef']['current'];
+
+    const { calls } = mockVisionFetch({
+      mode: 'disambiguate',
+      verdict: 'unchanged',
+      detectedUci: null,
+      boardVisible: true,
+      handPresent: false,
+      orientation: 'white',
+      discrepancies: [],
+      suggestedHint: null,
+      confidence: 0.88,
+      issues: [],
+    });
+
+    await runAiDisambiguateImpl(ctx, frame, obs, {
+      trigger: 'manual',
+      triggerReason: 'manual_rescan_disambiguate',
+    });
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0].body.model).toBeUndefined();
+    expect(calls[0].body.shadowModel).toBeUndefined();
+    expect(calls[0].body.perspectiveLeanAxis).toBe('1_to_8');
+    expect(fallbackWasBusyWhenCalled).toBe(false);
+    expect(ctx.aiVisionBusyRef.current).toBe(false);
+    expect(followUpSpy).toHaveBeenCalledWith('resync', 'manual', {
+      triggerReason: 'manual_rescan_fallback_after_unchanged',
+      overrideFrame: frame,
+      fromAutoEscalation: false,
+    });
+
+    // Now test hand_present on manual trigger: sets error and does NOT trigger resync fallback
+    followUpSpy.mockClear();
+    const setErrSpy = vi.spyOn(ctx, 'setAiVisionError');
+    mockVisionFetch({
+      mode: 'disambiguate',
+      verdict: 'hand_present',
+      detectedUci: null,
+      boardVisible: true,
+      handPresent: true,
+      orientation: 'white',
+      discrepancies: [],
+      suggestedHint: 'Hand covering center squares',
+      confidence: 0.9,
+      issues: [],
+    });
+
+    await runAiDisambiguateImpl(ctx, frame, obs, {
+      trigger: 'manual',
+      triggerReason: 'manual_rescan_disambiguate',
+    });
+
+    expect(setErrSpy).toHaveBeenCalledWith('Hand detected over the board — remove hand and try again.');
+    expect(followUpSpy).not.toHaveBeenCalled();
+
+    // Ensure resolveUciMove wasn't unused import check if any
+    expect(resolveUciMove(STARTING_FEN, 'e2e4')?.san).toBe('e4');
+    expect(audio.cancelSpeechForTypes).toHaveBeenCalled();
+  });
+});

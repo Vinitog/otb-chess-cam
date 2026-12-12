@@ -342,9 +342,11 @@ test('visionDebug serves authenticated days/capture/frame requests and rejects t
   }
 });
 
-test('resync uses skeptical 2-pass audit with unpacked coordinates while calibrate_and_sync reads blind', () => {
-  const { buildUserPrompt } = require('../lib/prompts.js');
-  const { validateVisionRequest } = require('../lib/validation.js');
+test('resync supports single-frame audit and Expected vs Live diagram comparison while disambiguate omits noisy sensor hints', () => {
+  const { buildSystemPrompt, buildUserPrompt } = require('../lib/prompts.js');
+  const { DEFAULT_OPENROUTER_MODEL, validateVisionRequest } = require('../lib/validation.js');
+
+  assert.equal(DEFAULT_OPENROUTER_MODEL, 'google/gemini-4-neon');
 
   const sampleFen = 'r2q1rk1/pp1n1ppp/2pNpn2/6B1/3P4/3Q1N2/PPP2PPP/R4RK1 b - - 0 12';
   const samplePlacement = sampleFen.split(' ')[0];
@@ -363,6 +365,23 @@ test('resync uses skeptical 2-pass audit with unpacked coordinates while calibra
   assert.match(resyncPrompt, /NEVER blindly copy/i);
   assert.match(resyncPrompt, /circular BASE/i);
   assert.match(resyncPrompt, /per-square coordinate labels/i);
+
+  const diagramResyncPrompt = buildUserPrompt({
+    mode: 'resync',
+    expectedFen: sampleFen,
+    expectedOrientation: 'black',
+    hasGridOverlay: true,
+    hasExpectedDiagram: true,
+    perspectiveLeanAxis: 'h_to_a',
+    diagramLayout: 'files_a_to_h_ranks_1_to_8',
+  });
+  assert.match(diagramResyncPrompt, /EXPECTED POSITION/i);
+  assert.match(diagramResyncPrompt, /LIVE CAMERA/i);
+  assert.match(diagramResyncPrompt, /files a\.\.h top-to-bottom, ranks 1\.\.8 left-to-right/i);
+  assert.match(diagramResyncPrompt, /from file h toward file a/i);
+  assert.match(diagramResyncPrompt, /STEP 0 — LIVE CAMERA HAND\/ARM CHECK/i);
+  assert.match(diagramResyncPrompt, /STEP 2 — ANTI-PARALLAX & PIECE CONSERVATION CHECK/i);
+  assert.match(diagramResyncPrompt, /"changes"/);
 
   // Without expectedFen, resync falls back cleanly to blind visual inventory
   const blindResyncPrompt = buildUserPrompt({
@@ -386,10 +405,12 @@ test('resync uses skeptical 2-pass audit with unpacked coordinates while calibra
     expectedFen: sampleFen,
     expectedOrientation: 'black',
     hasBeforeAfterSplit: true,
-    changedSquaresHint: ['d6', 'e7'],
+    changedSquaresHint: ['a2', 'z9_sensor_noise'],
     legalMoves: ['d6e7 (Be7)', 'b8d7 (Nbd7)'],
   });
   assert.equal(disambigPrompt.includes(samplePlacement), true);
+  assert.equal(disambigPrompt.includes('z9_sensor_noise'), false);
+  assert.equal(disambigPrompt.includes('changedSquaresHint'), false);
   assert.match(disambigPrompt, /per-square coordinate labels/i);
   assert.match(disambigPrompt, /ORIGIN CHECK/i);
   assert.match(disambigPrompt, /DESTINATION BASE CHECK/i);
@@ -401,15 +422,21 @@ test('resync uses skeptical 2-pass audit with unpacked coordinates while calibra
     expectedOrientation: 'white',
     hasBeforeAfterSplit: true,
     pendingOpponentMove: 'e7e6 (e6)',
-    changedSquaresHint: ['e7', 'd6'],
+    changedSquaresHint: ['b2', 'h7_sensor_noise'],
+    perspectiveLeanAxis: 'a_to_h',
     legalMoves: ['c1g5 (Bg5)', 'g1f3 (Nf3)'],
   });
   assert.equal(oppDisambigPrompt.includes('DEFAULT TO "matched_opponent_move"'), false);
-  assert.match(oppDisambigPrompt, /EXACT ORIGIN CHECK/i);
-  assert.match(oppDisambigPrompt, /EXACT DESTINATION BASE CHECK/i);
-  assert.match(oppDisambigPrompt, /NO EXTRA UNEXPLAINED CHANGES/i);
-  assert.match(oppDisambigPrompt, /CHECK FOR COMBO REPLY/i);
+  assert.equal(oppDisambigPrompt.includes('h7_sensor_noise'), false);
+  assert.match(oppDisambigPrompt, /MANDATORY VERIFICATION STEPS/i);
+  assert.match(oppDisambigPrompt, /EXACT ORIGIN & DESTINATION BASE CHECK/i);
+  assert.match(oppDisambigPrompt, /STRICT COMBO CHECK/i);
   assert.match(oppDisambigPrompt, /WRONG square/i);
+  assert.match(oppDisambigPrompt, /from file a toward file h/i);
+
+  const sysResyncLean = buildSystemPrompt('resync', '1_to_8');
+  assert.match(sysResyncLean, /from rank 1 toward rank 8/i);
+  assert.match(sysResyncLean, /circular BASE/);
 
   const validJpegBase64 = Buffer.concat([
     Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]),
@@ -421,12 +448,33 @@ test('resync uses skeptical 2-pass audit with unpacked coordinates while calibra
       mode: 'resync',
       imageBase64: `data:image/jpeg;base64,${validJpegBase64}`,
       hasGridOverlay: true,
+      hasExpectedDiagram: true,
+      perspectiveLeanAxis: '1_to_8',
+      diagramLayout: 'ranks_1_to_8_files_h_to_a',
       expectedFen: sampleFen,
     },
-    'google/gemini-4-hydrogen'
+    'google/gemini-4-neon'
   );
   assert.equal(validReq.ok, true);
   if (validReq.ok) {
     assert.equal(validReq.value.hasGridOverlay, true);
+    assert.equal(validReq.value.hasExpectedDiagram, true);
+    assert.equal(validReq.value.perspectiveLeanAxis, '1_to_8');
+    assert.equal(validReq.value.diagramLayout, 'ranks_1_to_8_files_h_to_a');
+  }
+
+  const invalidHintReq = validateVisionRequest(
+    {
+      mode: 'resync',
+      imageBase64: `data:image/jpeg;base64,${validJpegBase64}`,
+      perspectiveLeanAxis: 'bogus_axis',
+      diagramLayout: 'bogus_layout',
+    },
+    'google/gemini-4-neon'
+  );
+  assert.equal(invalidHintReq.ok, true);
+  if (invalidHintReq.ok) {
+    assert.equal(invalidHintReq.value.perspectiveLeanAxis, undefined);
+    assert.equal(invalidHintReq.value.diagramLayout, undefined);
   }
 });

@@ -349,7 +349,11 @@ export function useControllerStore() {
     ) => Promise<void>) | null
   >(null);
   const runAiDisambiguateRef = useRef<
-    ((img: ImageData, obs: BoardObservation) => Promise<void>) | null
+    ((
+      img: ImageData,
+      obs: BoardObservation,
+      opts?: { trigger?: 'manual' | 'periodic'; triggerReason?: string }
+    ) => Promise<void>) | null
   >(null);
   const [boardSetupCheck, setBoardSetupCheckState] = useState<BoardSetupCheckState>(
     DEFAULT_BOARD_SETUP_CHECK

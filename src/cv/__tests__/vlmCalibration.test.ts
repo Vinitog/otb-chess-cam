@@ -2,14 +2,17 @@ import { describe, expect, it } from 'vitest';
 import {
   buildShadowLogEntry,
   checkVisionProxyHealth,
+  checkVlmPieceConservation,
   chooseVlmEscalationMode,
   compareVlmPlacementWithGame,
   computeBoardCropRect,
   computeBoardFingerprint,
+  computeDiagramGridLayout,
   computeFingerprintDiff,
   computeFrameFingerprint,
   computeMeanCornerShift,
   computeObservationSquareChangeScores,
+  computePerspectiveLeanAxis,
   computeUprightPanelRotationDeg,
   estimateUsageCostUsd,
   evaluateStartBoardSetup,
@@ -1321,6 +1324,277 @@ describe('VLM Calibration & Sync Client', () => {
     );
     expect(diff).toBeLessThan(0.015);
   });
+
+  it('computes perspectiveLeanAxis across all 5 axes and invalid inputs', () => {
+    // 1_to_8: bottom edge (a1..h1) wider than top edge (a8..h8) -> pieces lean toward rank 8
+    expect(
+      computePerspectiveLeanAxis(
+        [
+          [0.25, 0.15],
+          [0.75, 0.15],
+          [0.9, 0.85],
+          [0.1, 0.85],
+        ],
+        1000,
+        1000
+      )
+    ).toBe('1_to_8');
+
+    // 8_to_1: top rank 8 edge wider than bottom rank 1 edge -> pieces lean toward rank 1
+    expect(
+      computePerspectiveLeanAxis(
+        [
+          [0.1, 0.15],
+          [0.9, 0.15],
+          [0.75, 0.85],
+          [0.25, 0.85],
+        ],
+        1000,
+        1000
+      )
+    ).toBe('8_to_1');
+
+    // h_to_a: h-file edge longer than a-file edge
+    expect(
+      computePerspectiveLeanAxis(
+        [
+          [0.15, 0.25],
+          [0.85, 0.1],
+          [0.85, 0.9],
+          [0.15, 0.75],
+        ],
+        1000,
+        1000
+      )
+    ).toBe('h_to_a');
+
+    // a_to_h: a-file edge longer than h-file edge
+    expect(
+      computePerspectiveLeanAxis(
+        [
+          [0.15, 0.1],
+          [0.85, 0.25],
+          [0.85, 0.75],
+          [0.15, 0.9],
+        ],
+        1000,
+        1000
+      )
+    ).toBe('a_to_h');
+
+    // overhead: roughly symmetric opposite edges (< 1.12x ratio)
+    expect(
+      computePerspectiveLeanAxis(
+        [
+          [0.15, 0.15],
+          [0.85, 0.15],
+          [0.85, 0.85],
+          [0.15, 0.85],
+        ],
+        1000,
+        1000
+      )
+    ).toBe('overhead');
+
+    // Invalid corners or zero dimensions -> undefined
+    expect(computePerspectiveLeanAxis(null, 1000, 1000)).toBeUndefined();
+    expect(
+      computePerspectiveLeanAxis(
+        [
+          [0.1, 0.1],
+          [0.2, 0.2],
+          [0.3, 0.3],
+          [0.4, 0.4],
+        ],
+        1000,
+        1000
+      )
+    ).toBeUndefined();
+    expect(
+      computePerspectiveLeanAxis(
+        [
+          [0.1, 0.1],
+          [0.9, 0.1],
+          [0.9, 0.9],
+          [0.1, 0.9],
+        ],
+        0,
+        1000
+      )
+    ).toBeUndefined();
+  });
+
+  it('computes orientation-matched 2D DiagramGridLayout across all 4 rotated board orientations', () => {
+    // 1. White at bottom (upright 0 deg)
+    const whiteBottom = computeDiagramGridLayout(
+      [
+        [0.1, 0.1],
+        [0.9, 0.1],
+        [0.9, 0.9],
+        [0.1, 0.9],
+      ],
+      1000,
+      1000
+    );
+    expect(whiteBottom.layoutKey).toBe('ranks_8_to_1_files_a_to_h');
+    expect(whiteBottom.squareAt(0, 0)).toBe('a8');
+    expect(whiteBottom.squareAt(7, 7)).toBe('h1');
+    expect(whiteBottom.isDarkSquare(0, 0)).toBe(false); // a8 light
+    expect(whiteBottom.isDarkSquare(7, 0)).toBe(true); // a1 dark
+    expect(whiteBottom.isDarkSquare(7, 7)).toBe(false); // h1 light
+    expect(whiteBottom.isDarkSquare(0, 7)).toBe(true); // h8 dark
+
+    // 2. Black at bottom (180 deg clockwise)
+    const blackBottom = computeDiagramGridLayout(
+      [
+        [0.9, 0.9],
+        [0.1, 0.9],
+        [0.1, 0.1],
+        [0.9, 0.1],
+      ],
+      1000,
+      1000
+    );
+    expect(blackBottom.layoutKey).toBe('ranks_1_to_8_files_h_to_a');
+    expect(blackBottom.squareAt(0, 0)).toBe('h1');
+    expect(blackBottom.squareAt(7, 7)).toBe('a8');
+    expect(blackBottom.isDarkSquare(0, 0)).toBe(false); // h1 light
+    expect(blackBottom.isDarkSquare(7, 7)).toBe(false); // a8 light
+    expect(blackBottom.isDarkSquare(0, 7)).toBe(true); // a1 dark
+
+    // 3. White on left (rotated 90 deg on wide landscape frame: a8 top-right, h8 bottom-right, h1 bottom-left, a1 top-left)
+    const whiteLeft = computeDiagramGridLayout(
+      [
+        [0.85, 0.1],
+        [0.85, 0.9],
+        [0.15, 0.9],
+        [0.15, 0.1],
+      ],
+      1000,
+      600
+    );
+    expect(whiteLeft.layoutKey).toBe('files_a_to_h_ranks_1_to_8');
+    expect(whiteLeft.squareAt(0, 0)).toBe('a1');
+    expect(whiteLeft.squareAt(7, 7)).toBe('h8');
+    expect(whiteLeft.isDarkSquare(0, 0)).toBe(true); // a1 dark
+    expect(whiteLeft.isDarkSquare(7, 0)).toBe(false); // h1 light
+
+    // 4. White on right (rotated 270 deg on wide landscape frame: a8 bottom-left, h8 top-left, h1 top-right, a1 bottom-right)
+    const whiteRight = computeDiagramGridLayout(
+      [
+        [0.15, 0.9],
+        [0.15, 0.1],
+        [0.85, 0.1],
+        [0.85, 0.9],
+      ],
+      1000,
+      600
+    );
+    expect(whiteRight.layoutKey).toBe('files_h_to_a_ranks_8_to_1');
+    expect(whiteRight.squareAt(0, 0)).toBe('h8');
+    expect(whiteRight.squareAt(7, 7)).toBe('a1');
+    expect(whiteRight.isDarkSquare(0, 0)).toBe(true); // h8 dark
+    expect(whiteRight.isDarkSquare(7, 0)).toBe(false); // a8 light
+  });
+
+  it('enforces physical piece conservation and catches phantom double-counts like Qh6 + extra pe7', () => {
+    const expFen = 'r2q1rk1/pp1pbppp/2p2n2/8/3P4/3B1N2/PPPQ1PPP/R4RK1 w - - 0 12';
+    // Regression (abb31639): White played Qh6 (Qd2->h6), and VLM double-counted leaning Be7 on d7 + phantom pe7
+    const phantomExtraPawn = 'r2qb1k1/pp1ppppp/2p2n1Q/8/3P4/3B1N2/PPP2PPP/R4RK1';
+    expect(checkVlmPieceConservation(expFen, phantomExtraPawn)).toEqual(
+      expect.objectContaining({
+        valid: false,
+      })
+    );
+
+    const cmp = compareVlmPlacementWithGame(phantomExtraPawn, expFen);
+    expect(cmp.kind).toBe('mismatch');
+    expect(cmp.conservationViolation).toBeTruthy();
+
+    // Valid legal capture (fewer pieces) -> valid conservation
+    const validCapturePlacement = 'r2q1rk1/pp1pbppp/2p2B2/8/3P4/5N2/PPPQ1PPP/R4RK1';
+    expect(checkVlmPieceConservation(expFen, validCapturePlacement)).toEqual({
+      valid: true,
+      reason: null,
+    });
+
+    // Valid pawn promotion (-1 wP, +1 wQ) -> valid conservation
+    const beforePromo = '4k3/P7/8/8/8/8/8/4K3 w - - 0 1';
+    const afterPromo = 'Q3k3/8/8/8/8/8/8/4K3';
+    expect(checkVlmPieceConservation(beforePromo, afterPromo)).toEqual({
+      valid: true,
+      reason: null,
+    });
+
+    // Impossible extra queen without pawn drop -> invalid conservation
+    const extraQueenNoDrop = 'Q3k3/P7/8/8/8/8/8/4K3';
+    expect(checkVlmPieceConservation(beforePromo, extraQueenNoDrop).valid).toBe(false);
+
+    // Missing or duplicate king -> invalid conservation
+    const missingKing = '4k3/P7/8/8/8/8/8/8';
+    expect(checkVlmPieceConservation(beforePromo, missingKing).valid).toBe(false);
+  });
+
+  it('tracks severeMismatchCount and severeDiscrepancies in verifyBoardSetupLocally', () => {
+    // Clean starting board -> 0 severe mismatches
+    const startProbs = fenToSyntheticProbs(STARTING_FEN, 0.02);
+    const cleanRes = verifyBoardSetupLocally(startProbs, STARTING_FEN);
+    expect(cleanRes.passed).toBe(true);
+    expect(cleanRes.severeMismatchCount).toBe(0);
+    expect(cleanRes.severeDiscrepancies).toEqual([]);
+
+    // Unreset board differing sharply on 6+ squares -> severeMismatchCount >= 6
+    const midGameFen = 'r2q1rk1/pp1n1ppp/2pNpn2/6B1/3P4/3Q1N2/PPP2PPP/R4RK1 b - - 0 12';
+    const unresetRes = verifyBoardSetupLocally(fenToSyntheticProbs(midGameFen, 0.02), STARTING_FEN);
+    expect(unresetRes.passed).toBe(false);
+    expect(unresetRes.severeMismatchCount).toBeGreaterThanOrEqual(6);
+    expect(unresetRes.severeDiscrepancies.length).toBe(unresetRes.severeMismatchCount);
+
+    // Mild low-confidence square (expectedProb = 0.40, topProb = 0.55) is flagged but NOT counted as severe
+    const mildProbs = fenToSyntheticProbs(STARTING_FEN, 0.02);
+    const e2Idx = squareToIndex('e2');
+    const e2Row = new Array<number>(13).fill(0.005);
+    e2Row[1] = 0.4; // expected wP still high enough not to be < 0.15
+    e2Row[0] = 0.55; // top Empty below 0.72 threshold
+    mildProbs[e2Idx] = e2Row;
+    const mildRes = verifyBoardSetupLocally(mildProbs, STARTING_FEN);
+    expect(mildRes.passed).toBe(false);
+    expect(mildRes.flaggedSquares).toContain('e2');
+    expect(mildRes.severeMismatchCount).toBe(0);
+    expect(mildRes.severeDiscrepancies).toEqual([]);
+  });
+
+  it('uses rotated pixel space in computeDiagramGridLayout on 16:9 angled frames and marks impossible reads unreadable in evaluateStartBoardSetup', () => {
+    // On a 1280x720 16:9 frame, a 38 deg rotated square has a->h pixel delta [315.2, 246.3]
+    // (horizontal dominates in pixels, even though normalized y delta 246/720 > x delta 315/1280).
+    const cx = 640;
+    const cy = 360;
+    const half = 200;
+    const rad = (38 * Math.PI) / 180;
+    const c = Math.cos(rad);
+    const s = Math.sin(rad);
+    const rotPt = (dx: number, dy: number): [number, number] => [
+      (cx + dx * c - dy * s) / 1280,
+      (cy + dx * s + dy * c) / 720,
+    ];
+    const angled16x9: BoardCorners = [
+      rotPt(-half, -half), // a8
+      rotPt(half, -half), // h8
+      rotPt(half, half), // h1
+      rotPt(-half, half), // a1
+    ];
+    const layout16x9 = computeDiagramGridLayout(angled16x9, 1280, 720);
+    expect(layout16x9.layoutKey).toBe('ranks_8_to_1_files_a_to_h');
+
+    // Impossible extra white rook on e4 -> evaluateStartBoardSetup returns unreadable instead of blocking setup
+    const impossibleStart = 'rnbqkbnr/pppppppp/8/8/4R3/8/PPPPPPPP/RNBQKBNR';
+    const setupEval = evaluateStartBoardSetup(impossibleStart, STARTING_FEN, null, {
+      allowAlreadyMoved: false,
+    });
+    expect(setupEval.status).toBe('unreadable');
+    expect(setupEval.conservationViolation).toBeTruthy();
+  });
 });
+
 
 

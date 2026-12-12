@@ -25,11 +25,14 @@ import { setLogGameId } from '../platform/logContext.ts';
 import { buildGameSummaryData } from './controller/gameSummary.ts';
 import {
   ClassicalDiffEngine,
+  DEFAULT_SHADOW_VLM_MODEL,
+  DEFAULT_VLM_MODEL,
   HybridVisionEngine,
   NeuralWasmEngine,
   SimulatedCameraEngine,
   analyzeBoardLighting,
   checkVisionProxyHealth,
+  chooseVlmEscalationMode,
   clearNeuralModelCache,
   computeBoardFingerprint,
   computeFingerprintDiff,
@@ -1301,7 +1304,14 @@ export function useOtbGameController(): OtbGameController {
   // AI Vision Proxy (Firebase Cloud Function -> OpenRouter VLM)
   const updateAiVisionSettings = useCallback((patch: Partial<AiVisionSettings>) => {
     setAiVisionSettings((prev) => {
-      const next: AiVisionSettings = { ...prev, ...patch };
+      const next: AiVisionSettings = {
+        ...prev,
+        ...patch,
+        model: DEFAULT_VLM_MODEL,
+        shadowModel: DEFAULT_SHADOW_VLM_MODEL,
+        shadowCompareEnabled: false,
+        periodicIntervalSec: 0,
+      };
       aiVisionSettingsRef.current = next;
       try {
         window.localStorage?.setItem(AI_VISION_SETTINGS_STORAGE_KEY, JSON.stringify(next));
@@ -1362,9 +1372,49 @@ export function useOtbGameController(): OtbGameController {
 
   const aiResyncBoard = useCallback(
     async (opts?: { alsoRecalibrate?: boolean }) => {
-      await runAiVisionTask(opts?.alsoRecalibrate ? 'calibrate_and_sync' : 'resync', 'manual');
+      if (aiVisionBusyRef.current) return;
+
+      if (opts?.alsoRecalibrate) {
+        await runAiVisionTask('calibrate_and_sync', 'manual');
+        return;
+      }
+
+      const img = captureCurrentFrameImageData();
+      const snap = stateMachineRef.current?.getSnapshot();
+      const obs = lastObservationRef.current;
+      const obsFresh = Boolean(obs) && Date.now() - obs!.timestamp < 2000;
+      const isMidGame =
+        Boolean(snap) &&
+        snap!.phase !== 'IDLE' &&
+        snap!.phase !== 'GAME_OVER' &&
+        snap!.phase !== 'TIME_SCRAMBLE' &&
+        snap!.phase !== 'PENDING_SEND';
+      const hasCalibrated =
+        isBoardCalibratedRef.current && isConvexQuad(cornersRef.current, 0.01);
+      const beforeMatchesCurrent =
+        Boolean(referenceFrameImageDataRef.current) &&
+        referenceFrameFenRef.current === snap?.currentFen;
+
+      if (
+        img &&
+        obs &&
+        obsFresh &&
+        !obs.isHandPresent &&
+        isMidGame &&
+        hasCalibrated &&
+        beforeMatchesCurrent &&
+        chooseVlmEscalationMode(obs, snap!.currentFen) === 'disambiguate'
+      ) {
+        await runAiDisambiguateImpl(ctx, img, obs, {
+          trigger: 'manual',
+          triggerReason: 'manual_rescan_disambiguate',
+        });
+        return;
+      }
+
+      await runAiVisionTask('resync', 'manual', { overrideFrame: img });
     },
-    [runAiVisionTask]
+    [captureCurrentFrameImageData, ctx, runAiVisionTask]
   );
 
   // Pre-game (IDLE) and game-start board setup verification:
@@ -1433,10 +1483,14 @@ export function useOtbGameController(): OtbGameController {
     }
   }, [captureCurrentFrameImageData, setBoardSetupCheck, setPendingStartGameConfig]);
 
-  // Event-driven Hydrogen disambiguation when local CV is stuck/uncertain:
+  // Event-driven Cloud Vision disambiguation when local CV is stuck/uncertain:
   // sends tightly cropped BEFORE|AFTER board composite + exact legal move list (~2-4s).
   const runAiDisambiguate = useCallback(
-    (frameImg: ImageData, obs: BoardObservation) => runAiDisambiguateImpl(ctx, frameImg, obs),
+    (
+      frameImg: ImageData,
+      obs: BoardObservation,
+      opts?: { trigger?: 'manual' | 'periodic'; triggerReason?: string }
+    ) => runAiDisambiguateImpl(ctx, frameImg, obs, opts),
     [ctx]
   );
 

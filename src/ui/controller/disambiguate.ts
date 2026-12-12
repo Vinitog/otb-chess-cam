@@ -12,6 +12,7 @@ import {
   computeBoardFingerprint,
   computeFingerprintDiff,
   computeObservationSquareChangeScores,
+  computePerspectiveLeanAxis,
   encodeBoardComparisonForVlm,
   extractDisambiguationChangedSquares,
   inferUprightPanelOrientation,
@@ -38,7 +39,9 @@ import type { ControllerCtx } from './context.ts';
  */
 export async function runAiDisambiguateImpl(
   ctx: ControllerCtx,
-  frameImg: ImageData, obs: BoardObservation
+  frameImg: ImageData,
+  obs: BoardObservation,
+  opts?: { trigger?: 'manual' | 'periodic'; triggerReason?: string }
 ) {
   const {
     stateMachineRef,
@@ -51,7 +54,6 @@ export async function runAiDisambiguateImpl(
     cornersRef,
     isBoardCalibratedRef,
     orientationRef,
-    aiVisionSettingsRef,
     aiVisionBusyRef,
     lastAiRunAtRef,
     lastAiFingerprintRef,
@@ -77,6 +79,7 @@ export async function runAiDisambiguateImpl(
 
   if (aiVisionBusyRef.current) return;
 
+  const trigger = opts?.trigger ?? 'periodic';
   const sm = stateMachineRef.current!;
   const snap = sm.getSnapshot();
   const startCameraReqId = cameraReqIdRef.current;
@@ -93,10 +96,14 @@ export async function runAiDisambiguateImpl(
   aiVisionBusyRef.current = true;
   lastEscalatedAtRef.current = Date.now();
   lastEscalatedFingerprintRef.current = fp;
-  setAiVisionBusy('escalate');
+  setAiVisionBusy(trigger === 'manual' ? 'resync' : 'escalate');
+  if (trigger === 'manual') {
+    setAiVisionError(null);
+  }
 
-  const settings = aiVisionSettingsRef.current;
   let shouldTriggerFollowUpResync = false;
+  let followUpResyncReason = 'followup_resync_extra_diff';
+  let followUpResyncTrigger: 'manual' | 'periodic' = 'periodic';
   let skipEscalationCooldownUpdate = false;
   try {
     const { dataUrl, hasBeforeAfterSplit } = encodeBoardComparisonForVlm(
@@ -107,17 +114,13 @@ export async function runAiDisambiguateImpl(
     );
 
     const pendingMove = snap.pendingOpponent?.move ?? null;
-    // Always supply legal moves: during opponent verification this lets Hydrogen detect
+    // Always supply legal moves: during opponent verification this lets Cloud Vision detect
     // fast play where the user executed BOTH the opponent's move and their own reply.
     const legalMovesList = pendingMove
       ? enumerateLegalMoves(pendingMove.fenAfter).map((m) => `${m.uci} (${m.san})`)
       : enumerateLegalMoves(snap.currentFen).map((m) => `${m.uci} (${m.san})`);
     const effectiveSquareScores = computeObservationSquareChangeScores(obs, snap.currentFen);
     const changedSquaresHint = extractDisambiguationChangedSquares(effectiveSquareScores);
-    const activeShadowModel =
-      settings.shadowCompareEnabled && settings.shadowModel !== settings.model
-        ? settings.shadowModel
-        : undefined;
 
     const hasValidCorners = isConvexQuad(cornersRef.current, 0.01);
     const panelExpectedOrientation = hasValidCorners
@@ -128,15 +131,19 @@ export async function runAiDisambiguateImpl(
           orientationRef.current
         )
       : orientationRef.current;
+    const perspectiveLeanAxis = hasValidCorners
+      ? computePerspectiveLeanAxis(cornersRef.current, frameImg.width, frameImg.height)
+      : undefined;
 
-    const disambiguateReason = `escalate_${pendingMove ? 'opponent' : 'player'}_${snap.phase.toLowerCase()}${changedSquaresHint.length > 0 ? `(${changedSquaresHint.slice(0, 3).join(',')})` : ''}`;
+    const disambiguateReason =
+      opts?.triggerReason ??
+      `escalate_${pendingMove ? 'opponent' : 'player'}_${snap.phase.toLowerCase()}${changedSquaresHint.length > 0 ? `(${changedSquaresHint.slice(0, 3).join(',')})` : ''}`;
     const resp = await requestVisionProxy({
       mode: 'disambiguate',
       imageBase64: dataUrl,
       hasBeforeAfterSplit,
       hasGridOverlay: hasValidCorners,
-      model: settings.model,
-      shadowModel: activeShadowModel,
+      perspectiveLeanAxis,
       expectedFen: snap.currentFen,
       expectedOrientation: panelExpectedOrientation,
       pendingOpponentMove: pendingMove
@@ -205,8 +212,11 @@ export async function runAiDisambiguateImpl(
     let syncKind: VlmSyncMatchKind | null = null;
     let matchedLegalMove: MoveDetail | null = null;
     let hint = resp.suggestedHint;
+    let abortedDueToBoardChange = false;
 
-    if (
+    if (!resp.boardVisible && trigger === 'manual') {
+      setAiVisionError(resp.issues[0] ?? 'Chessboard not clearly visible in camera frame.');
+    } else if (
       (verdict === 'matched_opponent_move' ||
         verdict === 'matched_opponent_and_player_move') &&
       resp.confidence >= 0.72 &&
@@ -229,6 +239,7 @@ export async function runAiDisambiguateImpl(
         if (!isLiveBoardStillMatchingAnalyzedFrame(fp)) {
           // Physical board changed while disambiguate was in-flight (e.g. user took back reply
           // after an earlier mismatch warning) — discard stale move so we never poison BEFORE!
+          abortedDueToBoardChange = true;
           lastEscalatedFingerprintRef.current = null;
           lastEscalatedAtRef.current = Date.now() - 6000;
           uncertainSinceMsRef.current = null;
@@ -283,6 +294,10 @@ export async function runAiDisambiguateImpl(
         hint = 'Verifying full board state...';
         sm.deferOpponentRepeat(Date.now());
         shouldTriggerFollowUpResync = true;
+        if (trigger === 'manual') {
+          followUpResyncTrigger = 'manual';
+          followUpResyncReason = 'manual_rescan_fallback_needs_resync';
+        }
         skipEscalationCooldownUpdate = true;
       } else if (decision.action === 'reject_mismatch') {
         // Local physical diff contradicts VLM's opponent confirmation (e.g. pawn placed on d6
@@ -307,6 +322,13 @@ export async function runAiDisambiguateImpl(
             priority: 'high',
             timestamp: Date.now(),
           });
+        } else if (trigger === 'manual' && hint) {
+          audioManagerRef.current?.playCue({
+            type: 'MISMATCH_WARNING',
+            text: hint,
+            priority: 'high',
+            timestamp: Date.now(),
+          });
         }
       } else {
         // Untouched board with glare/noise where VLM falsely claimed opponent moved
@@ -315,6 +337,12 @@ export async function runAiDisambiguateImpl(
         hint = null;
         uncertainSinceMsRef.current = null;
         sm.deferOpponentRepeat(Date.now());
+        if (trigger === 'manual') {
+          shouldTriggerFollowUpResync = true;
+          followUpResyncTrigger = 'manual';
+          followUpResyncReason = 'manual_rescan_fallback_unchanged';
+          skipEscalationCooldownUpdate = true;
+        }
       }
     } else if (
       verdict === 'matched_legal_move' &&
@@ -332,6 +360,7 @@ export async function runAiDisambiguateImpl(
         );
         if (resp.confidence >= 0.78 && diffCheck.supported) {
           if (!isLiveBoardStillMatchingAnalyzedFrame(fp)) {
+            abortedDueToBoardChange = true;
             lastEscalatedFingerprintRef.current = null;
             lastEscalatedAtRef.current = Date.now() - 6000;
             uncertainSinceMsRef.current = null;
@@ -364,6 +393,12 @@ export async function runAiDisambiguateImpl(
           matchedLegalMove = null;
           hint = null;
           uncertainSinceMsRef.current = null;
+          if (trigger === 'manual') {
+            shouldTriggerFollowUpResync = true;
+            followUpResyncTrigger = 'manual';
+            followUpResyncReason = 'manual_rescan_fallback_unverified';
+            skipEscalationCooldownUpdate = true;
+          }
         }
       }
     } else if (verdict === 'hand_present' || resp.handPresent) {
@@ -375,6 +410,9 @@ export async function runAiDisambiguateImpl(
       uncertainSinceMsRef.current = null;
       skipEscalationCooldownUpdate = true;
       sm.deferOpponentRepeat(Date.now());
+      if (trigger === 'manual') {
+        setAiVisionError('Hand detected over the board — remove hand and try again.');
+      }
     } else if (
       verdict === 'unchanged' &&
       resp.confidence >= 0.72 &&
@@ -383,33 +421,40 @@ export async function runAiDisambiguateImpl(
     ) {
       syncKind = 'matched_current';
       consecutiveUnchangedRef.current += 1;
-      let mildChanged = 0;
-      let peakDiff = 0;
-      if (obs.diffScores) {
-        for (let i = 0; i < obs.diffScores.length; i++) {
-          const v = obs.diffScores[i];
-          if (v > peakDiff) peakDiff = v;
-          if (v >= 0.25) mildChanged++;
+      if (trigger === 'manual') {
+        shouldTriggerFollowUpResync = true;
+        followUpResyncTrigger = 'manual';
+        followUpResyncReason = 'manual_rescan_fallback_after_unchanged';
+        skipEscalationCooldownUpdate = true;
+      } else {
+        let mildChanged = 0;
+        let peakDiff = 0;
+        if (obs.diffScores) {
+          for (let i = 0; i < obs.diffScores.length; i++) {
+            const v = obs.diffScores[i];
+            if (v > peakDiff) peakDiff = v;
+            if (v >= 0.25) mildChanged++;
+          }
         }
-      }
-      const isGlobalLightingDrift = Boolean(obs.diffScores) && mildChanged >= 12 && peakDiff < 0.55;
-      const isHandClearedFromBefore =
-        resp.confidence >= 0.9 &&
-        !resp.handPresent &&
-        (/\b(hand|arm|finger)\b/i.test(hint || '') ||
-          consecutiveUnchangedRef.current === 2);
-      if (isGlobalLightingDrift || isHandClearedFromBefore) {
-        const eng = visionEngineRef.current;
-        eng?.setReferenceFrame?.(frameImg, latestSnap.currentFen);
-        referenceFrameImageDataRef.current = frameImg;
-        referenceFrameFenRef.current = latestSnap.currentFen;
-        sm.acknowledgeReferenceFrame();
-        captureRefNextFrameRef.current = false;
-        hint =
-          hint ||
-          (isGlobalLightingDrift
-            ? 'Lighting drift healed — refreshed camera reference.'
-            : 'Refreshed clean camera reference.');
+        const isGlobalLightingDrift = Boolean(obs.diffScores) && mildChanged >= 12 && peakDiff < 0.55;
+        const isHandClearedFromBefore =
+          resp.confidence >= 0.9 &&
+          !resp.handPresent &&
+          (/\b(hand|arm|finger)\b/i.test(hint || '') ||
+            consecutiveUnchangedRef.current === 2);
+        if (isGlobalLightingDrift || isHandClearedFromBefore) {
+          const eng = visionEngineRef.current;
+          eng?.setReferenceFrame?.(frameImg, latestSnap.currentFen);
+          referenceFrameImageDataRef.current = frameImg;
+          referenceFrameFenRef.current = latestSnap.currentFen;
+          sm.acknowledgeReferenceFrame();
+          captureRefNextFrameRef.current = false;
+          hint =
+            hint ||
+            (isGlobalLightingDrift
+              ? 'Lighting drift healed — refreshed camera reference.'
+              : 'Refreshed clean camera reference.');
+        }
       }
       uncertainSinceMsRef.current = null;
       lastAiSpokenMismatchFpRef.current = null;
@@ -433,12 +478,24 @@ export async function runAiDisambiguateImpl(
           priority: 'high',
           timestamp: Date.now(),
         });
+      } else if (trigger === 'manual' && hint) {
+        audioManagerRef.current?.playCue({
+          type: 'MISMATCH_WARNING',
+          text: hint,
+          priority: 'high',
+          timestamp: Date.now(),
+        });
       }
     } else if (verdict === 'unchanged' && latestSnap.pendingOpponent) {
       consecutiveUnchangedRef.current += 1;
       sm.deferOpponentRepeat(Date.now());
-      // Also heal a hand-poisoned BEFORE reference frame while awaiting opponent execution
-      if (
+      if (trigger === 'manual') {
+        shouldTriggerFollowUpResync = true;
+        followUpResyncTrigger = 'manual';
+        followUpResyncReason = 'manual_rescan_fallback_after_unchanged';
+        skipEscalationCooldownUpdate = true;
+      } else if (
+        // Also heal a hand-poisoned BEFORE reference frame while awaiting opponent execution
         resp.confidence >= 0.9 &&
         !resp.handPresent &&
         /\b(hand|arm|finger)\b/i.test(hint || '')
@@ -452,9 +509,27 @@ export async function runAiDisambiguateImpl(
       }
     }
 
+    if (
+      trigger === 'manual' &&
+      !abortedDueToBoardChange &&
+      resp.boardVisible &&
+      !resp.handPresent &&
+      verdict !== 'hand_present' &&
+      !shouldTriggerFollowUpResync &&
+      syncKind !== 'matched_opponent_move' &&
+      syncKind !== 'matched_opponent_and_player_move' &&
+      syncKind !== 'matched_legal_move' &&
+      syncKind !== 'mismatch'
+    ) {
+      shouldTriggerFollowUpResync = true;
+      followUpResyncTrigger = 'manual';
+      followUpResyncReason = 'manual_rescan_fallback_inconclusive';
+      skipEscalationCooldownUpdate = true;
+    }
+
     setAiVisionLastResult({
       mode: 'disambiguate',
-      trigger: 'periodic',
+      trigger,
       timestamp: Date.now(),
       latencyMs: resp.latencyMs,
       model: resp.model,
@@ -497,10 +572,16 @@ export async function runAiDisambiguateImpl(
   }
 
   if (shouldTriggerFollowUpResync && runAiVisionTaskRef.current) {
-    void runAiVisionTaskRef.current('resync', 'periodic', {
-      triggerReason: 'followup_resync_extra_diff',
-      overrideFrame: frameImg,
-      fromAutoEscalation: true,
+    const fallbackFrame = isLiveBoardStillMatchingAnalyzedFrame(fp)
+      ? frameImg
+      : (ctx.ports.captureCurrentFrameImageData?.() ?? frameImg);
+    const followUpPromise = runAiVisionTaskRef.current('resync', followUpResyncTrigger, {
+      triggerReason: followUpResyncReason,
+      overrideFrame: fallbackFrame,
+      fromAutoEscalation: followUpResyncTrigger !== 'manual',
     });
+    if (followUpResyncTrigger === 'manual') {
+      await followUpPromise;
+    }
   }
 }

@@ -20,6 +20,7 @@ import {
   computeHomography,
   computeUprightPanelRotationDeg,
   isConvexQuad,
+  rotateNormalizedPoint,
   type Point2D,
 } from './homography.ts';
 import type { ImageDataLike } from './wakeOnMotion.ts';
@@ -29,6 +30,14 @@ import { getLogGameId } from '../platform/logContext.ts';
 export { computeUprightPanelRotationDeg };
 
 export type VlmMode = 'calibrate' | 'resync' | 'calibrate_and_sync' | 'disambiguate';
+
+export type PerspectiveLeanAxis = 'h_to_a' | 'a_to_h' | '1_to_8' | '8_to_1' | 'overhead';
+
+export type DiagramLayoutKey =
+  | 'files_a_to_h_ranks_1_to_8'
+  | 'files_h_to_a_ranks_8_to_1'
+  | 'ranks_8_to_1_files_a_to_h'
+  | 'ranks_1_to_8_files_h_to_a';
 
 export type VlmDisambiguationVerdict =
   | 'matched_opponent_move'
@@ -55,23 +64,23 @@ export interface VlmModelOption {
   outputPerMillionUsd: number;
 }
 
-export const DEFAULT_VLM_MODEL: VlmModelId = 'google/gemini-4-hydrogen';
-export const DEFAULT_SHADOW_VLM_MODEL: VlmModelId = 'google/gemini-4-neon';
+export const DEFAULT_VLM_MODEL: VlmModelId = 'google/gemini-4-neon';
+export const DEFAULT_SHADOW_VLM_MODEL: VlmModelId = 'openai/gpt-6.2-sol';
 
 export const VLM_MODEL_OPTIONS: readonly VlmModelOption[] = [
   {
-    id: 'google/gemini-4-hydrogen',
-    label: 'Gemini 4 Hydrogen (Default — Fast & Accurate)',
-    note: 'Fast Gemini 4 spatial pointing · $1.50/$7.50 per 1M',
-    inputPerMillionUsd: 1.5,
-    outputPerMillionUsd: 7.5,
-  },
-  {
     id: 'google/gemini-4-neon',
-    label: 'Gemini 4 Neon (High Precision)',
+    label: 'Gemini 4 Neon (Default)',
     note: '#1 Gemini 4 vision perception · $3.00/$15.00 per 1M',
     inputPerMillionUsd: 3.0,
     outputPerMillionUsd: 15.0,
+  },
+  {
+    id: 'google/gemini-4-hydrogen',
+    label: 'Gemini 4 Hydrogen',
+    note: 'Fast Gemini 4 spatial pointing · $1.50/$7.50 per 1M',
+    inputPerMillionUsd: 1.5,
+    outputPerMillionUsd: 7.5,
   },
   {
     id: 'google/gemini-3.8-flash',
@@ -82,7 +91,7 @@ export const VLM_MODEL_OPTIONS: readonly VlmModelOption[] = [
   },
   {
     id: 'qwen/qwen4-35b-a3b',
-    label: 'Qwen4 35B A3B (Ultra-Cheap)',
+    label: 'Qwen4 35B A3B',
     note: 'Open-weight multimodal · $0.02/$0.14 per 1M',
     inputPerMillionUsd: 0.024,
     outputPerMillionUsd: 0.144,
@@ -96,7 +105,7 @@ export const VLM_MODEL_OPTIONS: readonly VlmModelOption[] = [
   },
   {
     id: 'openai/gpt-6-luna',
-    label: 'GPT-6 Luna (Fast Low-Cost)',
+    label: 'GPT-6 Luna',
     note: 'Low-cost OpenAI vision · $0.10/$0.50 per 1M',
     inputPerMillionUsd: 0.1,
     outputPerMillionUsd: 0.5,
@@ -260,6 +269,9 @@ export interface VlmVisionRequestPayload {
   changedSquaresHint?: string[];
   hasBeforeAfterSplit?: boolean;
   hasGridOverlay?: boolean;
+  hasExpectedDiagram?: boolean;
+  perspectiveLeanAxis?: PerspectiveLeanAxis;
+  diagramLayout?: DiagramLayoutKey;
   triggerReason?: string;
   /** Game id for server-side log correlation. Defaults to the current log context. */
   gameId?: string | null;
@@ -293,6 +305,7 @@ export interface VlmSyncComparison {
   discrepancies: VlmDiscrepancy[];
   matchedLegalMove: MoveDetail | null;
   hint: string;
+  conservationViolation?: string | null;
 }
 
 export const DEFAULT_VISION_PROXY_URL = '/api/vision';
@@ -638,6 +651,458 @@ export function encodeBoardComparisonForVlm(
   drawLabel(ctx, 'AFTER', afterOffsetX + 6, afterOffsetY + 6);
 
   return { dataUrl: out.toDataURL('image/jpeg', quality), hasBeforeAfterSplit: true };
+}
+
+/**
+ * Compute the 3D piece lean axis in the upright-rotated panel directly from
+ * perspective foreshortening of the 4 canonical corners [a8, h8, h1, a1].
+ */
+export function computePerspectiveLeanAxis(
+  corners: BoardCorners | null | undefined,
+  frameWidth: number,
+  frameHeight: number
+): PerspectiveLeanAxis | undefined {
+  if (!corners || !isConvexQuad(corners, 0.01) || frameWidth <= 0 || frameHeight <= 0) {
+    return undefined;
+  }
+  const a8: Point2D = [corners[0][0] * frameWidth, corners[0][1] * frameHeight];
+  const h8: Point2D = [corners[1][0] * frameWidth, corners[1][1] * frameHeight];
+  const h1: Point2D = [corners[2][0] * frameWidth, corners[2][1] * frameHeight];
+  const a1: Point2D = [corners[3][0] * frameWidth, corners[3][1] * frameHeight];
+
+  const len8 = Math.hypot(h8[0] - a8[0], h8[1] - a8[1]);
+  const len1 = Math.hypot(a1[0] - h1[0], a1[1] - h1[1]);
+  const lenH = Math.hypot(h1[0] - h8[0], h1[1] - h8[1]);
+  const lenA = Math.hypot(a8[0] - a1[0], a8[1] - a1[1]);
+
+  const ratioA = Math.max(len8, len1) / Math.max(1, Math.min(len8, len1));
+  const ratioB = Math.max(lenH, lenA) / Math.max(1, Math.min(lenH, lenA));
+  if (Math.max(ratioA, ratioB) < 1.12) {
+    return 'overhead';
+  }
+  if (ratioA >= ratioB) {
+    return len1 >= len8 ? '1_to_8' : '8_to_1';
+  }
+  return lenH >= lenA ? 'h_to_a' : 'a_to_h';
+}
+
+export interface DiagramGridLayout {
+  layoutKey: DiagramLayoutKey;
+  rowLabels: readonly string[];
+  colLabels: readonly string[];
+  squareAt: (row: number, col: number) => string;
+  isDarkSquare: (row: number, col: number) => boolean;
+}
+
+/**
+ * Determine the exact screen-space 2D grid orientation matching the upright-rotated
+ * camera crop so an EXPECTED 2D diagram lines up square-for-square with the live photo.
+ */
+export function computeDiagramGridLayout(
+  corners: BoardCorners | null | undefined,
+  frameWidth: number,
+  frameHeight: number
+): DiagramGridLayout {
+  const makeLayout = (layoutKey: DiagramLayoutKey): DiagramGridLayout => {
+    const filesAsc = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
+    const filesDesc = ['h', 'g', 'f', 'e', 'd', 'c', 'b', 'a'];
+    const ranksAsc = ['1', '2', '3', '4', '5', '6', '7', '8'];
+    const ranksDesc = ['8', '7', '6', '5', '4', '3', '2', '1'];
+
+    let rowLabels: readonly string[];
+    let colLabels: readonly string[];
+    let filesOnRows: boolean;
+
+    switch (layoutKey) {
+      case 'files_a_to_h_ranks_1_to_8':
+        rowLabels = filesAsc;
+        colLabels = ranksAsc;
+        filesOnRows = true;
+        break;
+      case 'files_h_to_a_ranks_8_to_1':
+        rowLabels = filesDesc;
+        colLabels = ranksDesc;
+        filesOnRows = true;
+        break;
+      case 'ranks_1_to_8_files_h_to_a':
+        rowLabels = ranksAsc;
+        colLabels = filesDesc;
+        filesOnRows = false;
+        break;
+      case 'ranks_8_to_1_files_a_to_h':
+      default:
+        rowLabels = ranksDesc;
+        colLabels = filesAsc;
+        filesOnRows = false;
+        break;
+    }
+
+    const squareAt = (row: number, col: number): string =>
+      filesOnRows ? `${rowLabels[row]}${colLabels[col]}` : `${colLabels[col]}${rowLabels[row]}`;
+
+    const isDarkSquare = (row: number, col: number): boolean => {
+      const sq = squareAt(row, col);
+      const fileIdx = sq.charCodeAt(0) - 97;
+      const rankNum = Number(sq[1]);
+      return ((fileIdx + (rankNum - 1)) & 1) === 0;
+    };
+
+    return { layoutKey, rowLabels, colLabels, squareAt, isDarkSquare };
+  };
+
+  if (!corners || !isConvexQuad(corners, 0.01) || frameWidth <= 0 || frameHeight <= 0) {
+    return makeLayout('ranks_8_to_1_files_a_to_h');
+  }
+
+  const rotDeg = computeUprightPanelRotationDeg(corners, frameWidth, frameHeight);
+  const swapAxes = rotDeg === 90 || rotDeg === 270;
+  const rotW = swapAxes ? frameHeight : frameWidth;
+  const rotH = swapAxes ? frameWidth : frameHeight;
+  const rc =
+    rotDeg === 0
+      ? corners
+      : (corners.map((pt) => rotateNormalizedPoint(pt, rotDeg)) as BoardCorners);
+
+  const [ra8, rh8, rh1, ra1] = rc;
+  const aMidX = 0.5 * (ra8[0] + ra1[0]) * rotW;
+  const aMidY = 0.5 * (ra8[1] + ra1[1]) * rotH;
+  const hMidX = 0.5 * (rh8[0] + rh1[0]) * rotW;
+  const hMidY = 0.5 * (rh8[1] + rh1[1]) * rotH;
+  const vFileX = hMidX - aMidX;
+  const vFileY = hMidY - aMidY;
+
+  if (Math.abs(vFileY) > Math.abs(vFileX)) {
+    return makeLayout(
+      vFileY >= 0 ? 'files_a_to_h_ranks_1_to_8' : 'files_h_to_a_ranks_8_to_1'
+    );
+  }
+  return makeLayout(
+    vFileX >= 0 ? 'ranks_8_to_1_files_a_to_h' : 'ranks_1_to_8_files_h_to_a'
+  );
+}
+
+function parseFenBoardMap(fen: string): Map<string, string> {
+  const placement = fen.trim().split(/\s+/)[0] ?? '';
+  const files = 'abcdefgh';
+  const map = new Map<string, string>();
+  const ranks = placement.split('/');
+  if (ranks.length !== 8) return map;
+  for (let r = 0; r < 8; r++) {
+    const rankNum = 8 - r;
+    let f = 0;
+    for (const ch of ranks[r]) {
+      if (ch >= '1' && ch <= '8') {
+        f += Number(ch);
+      } else if (f < 8) {
+        map.set(`${files[f]}${rankNum}`, ch);
+        f += 1;
+      }
+    }
+  }
+  return map;
+}
+
+/**
+ * Render an orientation-matched 2D EXPECTED POSITION diagram paired with the cropped,
+ * upright, cyan-gridded LIVE CAMERA frame so resync becomes direct visual comparison.
+ */
+export function encodeBoardExpectedVsLiveForVlm(
+  expectedFen: string,
+  liveFrame: ImageData,
+  corners: BoardCorners | null | undefined,
+  options?: {
+    maxPanelDim?: number;
+    quality?: number;
+    padFraction?: number;
+    showSquareLabels?: boolean;
+  }
+): {
+  dataUrl: string;
+  hasExpectedDiagram: boolean;
+  diagramLayout: DiagramLayoutKey;
+  perspectiveLeanAxis?: PerspectiveLeanAxis;
+} {
+  if (typeof document === 'undefined') {
+    throw new Error('Canvas encoding requires a browser environment.');
+  }
+
+  const maxPanelDim = options?.maxPanelDim ?? 720;
+  const quality = options?.quality ?? 0.87;
+  const placement = expectedFen.trim().split(/\s+/)[0] ?? '';
+  const layout = computeDiagramGridLayout(corners, liveFrame.width, liveFrame.height);
+  const perspectiveLeanAxis = computePerspectiveLeanAxis(
+    corners,
+    liveFrame.width,
+    liveFrame.height
+  );
+
+  if (!isValidFenPlacement(placement)) {
+    return {
+      dataUrl: encodeFrameForVlm(liveFrame, maxPanelDim, quality),
+      hasExpectedDiagram: false,
+      diagramLayout: layout.layoutKey,
+      perspectiveLeanAxis,
+    };
+  }
+
+  const crop = computeBoardCropRect(corners, options?.padFraction ?? 0.16);
+  const sx = Math.max(0, Math.min(liveFrame.width - 1, Math.floor(crop.x0 * liveFrame.width)));
+  const sy = Math.max(0, Math.min(liveFrame.height - 1, Math.floor(crop.y0 * liveFrame.height)));
+  const sw = Math.max(1, Math.min(liveFrame.width - sx, Math.ceil((crop.x1 - crop.x0) * liveFrame.width)));
+  const sh = Math.max(1, Math.min(liveFrame.height - sy, Math.ceil((crop.y1 - crop.y0) * liveFrame.height)));
+
+  const scale = Math.min(1, maxPanelDim / Math.max(sw, sh));
+  const rawW = Math.max(32, Math.round(sw * scale));
+  const rawH = Math.max(32, Math.round(sh * scale));
+
+  const rotDeg = computeUprightPanelRotationDeg(corners, liveFrame.width, liveFrame.height);
+  const swapAxes = rotDeg === 90 || rotDeg === 270;
+  const liveW = swapAxes ? rawH : rawW;
+  const liveH = swapAxes ? rawW : rawH;
+  const expW = Math.max(240, liveW);
+  const expH = Math.max(256, liveH);
+
+  const stackVertically = liveW >= liveH * 0.9;
+  const dividerPx = 4;
+  const totalW = stackVertically ? Math.max(expW, liveW) : expW + dividerPx + liveW;
+  const totalH = stackVertically ? expH + dividerPx + liveH : Math.max(expH, liveH);
+
+  const out = document.createElement('canvas');
+  out.width = totalW;
+  out.height = totalH;
+  const ctx = out.getContext('2d');
+  if (!ctx) {
+    return {
+      dataUrl: encodeFrameForVlm(liveFrame, maxPanelDim, quality),
+      hasExpectedDiagram: false,
+      diagramLayout: layout.layoutKey,
+      perspectiveLeanAxis,
+    };
+  }
+  ctx.fillStyle = '#0f172a';
+  ctx.fillRect(0, 0, totalW, totalH);
+
+  // 1. Draw clean 2D EXPECTED POSITION diagram in top (or left) panel
+  const marginTop = 26;
+  const marginBottom = 18;
+  const marginLeft = 28;
+  const marginRight = 22;
+  const boardW = Math.max(64, expW - marginLeft - marginRight);
+  const boardH = Math.max(64, expH - marginTop - marginBottom);
+  const cellW = boardW / 8;
+  const cellH = boardH / 8;
+  const pieceFontPx = Math.max(10, Math.round(Math.min(cellW, cellH) * 0.42));
+  const pieceMap = parseFenBoardMap(expectedFen);
+
+  ctx.save();
+  ctx.fillStyle = '#1c222a';
+  ctx.fillRect(0, 0, expW, expH);
+  ctx.fillStyle = 'rgba(16, 48, 72, 0.95)';
+  ctx.fillRect(6, 4, 232, 18);
+  ctx.fillStyle = '#bae6fd';
+  ctx.font = '700 11px Inter, system-ui, sans-serif';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('EXPECTED POSITION (AUDIT THIS)', 12, 13.5);
+
+  for (let row = 0; row < 8; row++) {
+    for (let col = 0; col < 8; col++) {
+      const x0 = marginLeft + col * cellW;
+      const y0 = marginTop + row * cellH;
+      const isDark = layout.isDarkSquare(row, col);
+      ctx.fillStyle = isDark ? '#444c56' : '#e4e0d6';
+      ctx.fillRect(x0, y0, cellW, cellH);
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.55)';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(x0, y0, cellW, cellH);
+
+      const sq = layout.squareAt(row, col);
+      ctx.fillStyle = isDark ? '#b9c3cd' : '#6e7378';
+      ctx.font = '600 9px Inter, system-ui, sans-serif';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'top';
+      ctx.fillText(sq, x0 + 2.5, y0 + 2);
+
+      const piece = pieceMap.get(sq);
+      if (piece) {
+        const isWhite = piece === piece.toUpperCase();
+        const label = `${isWhite ? 'w' : 'b'}${piece.toUpperCase()}`;
+        const cx = x0 + cellW * 0.5;
+        const cy = y0 + cellH * 0.5 + 2;
+        const rad = Math.min(cellW, cellH) * 0.36;
+        ctx.beginPath();
+        ctx.arc(cx, cy, rad, 0, Math.PI * 2);
+        ctx.fillStyle = isWhite ? '#f2daaf' : '#3a2218';
+        ctx.fill();
+        ctx.lineWidth = 1.6;
+        ctx.strokeStyle = isWhite ? '#3c2814' : '#ebdcc8';
+        ctx.stroke();
+
+        ctx.fillStyle = isWhite ? '#19120a' : '#faf5eb';
+        ctx.font = `700 ${pieceFontPx}px Inter, system-ui, sans-serif`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(label, cx, cy + 0.5);
+      }
+    }
+  }
+
+  ctx.fillStyle = '#dcebfa';
+  ctx.font = '700 11px Inter, system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  for (let row = 0; row < 8; row++) {
+    const cy = marginTop + (row + 0.5) * cellH;
+    ctx.fillText(layout.rowLabels[row], 13, cy);
+    ctx.fillText(layout.rowLabels[row], expW - marginRight + 11, cy);
+  }
+  for (let col = 0; col < 8; col++) {
+    const cx = marginLeft + (col + 0.5) * cellW;
+    ctx.fillText(layout.colLabels[col], cx, expH - marginBottom + 9);
+  }
+  ctx.restore();
+
+  // 2. Cyan divider
+  ctx.fillStyle = '#38bdf8';
+  if (stackVertically) {
+    ctx.fillRect(0, expH, totalW, dividerPx);
+  } else {
+    ctx.fillRect(expW, 0, dividerPx, totalH);
+  }
+
+  // 3. Draw LIVE CAMERA upright cropped + gridded panel in bottom (or right) panel
+  const liveOffsetX = stackVertically ? 0 : expW + dividerPx;
+  const liveOffsetY = stackVertically ? expH + dividerPx : 0;
+
+  const srcCanvas = document.createElement('canvas');
+  srcCanvas.width = liveFrame.width;
+  srcCanvas.height = liveFrame.height;
+  const srcCtx = srcCanvas.getContext('2d');
+  if (srcCtx) srcCtx.putImageData(liveFrame, 0, 0);
+
+  const mapPointToPanel = (u: number, v: number): Point2D => {
+    if (rotDeg === 90) return [liveOffsetX + (rawH - v), liveOffsetY + u];
+    if (rotDeg === 180) return [liveOffsetX + (rawW - u), liveOffsetY + (rawH - v)];
+    if (rotDeg === 270) return [liveOffsetX + v, liveOffsetY + (rawW - u)];
+    return [liveOffsetX + u, liveOffsetY + v];
+  };
+
+  ctx.save();
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  if (rotDeg === 90) {
+    ctx.translate(liveOffsetX + rawH, liveOffsetY);
+    ctx.rotate(Math.PI / 2);
+  } else if (rotDeg === 180) {
+    ctx.translate(liveOffsetX + rawW, liveOffsetY + rawH);
+    ctx.rotate(Math.PI);
+  } else if (rotDeg === 270) {
+    ctx.translate(liveOffsetX, liveOffsetY + rawW);
+    ctx.rotate(-Math.PI / 2);
+  } else {
+    ctx.translate(liveOffsetX, liveOffsetY);
+  }
+  ctx.drawImage(srcCanvas, sx, sy, sw, sh, 0, 0, rawW, rawH);
+  ctx.restore();
+
+  if (corners && isConvexQuad(corners, 0.01)) {
+    const srcBoard: [Point2D, Point2D, Point2D, Point2D] = [
+      [0, 0],
+      [8, 0],
+      [8, 8],
+      [0, 8],
+    ];
+    const dstPanel: [Point2D, Point2D, Point2D, Point2D] = corners.map(([nx, ny]) => {
+      const u = ((nx * liveFrame.width - sx) / sw) * rawW;
+      const v = ((ny * liveFrame.height - sy) / sh) * rawH;
+      return mapPointToPanel(u, v);
+    }) as [Point2D, Point2D, Point2D, Point2D];
+
+    try {
+      const H = computeHomography(srcBoard, dstPanel);
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(liveOffsetX, liveOffsetY, liveW, liveH);
+      ctx.clip();
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.55)';
+      ctx.lineWidth = 1.25;
+      for (let i = 0; i <= 8; i++) {
+        const top = applyHomography(H, [i, 0]);
+        const bot = applyHomography(H, [i, 8]);
+        ctx.beginPath();
+        ctx.moveTo(top[0], top[1]);
+        ctx.lineTo(bot[0], bot[1]);
+        ctx.stroke();
+
+        const left = applyHomography(H, [0, i]);
+        const right = applyHomography(H, [8, i]);
+        ctx.beginPath();
+        ctx.moveTo(left[0], left[1]);
+        ctx.lineTo(right[0], right[1]);
+        ctx.stroke();
+      }
+
+      const files = 'abcdefgh';
+      ctx.font = '700 11px Inter, system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      const badge = (txt: string, x: number, y: number) => {
+        ctx.fillStyle = 'rgba(2, 6, 23, 0.84)';
+        ctx.fillRect(x - 7, y - 7, 14, 14);
+        ctx.fillStyle = '#38bdf8';
+        ctx.fillText(txt, x, y + 0.5);
+      };
+      for (let f = 0; f < 8; f++) {
+        const pBot = applyHomography(H, [f + 0.5, 8.35]);
+        badge(files[f], pBot[0], pBot[1]);
+        const pTop = applyHomography(H, [f + 0.5, -0.35]);
+        badge(files[f], pTop[0], pTop[1]);
+      }
+      for (let r = 0; r < 8; r++) {
+        const rankLabel = String(8 - r);
+        const pLeft = applyHomography(H, [-0.35, r + 0.5]);
+        badge(rankLabel, pLeft[0], pLeft[1]);
+        const pRight = applyHomography(H, [8.35, r + 0.5]);
+        badge(rankLabel, pRight[0], pRight[1]);
+      }
+
+      if (options?.showSquareLabels ?? true) {
+        ctx.font = '700 9px Inter, system-ui, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        for (let r = 0; r < 8; r++) {
+          const rankLabel = String(8 - r);
+          for (let f = 0; f < 8; f++) {
+            const sq = `${files[f]}${rankLabel}`;
+            const pt = applyHomography(H, [f + 0.22, r + 0.22]);
+            ctx.fillStyle = 'rgba(2, 6, 23, 0.72)';
+            ctx.fillRect(pt[0] - 8, pt[1] - 5.5, 16, 11);
+            ctx.fillStyle = 'rgba(125, 211, 252, 0.94)';
+            ctx.fillText(sq, pt[0], pt[1] + 0.5);
+          }
+        }
+      }
+      ctx.restore();
+    } catch {
+      // Ignore degenerate homography
+    }
+  }
+
+  ctx.save();
+  ctx.fillStyle = 'rgba(2, 6, 23, 0.85)';
+  ctx.fillRect(liveOffsetX + 6, liveOffsetY + 6, 108, 20);
+  ctx.fillStyle = '#38bdf8';
+  ctx.font = '700 13px Inter, system-ui, sans-serif';
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('LIVE CAMERA', liveOffsetX + 12, liveOffsetY + 16.5);
+  ctx.restore();
+
+  return {
+    dataUrl: out.toDataURL('image/jpeg', quality),
+    hasExpectedDiagram: true,
+    diagramLayout: layout.layoutKey,
+    perspectiveLeanAxis,
+  };
 }
 
 /**
@@ -1971,6 +2436,69 @@ function diffPlacementClasses(expectedFen: string, observedPlacement: string): V
   return diffs;
 }
 
+export interface PieceConservationResult {
+  valid: boolean;
+  reason: string | null;
+}
+
+/**
+ * Verify physical piece-count conservation between `expectedFen` and `observedPlacement`.
+ * Neither side can lose/duplicate its king, gain total pieces, gain pawns, or gain more
+ * non-pawn pieces (Q/R/B/N) than the number of pawns dropped on that side.
+ */
+export function checkVlmPieceConservation(
+  expectedFen: string,
+  observedPlacement: string
+): PieceConservationResult {
+  if (!isValidFenPlacement(observedPlacement)) {
+    return { valid: false, reason: 'Invalid 8×8 board FEN placement.' };
+  }
+  const expClasses = fenToBoardClasses(expectedFen);
+  const obsClasses = fenToBoardClasses(observedPlacement);
+
+  const expCounts = new Array<number>(PIECE_CLASSES.length).fill(0);
+  const obsCounts = new Array<number>(PIECE_CLASSES.length).fill(0);
+  for (let sq = 0; sq < 64; sq++) {
+    expCounts[expClasses[sq] ?? 0]++;
+    obsCounts[obsClasses[sq] ?? 0]++;
+  }
+
+  const checkSide = (sideName: 'White' | 'Black', pawnIdx: number, kingIdx: number): string | null => {
+    if (obsCounts[kingIdx] !== 1) {
+      return `${sideName} king count is ${obsCounts[kingIdx]} (expected 1).`;
+    }
+    let expTotal = 0;
+    let obsTotal = 0;
+    for (let i = pawnIdx; i <= kingIdx; i++) {
+      expTotal += expCounts[i];
+      obsTotal += obsCounts[i];
+    }
+    if (obsTotal > expTotal) {
+      return `${sideName} piece count increased (${obsTotal} > ${expTotal}), indicating a phantom or double-counted piece.`;
+    }
+    if (obsCounts[pawnIdx] > expCounts[pawnIdx]) {
+      return `${sideName} pawn count increased (${obsCounts[pawnIdx]} > ${expCounts[pawnIdx]}).`;
+    }
+    const pawnDrops = Math.max(0, expCounts[pawnIdx] - obsCounts[pawnIdx]);
+    let excessPromotions = 0;
+    for (let i = pawnIdx + 1; i < kingIdx; i++) {
+      if (obsCounts[i] > expCounts[i]) {
+        excessPromotions += obsCounts[i] - expCounts[i];
+      }
+    }
+    if (excessPromotions > pawnDrops) {
+      return `${sideName} gained ${excessPromotions} non-pawn piece(s) with only ${pawnDrops} pawn drop(s).`;
+    }
+    return null;
+  };
+
+  const whiteViolation = checkSide('White', 1, 6);
+  if (whiteViolation) return { valid: false, reason: whiteViolation };
+  const blackViolation = checkSide('Black', 7, 12);
+  if (blackViolation) return { valid: false, reason: blackViolation };
+  return { valid: true, reason: null };
+}
+
 /**
  * Compare a VLM-read physical board placement against the authoritative game FEN,
  * any pending opponent move awaiting physical placement, and current legal moves.
@@ -2046,6 +2574,7 @@ export function compareVlmPlacementWithGame(
   }
 
   // 4. Genuine mismatch
+  const conservation = checkVlmPieceConservation(currentFen, observedPlacement);
   const targetDiffs = pendingOpponentMove
     ? diffPlacementClasses(pendingOpponentMove.fenAfter, observedPlacement)
     : currDiffs;
@@ -2058,6 +2587,7 @@ export function compareVlmPlacementWithGame(
     kind: 'mismatch',
     discrepancies: targetDiffs,
     matchedLegalMove: null,
+    conservationViolation: conservation.valid ? null : conservation.reason,
     hint:
       targetDiffs.length > 0
         ? `Board differs on ${targetDiffs.length} square${targetDiffs.length === 1 ? '' : 's'}: ${sqList}.`
@@ -2212,6 +2742,7 @@ export interface StartBoardSetupEvaluation {
   alreadyMoved: boolean;
   matchKind?: VlmSyncMatchKind;
   matchedMove?: MoveDetail | null;
+  conservationViolation?: string | null;
 }
 
 /**
@@ -2287,6 +2818,18 @@ export function evaluateStartBoardSetup(
     }
   }
 
+  if (baseCmp.conservationViolation) {
+    return {
+      status: 'unreadable',
+      hint: `Discarded impossible cloud board read (${baseCmp.conservationViolation}).`,
+      discrepancies: [],
+      alreadyMoved: false,
+      matchKind: 'no_fen',
+      matchedMove: null,
+      conservationViolation: baseCmp.conservationViolation,
+    };
+  }
+
   return {
     status: 'mismatch',
     hint: formatBoardSetupMismatchHint(baseCmp.discrepancies, observedPlacement, expectedFen),
@@ -2302,6 +2845,8 @@ export interface LocalBoardSetupCheckResult {
   /** Short machine-readable reason why local check passed or escalated to cloud. */
   reason: string;
   flaggedSquares: string[];
+  severeMismatchCount: number;
+  severeDiscrepancies: VlmDiscrepancy[];
   meanConfidence: number;
   minEmptyProb: number;
   minOccupiedProb: number;
@@ -2339,6 +2884,8 @@ export function verifyBoardSetupLocally(
       passed: false,
       reason: 'neural_not_ready',
       flaggedSquares: [],
+      severeMismatchCount: 0,
+      severeDiscrepancies: [],
       meanConfidence: 0,
       minEmptyProb: 0,
       minOccupiedProb: 0,
@@ -2359,6 +2906,7 @@ export function verifyBoardSetupLocally(
 
   const expectedClasses = fenToBoardClasses(expectedFen);
   const flaggedSquares: string[] = [];
+  const severeDiscrepancies: VlmDiscrepancy[] = [];
   let sumExpectedProb = 0;
   let minEmptyProb = 1;
   let minOccupiedProb = 1;
@@ -2389,6 +2937,14 @@ export function verifyBoardSetupLocally(
       minOccupiedProb = expectedProb;
     }
 
+    if (topIdx !== expectedIdx && expectedProb < 0.15 && topProb >= 0.72) {
+      severeDiscrepancies.push({
+        square: indexToSquare(sq),
+        expected: PIECE_CLASSES[expectedIdx],
+        observed: PIECE_CLASSES[topIdx],
+      });
+    }
+
     const threshold = isEmpty ? minEmptyThreshold : minOccupiedThreshold;
     if (topIdx !== expectedIdx || expectedProb < threshold) {
       const sqName = indexToSquare(sq);
@@ -2407,6 +2963,8 @@ export function verifyBoardSetupLocally(
       passed: true,
       reason: `local_neural_verified(mean=${meanConfidence.toFixed(2)})`,
       flaggedSquares: [],
+      severeMismatchCount: 0,
+      severeDiscrepancies: [],
       meanConfidence,
       minEmptyProb,
       minOccupiedProb,
@@ -2420,6 +2978,8 @@ export function verifyBoardSetupLocally(
       passed: false,
       reason: `neural_flagged_${flaggedSquares.length}_sq(${preview}${suffix})`,
       flaggedSquares,
+      severeMismatchCount: severeDiscrepancies.length,
+      severeDiscrepancies,
       meanConfidence,
       minEmptyProb,
       minOccupiedProb,
@@ -2430,6 +2990,8 @@ export function verifyBoardSetupLocally(
     passed: false,
     reason: `neural_low_mean_conf(${meanConfidence.toFixed(2)}${worstLowConfSquare ? `,min=${worstLowConfSquare}:${worstLowConfProb.toFixed(2)}` : ''})`,
     flaggedSquares,
+    severeMismatchCount: severeDiscrepancies.length,
+    severeDiscrepancies,
     meanConfidence,
     minEmptyProb,
     minOccupiedProb,
@@ -2804,6 +3366,9 @@ export async function requestVisionProxy(
         pendingOpponentMove: payload.pendingOpponentMove,
         changedSquaresHint: payload.changedSquaresHint,
         hasBeforeAfterSplit: payload.hasBeforeAfterSplit,
+        hasExpectedDiagram: payload.hasExpectedDiagram,
+        perspectiveLeanAxis: payload.perspectiveLeanAxis,
+        diagramLayout: payload.diagramLayout,
         hasGridOverlay: payload.hasGridOverlay,
         triggerReason: payload.triggerReason,
         gameId: (payload.gameId !== undefined ? payload.gameId : getLogGameId()) ?? undefined,

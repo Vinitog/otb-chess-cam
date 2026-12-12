@@ -3,11 +3,9 @@
  * Moved verbatim out of useOtbGameController.ts (ADR-001).
  */
 import {
-  ALLOWED_VLM_MODEL_IDS,
   DEFAULT_AI_VISION_SETTINGS,
   type AiVisionSettings,
   type ShadowComparisonLogEntry,
-  type VlmModelId,
 } from '../../cv/index.ts';
 import type { VisionInvocationLogEntry } from './types.ts';
 
@@ -25,32 +23,15 @@ export function loadSavedAiVisionSettings(): AiVisionSettings {
     const raw = window.localStorage?.getItem(AI_VISION_SETTINGS_STORAGE_KEY);
     if (!raw) return { ...DEFAULT_AI_VISION_SETTINGS };
     const parsed = JSON.parse(raw) as Partial<AiVisionSettings>;
-    const model: VlmModelId =
-      typeof parsed.model === 'string' && ALLOWED_VLM_MODEL_IDS.has(parsed.model)
-        ? (parsed.model as VlmModelId)
-        : DEFAULT_AI_VISION_SETTINGS.model;
-    const shadowModel: VlmModelId =
-      typeof parsed.shadowModel === 'string' && ALLOWED_VLM_MODEL_IDS.has(parsed.shadowModel)
-        ? (parsed.shadowModel as VlmModelId)
-        : DEFAULT_AI_VISION_SETTINGS.shadowModel;
     return {
-      model,
+      model: DEFAULT_AI_VISION_SETTINGS.model,
       autoEscalateOnUncertain:
         typeof parsed.autoEscalateOnUncertain === 'boolean'
           ? parsed.autoEscalateOnUncertain
           : DEFAULT_AI_VISION_SETTINGS.autoEscalateOnUncertain,
-      shadowCompareEnabled:
-        typeof parsed.shadowCompareEnabled === 'boolean'
-          ? parsed.shadowCompareEnabled
-          : DEFAULT_AI_VISION_SETTINGS.shadowCompareEnabled,
-      shadowModel,
-      periodicIntervalSec:
-        parsed.periodicIntervalSec === 0 ||
-        parsed.periodicIntervalSec === 30 ||
-        parsed.periodicIntervalSec === 60 ||
-        parsed.periodicIntervalSec === 120
-          ? parsed.periodicIntervalSec
-          : DEFAULT_AI_VISION_SETTINGS.periodicIntervalSec,
+      shadowCompareEnabled: false,
+      shadowModel: DEFAULT_AI_VISION_SETTINGS.shadowModel,
+      periodicIntervalSec: 0,
       onlyWhenChangedOrUncertain:
         typeof parsed.onlyWhenChangedOrUncertain === 'boolean'
           ? parsed.onlyWhenChangedOrUncertain

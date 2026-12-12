@@ -7,7 +7,8 @@ import {
 import {
   computeBoardFingerprint,
   computeFingerprintDiff,
-  encodeBoardComparisonForVlm,
+  computePerspectiveLeanAxis,
+  encodeBoardExpectedVsLiveForVlm,
   encodeFrameForVlm,
   evaluateStartBoardSetup,
   inferUprightPanelOrientation,
@@ -46,7 +47,6 @@ export async function runStartSetupCheckImpl(
     captureRefNextFrameRef,
     cornersRef,
     orientationRef,
-    aiVisionSettingsRef,
     aiVisionBusyRef,
     lastObservationRef,
     referenceFrameImageDataRef,
@@ -146,6 +146,52 @@ export async function runStartSetupCheckImpl(
     expectedFen
   );
 
+  if (
+    !localCheck.passed &&
+    isPreGame &&
+    obsFreshAndClean &&
+    !baseReason.includes('manual') &&
+    localCheck.severeMismatchCount >= 6 &&
+    (activeObs?.confidence ?? 0) >= 0.65
+  ) {
+    verifiedSetupFingerprintRef.current = null;
+    verifiedSetupFrameRef.current = null;
+    setupMismatchFingerprintRef.current = boardFp;
+    setupRecheckChangedSinceMsRef.current = null;
+    lastSetupCheckAtRef.current = Date.now();
+    const preview = localCheck.severeDiscrepancies
+      .slice(0, 4)
+      .map((d) => `${d.square} (${d.expected} vs ${d.observed})`)
+      .join(', ');
+    const hint = `Pieces do not look reset to the starting position (${localCheck.severeMismatchCount} differences, e.g. ${preview}).`;
+    recordVisionInvocation({
+      timestamp: Date.now(),
+      source: 'local_neural',
+      mode: 'setup_check',
+      triggerReason: `${baseReason}:neural_unreset(${localCheck.severeMismatchCount})`,
+      latencyMs: 0,
+      outcome: 'mismatch',
+      details: localCheck.reason,
+    });
+    setBoardSetupCheck({
+      status: 'mismatch',
+      gameId: targetGameId,
+      hint,
+      discrepancies: localCheck.severeDiscrepancies,
+      checkedAtMs: Date.now(),
+      source: 'local_neural',
+    });
+    if (isRecheck || Boolean(pendingStartGameConfigRef.current)) {
+      audioManagerRef.current?.playCue({
+        type: 'MISMATCH_WARNING',
+        text: hint,
+        priority: 'high',
+        timestamp: Date.now(),
+      });
+    }
+    return;
+  }
+
   if (localCheck.passed) {
     setupMismatchFingerprintRef.current = null;
     setupRecheckChangedSinceMsRef.current = null;
@@ -204,15 +250,17 @@ export async function runStartSetupCheckImpl(
     source: null,
   });
 
-  const settings = aiVisionSettingsRef.current;
   const cloudStartMs = Date.now();
   try {
-    const imageBase64 = hasValidCorners
-      ? encodeBoardComparisonForVlm(null, frameImg, activeCorners, {
-          maxPanelDim: 768,
+    const diagramRes = hasValidCorners
+      ? encodeBoardExpectedVsLiveForVlm(expectedFen, frameImg, activeCorners, {
+          maxPanelDim: 720,
           quality: 0.87,
           showSquareLabels: true,
-        }).dataUrl
+        })
+      : null;
+    const imageBase64 = diagramRes
+      ? diagramRes.dataUrl
       : encodeFrameForVlm(frameImg, 768, 0.82);
     const expectedOrientation = hasValidCorners
       ? inferUprightPanelOrientation(
@@ -227,7 +275,12 @@ export async function runStartSetupCheckImpl(
       mode: 'resync',
       imageBase64,
       hasGridOverlay: hasValidCorners,
-      model: settings.model,
+      hasExpectedDiagram: diagramRes?.hasExpectedDiagram ?? false,
+      diagramLayout: diagramRes?.diagramLayout,
+      perspectiveLeanAxis: hasValidCorners
+        ? (diagramRes?.perspectiveLeanAxis ??
+          computePerspectiveLeanAxis(activeCorners, frameImg.width, frameImg.height))
+        : undefined,
       expectedFen,
       expectedOrientation,
       triggerReason,
@@ -424,6 +477,18 @@ export async function runStartSetupCheckImpl(
         });
       }
     } else {
+      if (evalRes.conservationViolation) {
+        recordVisionInvocation({
+          timestamp: Date.now(),
+          source: 'cloud_vlm',
+          mode: 'resync',
+          triggerReason,
+          latencyMs: cloudLatencyMs,
+          outcome: 'skipped',
+          model: resp.model,
+          details: 'conservation_violation',
+        });
+      }
       setBoardSetupCheck(DEFAULT_BOARD_SETUP_CHECK);
       maybeAutoLaunchPending();
     }
@@ -435,7 +500,6 @@ export async function runStartSetupCheckImpl(
       triggerReason,
       latencyMs: Date.now() - cloudStartMs,
       outcome: 'error',
-      model: settings.model,
       details: err instanceof Error ? err.message.slice(0, 80) : 'proxy_error',
     });
     // Network/proxy failure must never lock the user out of playing

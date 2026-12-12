@@ -45,7 +45,7 @@ export class HybridVisionEngine implements BoardVisionEngine {
   readonly id = 'hybrid-neural';
   readonly name = 'Hybrid (MobileNetV4 v5 + Classical Diff)';
   readonly description =
-    'Default fused tracker: instant Classical Diff + on-device MobileNetV4-320 v5 LiteRT WASM (21.8 MB cached), backed by Gemini Hydrogen.';
+    'Default fused tracker: instant Classical Diff + on-device MobileNetV4-320 v5 LiteRT WASM (21.8 MB cached), backed by Cloud Vision.';
   readonly mode = 'hybrid' as const;
 
   private readonly classical: ClassicalDiffEngine;

@@ -1,10 +1,10 @@
-import type { VisionProxyMode } from './prompts';
+import type { DiagramLayoutKey, PerspectiveLeanAxis, VisionProxyMode } from './prompts';
 
 export type NormalizedPoint = [number, number];
 export type BoardCorners = [NormalizedPoint, NormalizedPoint, NormalizedPoint, NormalizedPoint];
 
-export const DEFAULT_OPENROUTER_MODEL = 'google/gemini-4-hydrogen';
-export const DEFAULT_SHADOW_MODEL = 'google/gemini-4-neon';
+export const DEFAULT_OPENROUTER_MODEL = 'google/gemini-4-neon';
+export const DEFAULT_SHADOW_MODEL = 'openai/gpt-6.2-sol';
 
 export const ALLOWED_OPENROUTER_MODELS = new Set<string>([
   'google/gemini-4-hydrogen',
@@ -39,6 +39,9 @@ export interface ValidatedVisionRequest {
   changedSquaresHint?: string[];
   hasBeforeAfterSplit?: boolean;
   hasGridOverlay?: boolean;
+  hasExpectedDiagram?: boolean;
+  perspectiveLeanAxis?: PerspectiveLeanAxis;
+  diagramLayout?: DiagramLayoutKey;
   triggerReason?: string;
   /** Client game id, used only for log correlation. */
   gameId?: string;
@@ -107,6 +110,41 @@ export interface NormalizedVisionResult {
 }
 
 const VALID_MODES = new Set<string>(['calibrate', 'resync', 'calibrate_and_sync', 'disambiguate']);
+const ALLOWED_LEAN_AXES = new Set<string>(['h_to_a', 'a_to_h', '1_to_8', '8_to_1', 'overhead']);
+const ALLOWED_DIAGRAM_LAYOUTS = new Set<string>([
+  'files_a_to_h_ranks_1_to_8',
+  'files_h_to_a_ranks_8_to_1',
+  'ranks_8_to_1_files_a_to_h',
+  'ranks_1_to_8_files_h_to_a',
+]);
+const PIECE_TOKEN_TO_FEN: Record<string, string> = {
+  Empty: '.',
+  '.': '.',
+  wP: 'P',
+  wN: 'N',
+  wB: 'B',
+  wR: 'R',
+  wQ: 'Q',
+  wK: 'K',
+  bP: 'p',
+  bN: 'n',
+  bB: 'b',
+  bR: 'r',
+  bQ: 'q',
+  bK: 'k',
+  P: 'P',
+  N: 'N',
+  B: 'B',
+  R: 'R',
+  Q: 'Q',
+  K: 'K',
+  p: 'p',
+  n: 'n',
+  b: 'b',
+  r: 'r',
+  q: 'q',
+  k: 'k',
+};
 const VALID_VERDICTS = new Set<string>([
   'matched_opponent_move',
   'matched_opponent_and_player_move',
@@ -289,6 +327,65 @@ function expandFenPlacement(placement: string): string[] | null {
     }
   }
   return squares.length === 64 ? squares : null;
+}
+
+function compressFenPlacement(squares: readonly string[]): string {
+  const ranks: string[] = [];
+  for (let r = 0; r < 8; r++) {
+    let s = '';
+    let empty = 0;
+    for (let f = 0; f < 8; f++) {
+      const ch = squares[r * 8 + f];
+      if (ch === '.') {
+        empty += 1;
+      } else {
+        if (empty > 0) {
+          s += String(empty);
+          empty = 0;
+        }
+        s += ch;
+      }
+    }
+    if (empty > 0) s += String(empty);
+    ranks.push(s);
+  }
+  return ranks.join('/');
+}
+
+export function mapPieceToken(raw: string): string | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (trimmed === '.' || trimmed.toLowerCase() === 'empty') return '.';
+  if (trimmed.length === 1 && Object.prototype.hasOwnProperty.call(PIECE_TOKEN_TO_FEN, trimmed)) {
+    return PIECE_TOKEN_TO_FEN[trimmed];
+  }
+  const two = /^([wb])([pnbrqk])$/i.exec(trimmed);
+  if (two) {
+    return two[1].toLowerCase() === 'w' ? two[2].toUpperCase() : two[2].toLowerCase();
+  }
+  return PIECE_TOKEN_TO_FEN[trimmed];
+}
+
+export function applySquareChangesToFen(
+  expectedFen: string,
+  changes: readonly VisionDiscrepancy[]
+): string | null {
+  const placement = expectedFen.trim().split(/\s+/)[0];
+  const board = expandFenPlacement(placement);
+  if (!board) return null;
+
+  for (const ch of changes) {
+    const sq = ch.square.trim().toLowerCase();
+    if (!/^[a-h][1-8]$/.test(sq)) continue;
+    const file = sq.charCodeAt(0) - 97;
+    const rank = Number(sq[1]);
+    const idx = (8 - rank) * 8 + file;
+    const token = mapPieceToken(ch.observed);
+    if (token !== undefined) {
+      board[idx] = token;
+    }
+  }
+  return compressFenPlacement(board);
 }
 
 export function computeShadowComparison(
@@ -517,6 +614,15 @@ export function validateVisionRequest(
 
   const hasBeforeAfterSplit = Boolean(rec.hasBeforeAfterSplit);
   const hasGridOverlay = Boolean(rec.hasGridOverlay);
+  const hasExpectedDiagram = Boolean(rec.hasExpectedDiagram);
+  const perspectiveLeanAxis =
+    typeof rec.perspectiveLeanAxis === 'string' && ALLOWED_LEAN_AXES.has(rec.perspectiveLeanAxis)
+      ? (rec.perspectiveLeanAxis as PerspectiveLeanAxis)
+      : undefined;
+  const diagramLayout =
+    typeof rec.diagramLayout === 'string' && ALLOWED_DIAGRAM_LAYOUTS.has(rec.diagramLayout)
+      ? (rec.diagramLayout as DiagramLayoutKey)
+      : undefined;
   let triggerReason: string | undefined;
   if (typeof rec.triggerReason === 'string') {
     const cleanedReason = rec.triggerReason
@@ -547,6 +653,9 @@ export function validateVisionRequest(
       changedSquaresHint,
       hasBeforeAfterSplit,
       hasGridOverlay,
+      hasExpectedDiagram,
+      perspectiveLeanAxis,
+      diagramLayout,
       triggerReason,
       gameId,
     },
@@ -659,6 +768,8 @@ export function normalizeModelResponse(
     fallbackOrientation: 'white' | 'black';
     usage?: VisionUsageMetrics | null;
     allowedUcis?: ReadonlySet<string>;
+    expectedFen?: string;
+    hasExpectedDiagram?: boolean;
   }
 ): NormalizedVisionResult {
   const obj = extractJsonFromModelOutput(rawText);
@@ -690,7 +801,7 @@ export function normalizeModelResponse(
     }
   }
 
-  const matchesExpected = typeof obj.matchesExpected === 'boolean' ? obj.matchesExpected : null;
+  let matchesExpected = typeof obj.matchesExpected === 'boolean' ? obj.matchesExpected : null;
 
   const discrepancies: VisionDiscrepancy[] = [];
   if (Array.isArray(obj.discrepancies)) {
@@ -704,6 +815,91 @@ export function normalizeModelResponse(
         expected: typeof d.expected === 'string' ? d.expected.trim().slice(0, 16) : 'Unknown',
         observed: typeof d.observed === 'string' ? d.observed.trim().slice(0, 16) : 'Unknown',
       });
+    }
+  }
+
+  const expectedPlacement = meta.expectedFen ? meta.expectedFen.trim().split(/\s+/)[0] : undefined;
+  const expectedBoard = expectedPlacement ? expandFenPlacement(expectedPlacement) : null;
+  const parsedChanges: VisionDiscrepancy[] = [];
+  let hadUnparsedChange = false;
+  let hadConflictingDuplicate = false;
+
+  if (Array.isArray(obj.changes)) {
+    const seenBySquare = new Map<string, { item: VisionDiscrepancy; mapped: string }>();
+    for (const item of obj.changes.slice(0, 64)) {
+      if (!item || typeof item !== 'object') {
+        hadUnparsedChange = true;
+        continue;
+      }
+      const d = item as Record<string, unknown>;
+      const sq = typeof d.square === 'string' ? d.square.trim().toLowerCase() : '';
+      const obsStr = typeof d.observed === 'string' ? d.observed.trim().slice(0, 16) : '';
+      const mapped = obsStr ? mapPieceToken(obsStr) : undefined;
+      if (!/^[a-h][1-8]$/.test(sq) || mapped === undefined) {
+        hadUnparsedChange = true;
+        continue;
+      }
+      const existing = seenBySquare.get(sq);
+      if (existing) {
+        if (existing.mapped !== mapped) {
+          hadConflictingDuplicate = true;
+        }
+        continue;
+      }
+      seenBySquare.set(sq, {
+        item: {
+          square: sq,
+          expected: typeof d.expected === 'string' ? d.expected.trim().slice(0, 16) : 'Unknown',
+          observed: obsStr,
+        },
+        mapped,
+      });
+    }
+    for (const [sq, entry] of seenBySquare.entries()) {
+      if (expectedBoard) {
+        const idx = (8 - Number(sq[1])) * 8 + (sq.charCodeAt(0) - 97);
+        if (expectedBoard[idx] === entry.mapped) {
+          // Ignore non-conflicting no-op entries where observed already matches expectedFen on that square
+          continue;
+        }
+      }
+      parsedChanges.push(entry.item);
+    }
+    if (discrepancies.length === 0 && parsedChanges.length > 0 && !hadConflictingDuplicate) {
+      discrepancies.push(...parsedChanges);
+    }
+  }
+
+  if (meta.mode === 'resync') {
+    if (handPresent || !boardVisible) {
+      fenPlacement = null;
+      matchesExpected = null;
+      discrepancies.length = 0;
+    } else if (Array.isArray(obj.changes) && meta.expectedFen && expectedPlacement) {
+      const shouldApplyChanges = Boolean(meta.hasExpectedDiagram) || !fenPlacement;
+      if (hadConflictingDuplicate || hadUnparsedChange) {
+        fenPlacement = null;
+      } else if (shouldApplyChanges) {
+        const patched = applySquareChangesToFen(meta.expectedFen, parsedChanges);
+        if (patched) {
+          const changedFromExpected = patched !== expectedPlacement;
+          if (matchesExpected === false && !changedFromExpected) {
+            fenPlacement = null;
+          } else {
+            fenPlacement = patched;
+            if (changedFromExpected) {
+              matchesExpected = false;
+            } else if (matchesExpected === null) {
+              matchesExpected = true;
+            }
+          }
+        }
+      }
+    } else if (meta.hasExpectedDiagram && matchesExpected === true && meta.expectedFen && !fenPlacement) {
+      const unchanged = applySquareChangesToFen(meta.expectedFen, []);
+      if (unchanged) {
+        fenPlacement = unchanged;
+      }
     }
   }
 

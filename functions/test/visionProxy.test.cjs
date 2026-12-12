@@ -9,6 +9,7 @@ const {
   parseUsage,
 } = require('../lib/index.js');
 const {
+  applySquareChangesToFen,
   DEFAULT_OPENROUTER_MODEL,
   extractAllowedUcis,
   normalizeModelCorners,
@@ -1044,4 +1045,258 @@ test('validateVisionRequest keeps a sanitized gameId for log correlation', () =>
     DEFAULT_OPENROUTER_MODEL
   );
   assert.equal(none.value.gameId, undefined);
+});
+
+test('visionProxy uses Neon default, temperature 0, per-mode max_tokens, and injects perspectiveLeanAxis', async () => {
+  assert.equal(DEFAULT_OPENROUTER_MODEL, 'google/gemini-4-neon');
+
+  const prevEmu = process.env.FUNCTIONS_EMULATOR;
+  process.env.FUNCTIONS_EMULATOR = 'true';
+  try {
+    const capturedCalls = [];
+    const handler = createVisionProxyHandler({
+      rateLimiterImpl: new SlidingWindowRateLimiter(100, 500),
+      getOpenRouterApiKey: () => 'sk-test',
+      saveDebugCaptureImpl: async () => null,
+      fetchImpl: async (_url, init) => {
+        const parsed = JSON.parse(String(init?.body ?? '{}'));
+        const userText = parsed.messages?.[1]?.content?.[0]?.text ?? '';
+        capturedCalls.push({
+          model: parsed.model,
+          temperature: parsed.temperature,
+          max_tokens: parsed.max_tokens,
+          system: parsed.messages?.[0]?.content ?? '',
+        });
+        if (userText.includes('verdict')) {
+          return openRouterJsonResponse({
+            verdict: 'unchanged',
+            uci: null,
+            boardVisible: true,
+            handPresent: false,
+            orientation: 'white',
+            confidence: 0.94,
+          });
+        }
+        return openRouterJsonResponse({
+          boardVisible: true,
+          handPresent: false,
+          orientation: 'white',
+          matchesExpected: true,
+          changes: [],
+          confidence: 0.94,
+          issues: [],
+        });
+      },
+    });
+
+    await invokeHandler(handler, {
+      body: { mode: 'calibrate', imageBase64: VALID_JPEG_DATA_URL },
+    });
+    await invokeHandler(handler, {
+      body: {
+        mode: 'resync',
+        imageBase64: VALID_JPEG_DATA_URL,
+        hasExpectedDiagram: true,
+        perspectiveLeanAxis: 'h_to_a',
+        diagramLayout: 'files_a_to_h_ranks_1_to_8',
+        expectedFen: 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1',
+      },
+    });
+    await invokeHandler(handler, {
+      body: {
+        mode: 'disambiguate',
+        imageBase64: VALID_JPEG_DATA_URL,
+        perspectiveLeanAxis: '1_to_8',
+        legalMoves: ['e2e4 (e4)'],
+      },
+    });
+
+    assert.equal(capturedCalls.length, 3);
+    assert.deepEqual(
+      capturedCalls.map((c) => [c.model, c.temperature, c.max_tokens]),
+      [
+        ['google/gemini-4-neon', 0, 8192],
+        ['google/gemini-4-neon', 0, 12288],
+        ['google/gemini-4-neon', 0, 8192],
+      ]
+    );
+    assert.match(capturedCalls[1].system, /from file h toward file a/);
+    assert.match(capturedCalls[2].system, /from rank 1 toward rank 8/);
+  } finally {
+    if (prevEmu === undefined) delete process.env.FUNCTIONS_EMULATOR;
+    else process.env.FUNCTIONS_EMULATOR = prevEmu;
+  }
+});
+
+test('applySquareChangesToFen and normalizeModelResponse patch expectedFen and clear fenPlacement on hand/occluded frames', () => {
+  const expectedFen = 'r2q1rk1/pp1n1ppp/2pNpn2/6B1/3P1Q2/5N2/PPP2PPP/R4RK1 w - - 0 12';
+  const expectedQh6 = 'r2q1rk1/pp1n1ppp/2pNpn1Q/6B1/3P4/5N2/PPP2PPP/R4RK1';
+
+  const patched = applySquareChangesToFen(expectedFen, [
+    { square: 'f4', expected: 'wQ', observed: 'Empty' },
+    { square: 'h6', expected: 'Empty', observed: 'wQ' },
+  ]);
+  assert.equal(patched, expectedQh6);
+
+  // Mocked resync output with changes[] patches expectedFen cleanly
+  const movedRes = normalizeModelResponse(
+    JSON.stringify({
+      boardVisible: true,
+      handPresent: false,
+      orientation: 'white',
+      matchesExpected: false,
+      changes: [
+        { square: 'f4', expected: 'wQ', observed: 'Empty' },
+        { square: 'h6', expected: 'Empty', observed: 'wQ' },
+      ],
+      confidence: 0.96,
+      issues: [],
+    }),
+    {
+      mode: 'resync',
+      fallbackOrientation: 'white',
+      expectedFen,
+      hasExpectedDiagram: true,
+    }
+  );
+  assert.equal(movedRes.fenPlacement, expectedQh6);
+  assert.equal(movedRes.matchesExpected, false);
+  assert.equal(movedRes.discrepancies.length, 2);
+
+  // Unchanged expected diagram response fills fenPlacement from expectedFen
+  const sameRes = normalizeModelResponse(
+    JSON.stringify({
+      boardVisible: true,
+      handPresent: false,
+      orientation: 'white',
+      matchesExpected: true,
+      changes: [],
+      confidence: 0.97,
+      issues: [],
+    }),
+    {
+      mode: 'resync',
+      fallbackOrientation: 'white',
+      expectedFen,
+      hasExpectedDiagram: true,
+    }
+  );
+  assert.equal(sameRes.fenPlacement, expectedFen.split(' ')[0]);
+  assert.equal(sameRes.matchesExpected, true);
+
+  // Case-insensitive 2-letter tokens ('WP') patch cleanly even if matchesExpected was wrong
+  const caseRes = normalizeModelResponse(
+    JSON.stringify({
+      boardVisible: true,
+      handPresent: false,
+      orientation: 'white',
+      matchesExpected: true,
+      changes: [
+        { square: 'f4', expected: 'wQ', observed: 'empty' },
+        { square: 'h6', expected: 'Empty', observed: 'WQ' },
+        { square: 'a1', expected: 'wR', observed: 'wR' }, // no-op filtered out
+      ],
+      confidence: 0.95,
+      issues: [],
+    }),
+    {
+      mode: 'resync',
+      fallbackOrientation: 'white',
+      expectedFen,
+      hasExpectedDiagram: true,
+    }
+  );
+  assert.equal(caseRes.fenPlacement, expectedQh6);
+  assert.equal(caseRes.matchesExpected, false);
+  assert.equal(caseRes.discrepancies.length, 2);
+
+  // matchesExpected: false with unparseable/empty/conflicting changes must return fenPlacement: null
+  const unparseableRes = normalizeModelResponse(
+    JSON.stringify({
+      boardVisible: true,
+      handPresent: false,
+      orientation: 'white',
+      matchesExpected: false,
+      changes: [{ square: 'h6', expected: 'Empty', observed: 'White Queen' }],
+      confidence: 0.85,
+      issues: [],
+    }),
+    {
+      mode: 'resync',
+      fallbackOrientation: 'white',
+      expectedFen,
+      hasExpectedDiagram: true,
+    }
+  );
+  assert.equal(unparseableRes.fenPlacement, null);
+
+  const conflictRes = normalizeModelResponse(
+    JSON.stringify({
+      boardVisible: true,
+      handPresent: false,
+      orientation: 'white',
+      matchesExpected: false,
+      changes: [
+        { square: 'h6', expected: 'Empty', observed: 'wQ' },
+        { square: 'h6', expected: 'Empty', observed: 'Empty' },
+      ],
+      confidence: 0.85,
+      issues: [],
+    }),
+    {
+      mode: 'resync',
+      fallbackOrientation: 'white',
+      expectedFen,
+      hasExpectedDiagram: true,
+    }
+  );
+  assert.equal(conflictRes.fenPlacement, null);
+
+  // handPresent: true forces fenPlacement: null, matchesExpected: null, and clears discrepancies
+  const handRes = normalizeModelResponse(
+    JSON.stringify({
+      boardVisible: true,
+      handPresent: true,
+      orientation: 'white',
+      matchesExpected: false,
+      changes: [{ square: 'f4', expected: 'wQ', observed: 'Empty' }],
+      fenPlacement: expectedQh6,
+      confidence: 0.9,
+      issues: ['hand over board'],
+    }),
+    {
+      mode: 'resync',
+      fallbackOrientation: 'white',
+      expectedFen,
+      hasExpectedDiagram: true,
+    }
+  );
+  assert.equal(handRes.handPresent, true);
+  assert.equal(handRes.fenPlacement, null);
+  assert.equal(handRes.matchesExpected, null);
+  assert.deepEqual(handRes.discrepancies, []);
+
+  // boardVisible: false also forces fenPlacement: null, matchesExpected: null, discrepancies: []
+  const obscuredRes = normalizeModelResponse(
+    JSON.stringify({
+      boardVisible: false,
+      handPresent: false,
+      orientation: 'white',
+      matchesExpected: true,
+      discrepancies: [{ square: 'a1', expected: 'wR', observed: 'Empty' }],
+      fenPlacement: expectedQh6,
+      confidence: 0.4,
+      issues: ['board obscured'],
+    }),
+    {
+      mode: 'resync',
+      fallbackOrientation: 'white',
+      expectedFen,
+      hasExpectedDiagram: true,
+    }
+  );
+  assert.equal(obscuredRes.boardVisible, false);
+  assert.equal(obscuredRes.fenPlacement, null);
+  assert.equal(obscuredRes.matchesExpected, null);
+  assert.deepEqual(obscuredRes.discrepancies, []);
 });

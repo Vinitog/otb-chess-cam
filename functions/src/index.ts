@@ -5,7 +5,12 @@ import { onRequest } from 'firebase-functions/v2/https';
 import { defineSecret } from 'firebase-functions/params';
 import * as logger from 'firebase-functions/logger';
 import { createClientLogHandler } from './clientLog';
-import { buildSystemPrompt, buildUserPrompt, type VisionProxyMode } from './prompts';
+import {
+  buildSystemPrompt,
+  buildUserPrompt,
+  type PerspectiveLeanAxis,
+  type VisionProxyMode,
+} from './prompts';
 import {
   extractDebugToken,
   hasOriginHeader,
@@ -141,6 +146,9 @@ interface OpenRouterCallParams {
   fallbackOrientation: 'white' | 'black';
   reasoningEffort: 'minimal' | 'low' | 'medium';
   allowedUcis?: ReadonlySet<string>;
+  expectedFen?: string;
+  hasExpectedDiagram?: boolean;
+  perspectiveLeanAxis?: PerspectiveLeanAxis;
   timeoutMs?: number;
   deadlineMs?: number;
   parentSignal?: AbortSignal;
@@ -271,13 +279,13 @@ async function callOpenRouterOnce(params: OpenRouterCallParams): Promise<OpenRou
       },
       body: JSON.stringify({
         model: params.model,
-        temperature: 0.1,
+        temperature: 0,
         // Generous outer ceiling + effort cap so Gemini 4 stays responsive and never starves JSON output
-        max_tokens: 4096,
+        max_tokens: params.mode === 'resync' ? 12288 : 8192,
         reasoning: { effort: params.reasoningEffort },
         response_format: { type: 'json_object' },
         messages: [
-          { role: 'system', content: buildSystemPrompt(params.mode) },
+          { role: 'system', content: buildSystemPrompt(params.mode, params.perspectiveLeanAxis) },
           {
             role: 'user',
             content: [
@@ -368,6 +376,8 @@ async function callOpenRouterOnce(params: OpenRouterCallParams): Promise<OpenRou
         fallbackOrientation: params.fallbackOrientation,
         usage,
         allowedUcis: params.allowedUcis,
+        expectedFen: params.expectedFen,
+        hasExpectedDiagram: params.hasExpectedDiagram,
       });
       return {
         result,
@@ -698,6 +708,9 @@ export function createVisionProxyHandler(deps: VisionProxyHandlerDeps = {}) {
           changedSquaresHint: bodyObj.changedSquaresHint,
           hasBeforeAfterSplit: bodyObj.hasBeforeAfterSplit,
           hasGridOverlay: bodyObj.hasGridOverlay,
+          hasExpectedDiagram: bodyObj.hasExpectedDiagram,
+          perspectiveLeanAxis: bodyObj.perspectiveLeanAxis,
+          diagramLayout: bodyObj.diagramLayout,
           triggerReason: bodyObj.triggerReason,
           gameId: bodyObj.gameId,
         }
@@ -725,11 +738,12 @@ export function createVisionProxyHandler(deps: VisionProxyHandlerDeps = {}) {
       changedSquaresHint: payload.changedSquaresHint,
       hasBeforeAfterSplit: payload.hasBeforeAfterSplit,
       hasGridOverlay: payload.hasGridOverlay,
+      hasExpectedDiagram: payload.hasExpectedDiagram,
+      perspectiveLeanAxis: payload.perspectiveLeanAxis,
+      diagramLayout: payload.diagramLayout,
     });
     const fallbackOrientation = payload.expectedOrientation ?? 'white';
-    // Use low effort across calibrate (accurate projective extrapolation of occluded far corners),
-    // disambiguate, resync, and calibrate_and_sync (medium caused Hydrogen to burn >4096 thinking
-    // tokens on resync and retry from scratch, taking 25-45s).
+    // Use low effort across calibrate, disambiguate, resync, and calibrate_and_sync
     const reasoningEffort: 'low' = 'low';
 
     const deadlineMs = Date.now() + requestDeadlineBudgetMs;
@@ -752,6 +766,9 @@ export function createVisionProxyHandler(deps: VisionProxyHandlerDeps = {}) {
         fallbackOrientation,
         reasoningEffort,
         allowedUcis,
+        expectedFen: payload.expectedFen,
+        hasExpectedDiagram: payload.hasExpectedDiagram,
+        perspectiveLeanAxis: payload.perspectiveLeanAxis,
         timeoutMs: SHADOW_TIMEOUT_MS,
         deadlineMs,
         parentSignal: shadowAbortController.signal,
@@ -807,6 +824,9 @@ export function createVisionProxyHandler(deps: VisionProxyHandlerDeps = {}) {
       fallbackOrientation,
       reasoningEffort,
       allowedUcis,
+      expectedFen: payload.expectedFen,
+      hasExpectedDiagram: payload.hasExpectedDiagram,
+      perspectiveLeanAxis: payload.perspectiveLeanAxis,
       deadlineMs,
       fetchImpl,
       shouldSkipRetry: () => shadowSucceeded,
@@ -814,6 +834,19 @@ export function createVisionProxyHandler(deps: VisionProxyHandlerDeps = {}) {
       (value) => ({ ok: true as const, value }),
       (error) => ({ ok: false as const, error })
     );
+
+    const requestLogMeta = {
+      expectedFen: payload.expectedFen ?? null,
+      expectedOrientation: payload.expectedOrientation ?? null,
+      pendingOpponentMove: payload.pendingOpponentMove ?? null,
+      changedSquaresHint: payload.changedSquaresHint ?? null,
+      hasBeforeAfterSplit: payload.hasBeforeAfterSplit ?? false,
+      hasGridOverlay: payload.hasGridOverlay ?? false,
+      hasExpectedDiagram: payload.hasExpectedDiagram ?? false,
+      perspectiveLeanAxis: payload.perspectiveLeanAxis ?? null,
+      diagramLayout: payload.diagramLayout ?? null,
+      legalMovesCount: payload.legalMoves?.length ?? 0,
+    };
 
     if (primarySettled.ok) {
       const {
@@ -856,13 +889,7 @@ export function createVisionProxyHandler(deps: VisionProxyHandlerDeps = {}) {
         finishReason,
         nativeFinishReason,
         fallbackUsed: false,
-        expectedFen: payload.expectedFen ?? null,
-        expectedOrientation: payload.expectedOrientation ?? null,
-        pendingOpponentMove: payload.pendingOpponentMove ?? null,
-        changedSquaresHint: payload.changedSquaresHint ?? null,
-        hasBeforeAfterSplit: payload.hasBeforeAfterSplit ?? false,
-        hasGridOverlay: payload.hasGridOverlay ?? false,
-        legalMovesCount: payload.legalMoves?.length ?? 0,
+        ...requestLogMeta,
         boardVisible: primary.boardVisible,
         handPresent: primary.handPresent,
         orientation: primary.orientation,
@@ -928,12 +955,7 @@ export function createVisionProxyHandler(deps: VisionProxyHandlerDeps = {}) {
       reasoningEffort,
       status,
       error: internalMsg,
-      expectedFen: payload.expectedFen ?? null,
-      pendingOpponentMove: payload.pendingOpponentMove ?? null,
-      changedSquaresHint: payload.changedSquaresHint ?? null,
-      hasBeforeAfterSplit: payload.hasBeforeAfterSplit ?? false,
-      hasGridOverlay: payload.hasGridOverlay ?? false,
-      legalMovesCount: payload.legalMoves?.length ?? 0,
+      ...requestLogMeta,
       finishReason: err instanceof UpstreamHttpError ? err.finishReason : null,
       nativeFinishReason: err instanceof UpstreamHttpError ? err.nativeFinishReason : null,
       usage: err instanceof UpstreamHttpError ? err.usage : null,
@@ -968,13 +990,7 @@ export function createVisionProxyHandler(deps: VisionProxyHandlerDeps = {}) {
         finishReason: shadowOutcome.finishReason,
         fallbackUsed: true,
         fallbackFromModel: payload.model,
-        expectedFen: payload.expectedFen ?? null,
-        expectedOrientation: payload.expectedOrientation ?? null,
-        pendingOpponentMove: payload.pendingOpponentMove ?? null,
-        changedSquaresHint: payload.changedSquaresHint ?? null,
-        hasBeforeAfterSplit: payload.hasBeforeAfterSplit ?? false,
-        hasGridOverlay: payload.hasGridOverlay ?? false,
-        legalMovesCount: payload.legalMoves?.length ?? 0,
+        ...requestLogMeta,
         boardVisible: promoted.boardVisible,
         handPresent: promoted.handPresent,
         orientation: promoted.orientation,
