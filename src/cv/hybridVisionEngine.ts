@@ -106,6 +106,7 @@ export class HybridVisionEngine implements BoardVisionEngine {
     this.ready = true;
     this.neuralDirty = true;
     this.wasHandPresent = false;
+    this.lowConfidenceCooldownUntilMs = 0;
     void this.startNeuralInit();
   }
 
@@ -154,6 +155,7 @@ export class HybridVisionEngine implements BoardVisionEngine {
     this.neuralInitPromise = null;
     this.neuralDirty = true;
     this.wasHandPresent = false;
+    this.lowConfidenceCooldownUntilMs = 0;
     this.lastNeuralDiffScores = null;
     this.classical.dispose();
     await this.neural.dispose();
@@ -163,6 +165,7 @@ export class HybridVisionEngine implements BoardVisionEngine {
     this.classical.setReferenceFrame(frame, fen);
     this.neural.clearCachedProbs();
     this.neuralDirty = true;
+    this.lowConfidenceCooldownUntilMs = 0;
     this.lastNeuralDiffScores = null;
   }
 
@@ -170,6 +173,7 @@ export class HybridVisionEngine implements BoardVisionEngine {
     this.classical.setReferenceFrameLike(frame, fen);
     this.neural.clearCachedProbs();
     this.neuralDirty = true;
+    this.lowConfidenceCooldownUntilMs = 0;
     this.lastNeuralDiffScores = null;
   }
 
@@ -182,6 +186,7 @@ export class HybridVisionEngine implements BoardVisionEngine {
     this.neural.setCorners(corners);
     this.neural.clearCachedProbs();
     this.neuralDirty = true;
+    this.lowConfidenceCooldownUntilMs = 0;
     this.lastNeuralDiffScores = null;
   }
 
@@ -219,6 +224,8 @@ export class HybridVisionEngine implements BoardVisionEngine {
     return false;
   }
 
+  private lowConfidenceCooldownUntilMs = 0;
+
   async processFrame(imageData: ImageData, ctx: VisionFrameContext): Promise<BoardObservation> {
     return this.processFrameLike(imageData, ctx);
   }
@@ -232,6 +239,7 @@ export class HybridVisionEngine implements BoardVisionEngine {
     }
 
     // 1. Always run fast Classical Diff (~2-4ms) for physical change map & motion gate
+    const classicalHadRef = this.classical.hasReferenceFrame();
     const classicalObs = await this.classical.processFrameLike(imageData, ctx);
 
     // Mark neural cache dirty whenever a hand or noticeable motion passes over the board
@@ -244,9 +252,10 @@ export class HybridVisionEngine implements BoardVisionEngine {
       this.wasHandPresent = true;
     }
 
-    // 2. If MobileNetV4 v5 is not ready yet (downloading/compiling/error) or hand is over board,
-    //    return Classical Diff observation immediately so tracking works with zero wait.
-    if (!this.neural.isReady() || classicalObs.isHandPresent) {
+    // 2. If MobileNetV4 v5 is not ready yet (downloading/compiling/error), hand is over board,
+    //    or Classical Diff intentionally withheld diffScores (initial / settling frame before
+    //    capturing a clean BEFORE reference), return immediately without running neural.
+    if (!this.neural.isReady() || classicalObs.isHandPresent || classicalObs.diffScores === null) {
       return {
         ...classicalObs,
         probs: null,
@@ -268,7 +277,7 @@ export class HybridVisionEngine implements BoardVisionEngine {
     if (diffShifted) {
       this.neuralDirty = true;
     }
-    if (isStill && this.neuralDirty) {
+    if (isStill && this.neuralDirty && ctx.timestamp >= this.lowConfidenceCooldownUntilMs) {
       this.neural.forceNextInference();
     }
 
@@ -280,11 +289,24 @@ export class HybridVisionEngine implements BoardVisionEngine {
       const hasProbs = Boolean(neuralObs.probs && neuralObs.probs.length === 64);
       const isFreshNeural = hasProbs && neuralObs.isCached !== true;
 
+      const lowNeuralConfidence = isFreshNeural && neuralObs.confidence < 0.35;
+
       if (isHandPresent) {
         this.wasHandPresent = true;
         this.neuralDirty = true;
+        this.lowConfidenceCooldownUntilMs = 0;
+      } else if (lowNeuralConfidence) {
+        // MobileNetV4 failed to read a clear board (e.g. a motionless hand covering the board):
+        // never keep a freshly captured BEFORE reference from this occluded frame, and throttle
+        // retries so a motionless hovering hand cannot spin WASM back-to-back at 100% CPU.
+        if (ctx.captureReference || !classicalHadRef) {
+          this.classical.clearReferenceFrame();
+        }
+        this.neuralDirty = true;
+        this.lowConfidenceCooldownUntilMs = ctx.timestamp + 450;
       } else if (isFreshNeural && motionScore <= 0.1) {
         this.neuralDirty = false;
+        this.lowConfidenceCooldownUntilMs = 0;
         if (classicalObs.diffScores && classicalObs.diffScores.length === 64) {
           this.lastNeuralDiffScores = Float32Array.from(classicalObs.diffScores);
         }
@@ -292,20 +314,23 @@ export class HybridVisionEngine implements BoardVisionEngine {
 
       // Never fuse stale pre-move neural probs with post-move diffScores while neuralDirty is true
       const emitProbs = !isHandPresent && !this.neuralDirty && hasProbs;
+      const suppressDiffScores = isHandPresent || lowNeuralConfidence;
 
       return {
         timestamp: ctx.timestamp,
         isHandPresent,
         motionScore,
         probs: emitProbs ? neuralObs.probs ?? null : null,
-        diffScores: isHandPresent ? null : classicalObs.diffScores ?? null,
+        diffScores: suppressDiffScores ? null : classicalObs.diffScores ?? null,
         perspectiveBleedDir: classicalObs.perspectiveBleedDir ?? null,
         detectedCorners: neuralObs.detectedCorners ?? classicalObs.detectedCorners,
         confidence: isHandPresent
           ? 0
-          : emitProbs
-            ? 0.65 * neuralObs.confidence + 0.35 * classicalObs.confidence
-            : classicalObs.confidence,
+          : lowNeuralConfidence
+            ? Math.min(neuralObs.confidence, classicalObs.confidence)
+            : emitProbs
+              ? 0.65 * neuralObs.confidence + 0.35 * classicalObs.confidence
+              : classicalObs.confidence,
         isCached: emitProbs ? Boolean(neuralObs.isCached) : undefined,
         rawGlobalDrift: classicalObs.rawGlobalDrift,
         latencyMs: classicalObs.latencyMs + neuralObs.latencyMs,

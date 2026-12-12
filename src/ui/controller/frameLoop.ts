@@ -3,9 +3,6 @@ import type {
   BoardVisionEngine,
 } from '../../types/index.ts';
 import {
-  clientTelemetry,
-} from '../../platform/clientTelemetry.ts';
-import {
   chooseVlmEscalationMode,
   computeBoardFingerprint,
   computeFingerprintDiff,
@@ -82,18 +79,26 @@ export function handleFrameObservation(ctx: ControllerCtx, scope: { cancelled: b
     return;
   }
 
+  const currentSnap = sm.getSnapshot();
   const frameLatencyMs =
     (typeof performance !== 'undefined' ? performance.now() : Date.now()) - frameStartMs;
-  visionLatencyTrackerRef.current?.recordFrame(frameLatencyMs, {
-    engineId: engineIdRef.current,
-    isHandPresent: obs.isHandPresent,
-  });
+  if (currentSnap.phase !== 'GAME_OVER') {
+    visionLatencyTrackerRef.current?.recordFrame(frameLatencyMs, {
+      engineId: engineIdRef.current,
+      isHandPresent: obs.isHandPresent,
+    });
+  }
 
-  const currentSnap = sm.getSnapshot();
   const isStillCleanFrame = !obs.isHandPresent && obs.motionScore <= 0.12;
+  const requiresDiffForRef =
+    engineIdRef.current === 'classical-diff' || engineIdRef.current === 'hybrid-neural';
+  const hasConfidentBoardRead =
+    obs.confidence >= 0.35 &&
+    (requiresDiffForRef ? obs.diffScores != null : obs.diffScores != null || obs.probs != null);
   if (
     shouldCaptureRef &&
     isStillCleanFrame &&
+    hasConfidentBoardRead &&
     currentSnap.gameId === reqGameId &&
     currentSnap.currentFen === frameCtx.fen
   ) {
@@ -102,7 +107,7 @@ export function handleFrameObservation(ctx: ControllerCtx, scope: { cancelled: b
     referenceFrameFenRef.current = frameCtx.fen;
     sm.acknowledgeReferenceFrame();
   }
-  if (isStillCleanFrame) {
+  if (isStillCleanFrame && hasConfidentBoardRead) {
     lastCleanFrameRef.current = { imageData, timestamp: obs.timestamp };
   }
   setLastObservation(obs);
@@ -251,7 +256,8 @@ export function handleFrameObservation(ctx: ControllerCtx, scope: { cancelled: b
         visionLatencyTrackerRef.current?.recordLocalMove();
       }
     }
-    let verifiedFrameForActions: ImageData | null = isStillCleanFrame ? imageData : null;
+    let verifiedFrameForActions: ImageData | null =
+      isStillCleanFrame && hasConfidentBoardRead ? imageData : null;
     const didSubmitMove = actions.some((a) => a.type === 'SUBMIT_MOVE');
     const vlmPending = pendingVlmCommitRef.current;
     if (
@@ -279,12 +285,6 @@ export function handleFrameObservation(ctx: ControllerCtx, scope: { cancelled: b
     pendingVlmCommitRef.current = null;
   }
   setSnapshot(nextSnap);
-  if (nextSnap.phase === 'GAME_OVER') {
-    const summary = visionLatencyTrackerRef.current?.snapshotAndReset();
-    if (summary) {
-      clientTelemetry.record('vision_metrics', { ...summary }, { severity: 'info' });
-    }
-  }
 
   // Kick off one-shot automatic board setup verification on the first clean frame of a new game
   // (fallback for resumed games or when game started bypassing pre-game check)

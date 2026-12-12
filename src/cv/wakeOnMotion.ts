@@ -24,7 +24,7 @@ export interface WakeOnMotionConfig {
   settleMs: number;
   /** Low-rate recovery heartbeat interval (ms) when completely static. Default: 2000. */
   heartbeatMs: number;
-  /** Extra normalized padding added around board corners ROI to catch entering hands. Default: 0.06. */
+  /** Extra normalized padding added around board corners quad. Default: 0 (strictly inside board quad). */
   roiPadding: number;
 }
 
@@ -36,7 +36,7 @@ export const DEFAULT_WAKE_ON_MOTION_CONFIG: WakeOnMotionConfig = {
   handAreaThreshold: 0.18,
   settleMs: 400,
   heartbeatMs: 2000,
-  roiPadding: 0.06,
+  roiPadding: 0,
 };
 
 export type WakeOnMotionReason =
@@ -67,6 +67,8 @@ export interface WakeOnMotionResult {
   isMoving: boolean;
   /** True when large foreground / hand motion is detected over the board ROI. */
   isHandPresent: boolean;
+  /** True while motion recently occurred and has not yet stayed still for `settleMs`. */
+  isSettling: boolean;
   /** True when downstream neural inference should run on this frame. */
   shouldRunInference: boolean;
   /** Diagnostic reason explaining the gating decision. */
@@ -77,51 +79,101 @@ export interface WakeOnMotionResult {
   stats: WakeOnMotionStats;
 }
 
-interface NormalizedRect {
-  x0: number;
-  y0: number;
-  x1: number;
-  y1: number;
+const FULL_FRAME_QUAD: BoardCorners = [
+  [0, 0],
+  [1, 0],
+  [1, 1],
+  [0, 1],
+];
+
+const LONG_GAP_MS = 350;
+
+function isFullFrameQuad(quad: BoardCorners): boolean {
+  return (
+    quad[0][0] === 0 &&
+    quad[0][1] === 0 &&
+    quad[1][0] === 1 &&
+    quad[1][1] === 0 &&
+    quad[2][0] === 1 &&
+    quad[2][1] === 1 &&
+    quad[3][0] === 0 &&
+    quad[3][1] === 1
+  );
 }
 
 function clamp01(v: number): number {
   return v < 0 ? 0 : v > 1 ? 1 : v;
 }
 
-function computeRoiRect(corners: BoardCorners | null | undefined, padding: number): NormalizedRect {
-  if (!corners || corners.length !== 4) {
-    return { x0: 0, y0: 0, x1: 1, y1: 1 };
+/**
+ * Validate that 4 ordered normalized corners form a non-degenerate, non-tiny convex quad.
+ */
+function isValidBoardQuad(corners: BoardCorners | null | undefined): corners is BoardCorners {
+  if (!corners || corners.length !== 4) return false;
+  let sign = 0;
+  let area2 = 0;
+  for (let i = 0; i < 4; i++) {
+    const p0 = corners[i];
+    const p1 = corners[(i + 1) % 4];
+    const p2 = corners[(i + 2) % 4];
+    if (
+      !Number.isFinite(p0[0]) ||
+      !Number.isFinite(p0[1]) ||
+      !Number.isFinite(p1[0]) ||
+      !Number.isFinite(p1[1])
+    ) {
+      return false;
+    }
+    const dx1 = p1[0] - p0[0];
+    const dy1 = p1[1] - p0[1];
+    const dx2 = p2[0] - p1[0];
+    const dy2 = p2[1] - p1[1];
+    const cross = dx1 * dy2 - dy1 * dx2;
+    if (Math.abs(cross) < 1e-7) return false;
+    const s = cross > 0 ? 1 : -1;
+    if (sign === 0) sign = s;
+    else if (sign !== s) return false;
+    area2 += p0[0] * p1[1] - p1[0] * p0[1];
   }
-  let minX = 1;
-  let minY = 1;
-  let maxX = 0;
-  let maxY = 0;
-  for (const [x, y] of corners) {
-    if (x < minX) minX = x;
-    if (y < minY) minY = y;
-    if (x > maxX) maxX = x;
-    if (y > maxY) maxY = y;
+  // Require at least ~5% x 5% of frame area so degenerate/tiny quads fall back to full frame
+  return Math.abs(area2) * 0.5 >= 0.0025;
+}
+
+function resolveQuad(corners?: BoardCorners | null): BoardCorners {
+  if (isValidBoardQuad(corners)) {
+    return [
+      [corners[0][0], corners[0][1]],
+      [corners[1][0], corners[1][1]],
+      [corners[2][0], corners[2][1]],
+      [corners[3][0], corners[3][1]],
+    ];
   }
-  if (maxX - minX < 0.05 || maxY - minY < 0.05) {
-    return { x0: 0, y0: 0, x1: 1, y1: 1 };
+  return FULL_FRAME_QUAD;
+}
+
+function maxCornerShift(a: BoardCorners, b: BoardCorners): number {
+  let maxShift = 0;
+  for (let i = 0; i < 4; i++) {
+    const dx = Math.abs(a[i][0] - b[i][0]);
+    const dy = Math.abs(a[i][1] - b[i][1]);
+    const d = dx > dy ? dx : dy;
+    if (d > maxShift) maxShift = d;
   }
-  return {
-    x0: clamp01(minX - padding),
-    y0: clamp01(minY - padding),
-    x1: clamp01(maxX + padding),
-    y1: clamp01(maxY + padding),
-  };
+  return maxShift;
 }
 
 /**
  * Downsample an RGBA frame onto a `size x size` grayscale Uint8Array over the board ROI.
+ * When `corners` is a valid convex quadrilateral, samples strictly inside the board quad
+ * via bilinear interpolation across `[c0, c1, c2, c3]` (excluding oblique table/torso wedges).
+ * Falls back to full-frame sampling when `corners` is absent or invalid.
  * Also returns the mean luminance of the sampled patch for illumination-shift compensation.
  */
 export function downsampleGrayscaleRoi(
   imageData: ImageDataLike,
   size = 160,
   corners?: BoardCorners | null,
-  padding = 0.06
+  padding = 0
 ): { gray: Uint8Array; meanLuma: number; size: number } {
   const { data, width, height } = imageData;
   const count = size * size;
@@ -131,31 +183,56 @@ export function downsampleGrayscaleRoi(
     return { gray, meanLuma: 0, size };
   }
 
-  const roi = computeRoiRect(corners, padding);
-  const rx0 = roi.x0 * width;
-  const ry0 = roi.y0 * height;
-  const rw = Math.max(1, (roi.x1 - roi.x0) * width);
-  const rh = Math.max(1, (roi.y1 - roi.y0) * height);
+  const hasValidQuad = isValidBoardQuad(corners);
+  const quad = hasValidQuad ? corners : FULL_FRAME_QUAD;
+  const pad = hasValidQuad && !isFullFrameQuad(quad) && padding > 0 ? padding : 0;
+  const span = 1 + 2 * pad;
+
+  const [c0, c1, c2, c3] = quad;
+  const x0 = c0[0] * width;
+  const y0 = c0[1] * height;
+  const x1 = c1[0] * width;
+  const y1 = c1[1] * height;
+  const x2 = c2[0] * width;
+  const y2 = c2[1] * height;
+  const x3 = c3[0] * width;
+  const y3 = c3[1] * height;
+
+  const maxX = width - 1;
+  const maxY = height - 1;
+  const uStart = -pad + (0.5 / size) * span;
+  const du = span / size;
 
   let sum = 0;
   let dstIdx = 0;
   for (let y = 0; y < size; y++) {
-    const sy = Math.min(height - 1, Math.max(0, Math.floor(ry0 + ((y + 0.5) / size) * rh)));
-    const rowOffset = sy * width;
+    const v = -pad + ((y + 0.5) / size) * span;
+    const omv = 1 - v;
+    const lx = omv * x0 + v * x3;
+    const ly = omv * y0 + v * y3;
+    const rx = omv * x1 + v * x2;
+    const ry = omv * y1 + v * y2;
+
+    const dx = (rx - lx) * du;
+    const dy = (ry - ly) * du;
+    let sx = lx + (rx - lx) * uStart;
+    let sy = ly + (ry - ly) * uStart;
+
     for (let x = 0; x < size; x++) {
-      const sx = Math.min(width - 1, Math.max(0, Math.floor(rx0 + ((x + 0.5) / size) * rw)));
-      const p = (rowOffset + sx) * 4;
+      const ix = sx < 0 ? 0 : sx > maxX ? maxX : Math.floor(sx);
+      const iy = sy < 0 ? 0 : sy > maxY ? maxY : Math.floor(sy);
+      const p = (iy * width + ix) * 4;
       // Integer approximation of Rec.601 luminance: 0.299R + 0.587G + 0.114B
       const luma = (77 * data[p] + 150 * data[p + 1] + 29 * data[p + 2]) >> 8;
       gray[dstIdx++] = luma;
       sum += luma;
+      sx += dx;
+      sy += dy;
     }
   }
 
   return { gray, meanLuma: sum / count, size };
 }
-
-const HAND_HOLD_MAX_STILL_MS = 5000;
 
 interface FrameDiffMetrics {
   motionScore: number;
@@ -171,8 +248,31 @@ function computeFrameDiffMetrics(
   size: number,
   thresh: number
 ): FrameDiffMetrics {
-  const meanShift = curMeanLuma - refMeanLuma;
   const n = curGray.length;
+  let curVarSum = 0;
+  let refVarSum = 0;
+  let covSum = 0;
+  for (let i = 0; i < n; i++) {
+    const dc = curGray[i] - curMeanLuma;
+    const dr = refGray[i] - refMeanLuma;
+    curVarSum += dc * dc;
+    refVarSum += dr * dr;
+    covSum += dc * dr;
+  }
+  const rawCurStd = Math.sqrt(curVarSum / n);
+  const rawRefStd = Math.sqrt(refVarSum / n);
+  // Only apply contrast-gain normalization when the two frames remain strongly correlated
+  // (global exposure / shadow shifts keep Pearson r >= 0.94, whereas a uniform hand occluding
+  // a textured board drops r below 0.85 and must NOT contract expected reference contrast).
+  let gain = 1;
+  if (rawCurStd >= 12 && rawRefStd >= 12) {
+    const corr = covSum / (n * rawCurStd * rawRefStd);
+    if (corr >= 0.88) {
+      const rawGain = rawCurStd / rawRefStd;
+      gain = rawGain < 0.7 ? 0.7 : rawGain > 1.45 ? 1.45 : rawGain;
+    }
+  }
+
   let absDiffSum = 0;
   let changedCount = 0;
   let borderChangedCount = 0;
@@ -180,7 +280,8 @@ function computeFrameDiffMetrics(
   const borderBand = Math.max(4, Math.floor(size * 0.08));
 
   for (let i = 0; i < n; i++) {
-    const diff = Math.abs(curGray[i] - refGray[i] - meanShift);
+    const expected = (refGray[i] - refMeanLuma) * gain + curMeanLuma;
+    const diff = Math.abs(curGray[i] - expected);
     absDiffSum += diff;
     const isChanged = diff >= thresh;
     if (isChanged) {
@@ -216,9 +317,10 @@ function computeFrameDiffMetrics(
 /**
  * Ultra-cheap Wake-on-Motion stillness gate for event-driven neural inference.
  *
- * - Compares 160x160 illumination-compensated grayscale ROI frames.
- * - Flags active motion and hand-in-frame intrusion (preserving the pre-hand baseline so
- *   a motionless hovering hand never clears `isHandPresent` prematurely).
+ * - Compares 160x160 illumination-compensated grayscale frames sampled strictly inside the
+ *   calibrated board quadrilateral (avoiding false triggers from torso/table outside the board).
+ * - Uses pure inter-frame motion/hand gating with long-gap drift tolerance so post-move shadow
+ *   gradients or WASM inference stalls never lock out move detection.
  * - Suppresses expensive neural inference while static (>85-90% of a typical game),
  *   waking inference once motion settles for `settleMs` (350-500ms) plus a low-rate
  *   `heartbeatMs` (2s) recovery pulse.
@@ -227,12 +329,8 @@ export class WakeOnMotionGate {
   private readonly config: WakeOnMotionConfig;
   private prevGray: Uint8Array | null = null;
   private prevMeanLuma = 0;
-  private prevRoi: NormalizedRect | null = null;
-
-  /** Snapshot of the last clean pre-hand frame so hovering hands keep `isHandPresent = true`. */
-  private preHandGray: Uint8Array | null = null;
-  private preHandMeanLuma = 0;
-  private handStillSinceMs: number | null = null;
+  private prevQuad: BoardCorners | null = null;
+  private prevTimestampMs: number | null = null;
 
   private pendingPostMotionInference = false;
   private stillSinceMs: number | null = null;
@@ -259,10 +357,8 @@ export class WakeOnMotionGate {
   reset(): void {
     this.prevGray = null;
     this.prevMeanLuma = 0;
-    this.prevRoi = null;
-    this.preHandGray = null;
-    this.preHandMeanLuma = 0;
-    this.handStillSinceMs = null;
+    this.prevQuad = null;
+    this.prevTimestampMs = null;
     this.pendingPostMotionInference = false;
     this.stillSinceMs = null;
     this.lastInferenceAtMs = null;
@@ -276,29 +372,22 @@ export class WakeOnMotionGate {
    * Re-anchor the grayscale ROI baseline to new board corners on the current frame
    * without counting an extra frame or forcing a redundant neural inference.
    */
-  updateBaseline(imageData: ImageDataLike, corners?: BoardCorners | null): void {
-    const roi = computeRoiRect(corners, this.config.roiPadding);
-    const activeCorners: BoardCorners | null =
-      roi.x0 === 0 && roi.y0 === 0 && roi.x1 === 1 && roi.y1 === 1
-        ? null
-        : [
-            [roi.x0, roi.y0],
-            [roi.x1, roi.y0],
-            [roi.x1, roi.y1],
-            [roi.x0, roi.y1],
-          ];
+  updateBaseline(
+    imageData: ImageDataLike,
+    corners?: BoardCorners | null,
+    timestampMs?: number
+  ): void {
+    const quad = resolveQuad(corners);
     const { gray, meanLuma } = downsampleGrayscaleRoi(
       imageData,
       this.config.sampleSize,
-      activeCorners,
-      0
+      quad,
+      this.config.roiPadding
     );
     this.prevGray = gray;
     this.prevMeanLuma = meanLuma;
-    this.prevRoi = roi;
-    this.preHandGray = null;
-    this.preHandMeanLuma = 0;
-    this.handStillSinceMs = null;
+    this.prevQuad = quad;
+    this.prevTimestampMs = timestampMs ?? null;
   }
 
   getStats(): WakeOnMotionStats {
@@ -320,39 +409,24 @@ export class WakeOnMotionGate {
   ): WakeOnMotionResult {
     this.totalFrames++;
 
-    const roi = computeRoiRect(corners, this.config.roiPadding);
+    const quad = resolveQuad(corners);
     const roiShiftedSignificantly =
-      this.prevRoi !== null &&
-      (Math.abs(roi.x0 - this.prevRoi.x0) > 0.06 ||
-        Math.abs(roi.y0 - this.prevRoi.y0) > 0.06 ||
-        Math.abs(roi.x1 - this.prevRoi.x1) > 0.06 ||
-        Math.abs(roi.y1 - this.prevRoi.y1) > 0.06);
+      this.prevQuad !== null && maxCornerShift(quad, this.prevQuad) > 0.06;
 
-    const activeRoi = this.prevRoi && !roiShiftedSignificantly ? this.prevRoi : roi;
-    const activeCorners: BoardCorners | null =
-      activeRoi.x0 === 0 && activeRoi.y0 === 0 && activeRoi.x1 === 1 && activeRoi.y1 === 1
-        ? null
-        : [
-            [activeRoi.x0, activeRoi.y0],
-            [activeRoi.x1, activeRoi.y0],
-            [activeRoi.x1, activeRoi.y1],
-            [activeRoi.x0, activeRoi.y1],
-          ];
+    const activeQuad = this.prevQuad && !roiShiftedSignificantly ? this.prevQuad : quad;
     const { gray, meanLuma } = downsampleGrayscaleRoi(
       imageData,
       this.config.sampleSize,
-      activeCorners,
-      0
+      activeQuad,
+      this.config.roiPadding
     );
 
     // First frame or ROI changed significantly -> run initial baseline inference
     if (!this.prevGray || roiShiftedSignificantly) {
       this.prevGray = gray;
       this.prevMeanLuma = meanLuma;
-      this.prevRoi = activeRoi;
-      this.preHandGray = null;
-      this.preHandMeanLuma = 0;
-      this.handStillSinceMs = null;
+      this.prevQuad = activeQuad;
+      this.prevTimestampMs = timestampMs;
       this.stillSinceMs = timestampMs;
       this.lastInferenceAtMs = timestampMs;
       this.pendingPostMotionInference = false;
@@ -364,6 +438,7 @@ export class WakeOnMotionGate {
         changedAreaRatio: 0,
         isMoving: false,
         isHandPresent: false,
+        isSettling: false,
         shouldRunInference: true,
         reason: 'initial',
         stillDurationMs: 0,
@@ -373,6 +448,8 @@ export class WakeOnMotionGate {
 
     const size = this.config.sampleSize;
     const thresh = this.config.pixelDeltaThreshold;
+    const isLongGap =
+      this.prevTimestampMs !== null && timestampMs - this.prevTimestampMs > LONG_GAP_MS;
 
     // Illumination-compensated inter-frame diff (removes global auto-exposure flicker)
     const inter = computeFrameDiffMetrics(
@@ -385,69 +462,37 @@ export class WakeOnMotionGate {
     );
 
     const interIsMoving = inter.motionScore >= this.config.motionThreshold;
-    const interIsHand =
-      inter.motionScore >= this.config.handMotionThreshold ||
-      inter.changedAreaRatio >= this.config.handAreaThreshold ||
-      (interIsMoving && inter.borderRatio >= 0.25);
-
-    let isHandPresent = false;
-    let motionScore = inter.motionScore;
-    let changedAreaRatio = inter.changedAreaRatio;
-
-    if (this.preHandGray !== null) {
-      // Compare against the clean pre-hand frame so a hovering motionless hand stays flagged
-      const vsPre = computeFrameDiffMetrics(
+    let isHandPresent: boolean;
+    if (isLongGap) {
+      // After a long inter-frame gap (e.g. ~500ms WASM inference pass), require stronger
+      // local contrast delta to flag hand intrusion so moderate lighting/shadow drift does
+      // not falsely trigger "Hand in Frame" while real sudden hand entry still pauses tracking.
+      const strictMetrics = computeFrameDiffMetrics(
         gray,
         meanLuma,
-        this.preHandGray,
-        this.preHandMeanLuma,
+        this.prevGray,
+        this.prevMeanLuma,
         size,
-        thresh
+        Math.round(thresh * 1.6)
       );
-      const stillOccluded =
-        vsPre.motionScore >= this.config.handMotionThreshold ||
-        vsPre.changedAreaRatio >= this.config.handAreaThreshold ||
-        vsPre.borderRatio >= 0.25;
-
-      if (stillOccluded) {
-        if (!interIsMoving) {
-          if (this.handStillSinceMs === null) {
-            this.handStillSinceMs = timestampMs;
-          }
-          if (timestampMs - this.handStillSinceMs >= HAND_HOLD_MAX_STILL_MS) {
-            // Permanent scene shift (e.g., bumped tripod) -> release hand lock so tracking recovers
-            this.preHandGray = null;
-            this.preHandMeanLuma = 0;
-            this.handStillSinceMs = null;
-            isHandPresent = false;
-          } else {
-            isHandPresent = true;
-            motionScore = Math.max(motionScore, vsPre.motionScore);
-            changedAreaRatio = Math.max(changedAreaRatio, vsPre.changedAreaRatio);
-          }
-        } else {
-          this.handStillSinceMs = null;
-          isHandPresent = true;
-          motionScore = Math.max(motionScore, vsPre.motionScore);
-          changedAreaRatio = Math.max(changedAreaRatio, vsPre.changedAreaRatio);
-        }
-      } else {
-        // Board returned close to pre-hand baseline (or cleanly changed by a small chess move) -> hand exited
-        this.preHandGray = null;
-        this.preHandMeanLuma = 0;
-        this.handStillSinceMs = null;
-        isHandPresent = false;
-      }
-    } else if (interIsHand) {
-      // Hand just entered -> freeze pre-hand clean baseline (do not overwrite it while hand is present)
-      this.preHandGray = this.prevGray;
-      this.preHandMeanLuma = this.prevMeanLuma;
-      this.handStillSinceMs = null;
-      isHandPresent = true;
+      isHandPresent =
+        strictMetrics.motionScore >= Math.max(this.config.handMotionThreshold * 1.5, 0.28) ||
+        strictMetrics.changedAreaRatio >= Math.max(this.config.handAreaThreshold * 1.5, 0.3) ||
+        (strictMetrics.motionScore >= this.config.motionThreshold &&
+          strictMetrics.borderRatio >= 0.3);
+    } else {
+      isHandPresent =
+        inter.motionScore >= this.config.handMotionThreshold ||
+        inter.changedAreaRatio >= this.config.handAreaThreshold ||
+        (interIsMoving && inter.borderRatio >= 0.25);
     }
+
+    const motionScore = inter.motionScore;
+    const changedAreaRatio = inter.changedAreaRatio;
 
     this.prevGray = gray;
     this.prevMeanLuma = meanLuma;
+    this.prevTimestampMs = timestampMs;
 
     const isMoving = interIsMoving || isHandPresent;
 
@@ -460,6 +505,7 @@ export class WakeOnMotionGate {
         changedAreaRatio,
         isMoving: true,
         isHandPresent,
+        isSettling: true,
         shouldRunInference: false,
         reason: 'skipped_motion',
         stillDurationMs: 0,
@@ -467,9 +513,12 @@ export class WakeOnMotionGate {
       };
     }
 
-    // Frame is still
-    if (this.stillSinceMs === null) {
+    // Frame is still (re-anchor timers if wall-clock Date.now() jumped backwards)
+    if (this.stillSinceMs === null || timestampMs < this.stillSinceMs) {
       this.stillSinceMs = timestampMs;
+    }
+    if (this.lastInferenceAtMs !== null && timestampMs < this.lastInferenceAtMs) {
+      this.lastInferenceAtMs = timestampMs;
     }
     const stillDurationMs = Math.max(0, timestampMs - this.stillSinceMs);
 
@@ -483,6 +532,7 @@ export class WakeOnMotionGate {
         changedAreaRatio,
         isMoving: false,
         isHandPresent: false,
+        isSettling: false,
         shouldRunInference: true,
         reason: 'forced',
         stillDurationMs,
@@ -500,6 +550,7 @@ export class WakeOnMotionGate {
         changedAreaRatio,
         isMoving: false,
         isHandPresent: false,
+        isSettling: false,
         shouldRunInference: true,
         reason: 'settled_after_motion',
         stillDurationMs,
@@ -522,6 +573,7 @@ export class WakeOnMotionGate {
         changedAreaRatio,
         isMoving: false,
         isHandPresent: false,
+        isSettling: false,
         shouldRunInference: true,
         reason: 'heartbeat',
         stillDurationMs,
@@ -535,6 +587,7 @@ export class WakeOnMotionGate {
       changedAreaRatio,
       isMoving: false,
       isHandPresent: false,
+      isSettling: this.pendingPostMotionInference,
       shouldRunInference: false,
       reason: 'skipped_static',
       stillDurationMs,

@@ -3,6 +3,9 @@ import type {
   MoveDetail,
 } from '../../types/index.ts';
 import {
+  clientTelemetry,
+} from '../../platform/clientTelemetry.ts';
+import {
   SimulatedCameraEngine,
   hasObservationBoardChange,
 } from '../../cv/index.ts';
@@ -22,6 +25,7 @@ export function applySyncActions(
   const {
     stateMachineRef,
     audioManagerRef,
+    visionLatencyTrackerRef,
     visionEngineRef,
     captureRefNextFrameRef,
     lastRejectedMoveRef,
@@ -204,6 +208,12 @@ export function applySyncActions(
       }
 
       case 'PHASE_CHANGED': {
+        if (action.from !== 'GAME_OVER' && action.to === 'GAME_OVER') {
+          const summary = visionLatencyTrackerRef.current?.snapshotAndReset();
+          if (summary) {
+            clientTelemetry.record('vision_metrics', { ...summary }, { severity: 'info' });
+          }
+        }
         break;
       }
     }

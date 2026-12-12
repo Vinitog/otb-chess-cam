@@ -719,10 +719,13 @@ export class ClassicalDiffEngine implements BoardVisionEngine {
     const warped = warpBoardGrid(imageData, activeCorners, this.gridSize);
     const features = extractBoardFeatures(warped, this.innerCropFraction);
 
-    // Never snapshot referenceFeatures while moving, hand-occluded, or on the unverified
-    // 'initial' frame (wait for settled stillness unless setReferenceFrame was called explicitly).
+    // Never snapshot referenceFeatures while moving, hand-occluded, still settling after
+    // recent motion, or on the unverified 'initial' frame (unless setReferenceFrame was called explicitly).
     const canSnapshotReference =
-      !motion.isMoving && !motion.isHandPresent && motion.reason !== 'initial';
+      !motion.isMoving &&
+      !motion.isHandPresent &&
+      !motion.isSettling &&
+      motion.reason !== 'initial';
 
     if (this.pendingReferenceCapture || !this.referenceFeatures) {
       if (!canSnapshotReference) {

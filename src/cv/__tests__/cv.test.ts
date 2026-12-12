@@ -252,6 +252,181 @@ describe('WakeOnMotionGate', () => {
     expect(res.isHandPresent).toBe(false);
     expect(res.motionScore).toBeLessThan(0.12);
   });
+
+  it('ignores heavy torso/background motion outside the calibrated trapezoidal board quad', () => {
+    // Oblique trapezoid in the center/left of a portrait frame: large wedges of the axis-aligned
+    // bounding box (top-left, top-right, above rank 8) lie completely outside the board quad.
+    const width = 240;
+    const height = 320;
+    const quad: BoardCorners = [
+      [0.24, 0.28], // a8 (narrower far top edge)
+      [0.64, 0.30], // h8
+      [0.82, 0.84], // h1 (wider near bottom edge)
+      [0.10, 0.82], // a1
+    ];
+
+    const pointInQuad = (nx: number, ny: number): boolean => {
+      // All cross products have the same sign for interior points of a CW convex quad
+      let sign = 0;
+      for (let i = 0; i < 4; i++) {
+        const a = quad[i];
+        const b = quad[(i + 1) % 4];
+        const cross = (b[0] - a[0]) * (ny - a[1]) - (b[1] - a[1]) * (nx - a[0]);
+        const s = cross >= 0 ? 1 : -1;
+        if (sign === 0) sign = s;
+        else if (sign !== s) return false;
+      }
+      return true;
+    };
+
+    const makeFrame = (bgPhase: number): ImageDataLike => {
+      const data = new Uint8ClampedArray(width * height * 4);
+      for (let y = 0; y < height; y++) {
+        const ny = (y + 0.5) / height;
+        for (let x = 0; x < width; x++) {
+          const nx = (x + 0.5) / width;
+          const p = (y * width + x) * 4;
+          if (pointInQuad(nx, ny)) {
+            // Static chessboard interior
+            const checker = ((Math.floor(nx * 16) + Math.floor(ny * 16)) & 1) === 0;
+            const v = checker ? 200 : 88;
+            data[p] = v;
+            data[p + 1] = v;
+            data[p + 2] = v;
+          } else {
+            // Heavy torso/shirt/head motion everywhere outside the quad (including bounding-box wedges!)
+            const v = bgPhase === 0 ? 25 : 235;
+            data[p] = v;
+            data[p + 1] = bgPhase === 0 ? 40 : 210;
+            data[p + 2] = bgPhase === 0 ? 60 : 190;
+          }
+          data[p + 3] = 255;
+        }
+      }
+      return { data, width, height };
+    };
+
+    const gate = new WakeOnMotionGate({ settleMs: 400, heartbeatMs: 5000 });
+    const f0 = makeFrame(0);
+    const f1 = makeFrame(1);
+
+    const init = gate.evaluate(f0, 1000, quad);
+    expect(init.reason).toBe('initial');
+
+    // Massive luminance flip everywhere outside the trapezoid MUST NOT trigger motion or hand!
+    const res1 = gate.evaluate(f1, 1100, quad);
+    expect(res1.isHandPresent).toBe(false);
+    expect(res1.isMoving).toBe(false);
+    expect(res1.motionScore).toBeLessThan(0.02);
+
+    const res2 = gate.evaluate(f0, 1200, quad);
+    expect(res2.isHandPresent).toBe(false);
+    expect(res2.isMoving).toBe(false);
+  });
+
+  it('clears isHandPresent immediately after a hand leaves a moved piece + directional shadow gradient', () => {
+    const corners: BoardCorners = [
+      [0.1, 0.1],
+      [0.9, 0.1],
+      [0.9, 0.9],
+      [0.1, 0.9],
+    ];
+    const clean = renderSyntheticBoardImage({ fen: STARTING_FEN, boardMargin: 0.1 });
+    const withHand = renderSyntheticBoardImage({
+      fen: STARTING_FEN,
+      boardMargin: 0.1,
+      handRect: { x0: 0.2, y0: 0.15, x1: 0.85, y1: 0.85 },
+    });
+
+    // After move (f1e2-style shift) + realistic directional body shadow gradient:
+    // -16 luma on one side transitioning to +22 luma on the opposite side.
+    const afterMoveBase = renderSyntheticBoardImage({
+      fen: 'rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1',
+      boardMargin: 0.1,
+    });
+    const afterMoveShadowData = new Uint8ClampedArray(afterMoveBase.data.length);
+    for (let y = 0; y < afterMoveBase.height; y++) {
+      for (let x = 0; x < afterMoveBase.width; x++) {
+        const u = x / Math.max(1, afterMoveBase.width - 1);
+        const shift = -16 + 38 * u; // -16 on left edge -> +22 on right edge
+        const p = (y * afterMoveBase.width + x) * 4;
+        afterMoveShadowData[p] = clampByte(afterMoveBase.data[p] + shift);
+        afterMoveShadowData[p + 1] = clampByte(afterMoveBase.data[p + 1] + shift);
+        afterMoveShadowData[p + 2] = clampByte(afterMoveBase.data[p + 2] + shift);
+        afterMoveShadowData[p + 3] = 255;
+      }
+    }
+    const afterMoveWithShadow: ImageDataLike = {
+      data: afterMoveShadowData,
+      width: afterMoveBase.width,
+      height: afterMoveBase.height,
+    };
+
+    const gate = new WakeOnMotionGate({ settleMs: 400, heartbeatMs: 5000 });
+    gate.evaluate(clean, 1000, corners);
+
+    // Hand sweeps across board -> flagged
+    const handRes = gate.evaluate(withHand, 1100, corners);
+    expect(handRes.isHandPresent).toBe(true);
+
+    // Hand exits leaving moved piece + shadow gradient (transition frame)
+    const exitRes = gate.evaluate(afterMoveWithShadow, 1200, corners);
+    expect(exitRes.isMoving).toBe(true);
+
+    // First settled frame (100ms later, well under old 5000ms lock!) -> isHandPresent MUST clear immediately!
+    const settled1 = gate.evaluate(afterMoveWithShadow, 1300, corners);
+    expect(settled1.isHandPresent).toBe(false);
+    expect(settled1.isMoving).toBe(false);
+    expect(settled1.isSettling).toBe(true);
+
+    // After settleMs (400ms), wakes neural inference cleanly (no 5-second lockout!)
+    const wake = gate.evaluate(afterMoveWithShadow, 1750, corners);
+    expect(wake.isHandPresent).toBe(false);
+    expect(wake.shouldRunInference).toBe(true);
+    expect(wake.reason).toBe('settled_after_motion');
+  });
+
+  it('tolerates moderate shadow drift across a >250ms WASM gap while still flagging a real hand entry', () => {
+    const corners: BoardCorners = [
+      [0.1, 0.1],
+      [0.9, 0.1],
+      [0.9, 0.9],
+      [0.1, 0.9],
+    ];
+    const base = renderSyntheticBoardImage({ fen: STARTING_FEN, boardMargin: 0.1 });
+
+    // Moderate directional shadow drift (-15 to +18 across frame) accumulated over a 500ms WASM stall
+    const driftedData = new Uint8ClampedArray(base.data.length);
+    for (let y = 0; y < base.height; y++) {
+      for (let x = 0; x < base.width; x++) {
+        const u = x / Math.max(1, base.width - 1);
+        const shift = -15 + 33 * u;
+        const p = (y * base.width + x) * 4;
+        driftedData[p] = clampByte(base.data[p] + shift);
+        driftedData[p + 1] = clampByte(base.data[p + 1] + shift);
+        driftedData[p + 2] = clampByte(base.data[p + 2] + shift);
+        driftedData[p + 3] = 255;
+      }
+    }
+    const drifted: ImageDataLike = { data: driftedData, width: base.width, height: base.height };
+    const withHand = renderSyntheticBoardImage({
+      fen: STARTING_FEN,
+      boardMargin: 0.1,
+      handRect: { x0: 0.2, y0: 0.15, x1: 0.85, y1: 0.85 },
+    });
+
+    const gate = new WakeOnMotionGate({ settleMs: 400, heartbeatMs: 5000 });
+    gate.evaluate(base, 1000, corners);
+
+    // 500ms gap with moderate drift -> NOT falsely flagged as Hand in Frame
+    const driftRes = gate.evaluate(drifted, 1500, corners);
+    expect(driftRes.isHandPresent).toBe(false);
+
+    // 500ms gap with a real hand covering the board -> STILL flagged as Hand in Frame & moving!
+    const handRes = gate.evaluate(withHand, 2000, corners);
+    expect(handRes.isHandPresent).toBe(true);
+    expect(handRes.isMoving).toBe(true);
+  });
 });
 
 /* ============================================================================
@@ -584,12 +759,13 @@ describe('ClassicalDiffEngine', () => {
     expect(handObs.isHandPresent).toBe(true);
     expect(engine.hasReferenceFrame()).toBe(false);
 
-    // Hand hovers motionless on next frame -> WakeOnMotion keeps isHandPresent=true, still NO snapshot
+    // Brief motionless pause 85ms after hand enters (before settleMs) -> still settling, so NO snapshot!
     const hoverObs = await engine.processFrameLike(
       handImg,
       makeCtx({ timestamp: 1185, corners: shiftedCorners, captureReference: true })
     );
-    expect(hoverObs.isHandPresent).toBe(true);
+    expect(hoverObs.diffScores).toBeNull();
+    expect(hoverObs.confidence).toBe(0);
     expect(engine.hasReferenceFrame()).toBe(false);
   });
 
@@ -1127,7 +1303,7 @@ describe('Vision engine factory & HybridVisionEngine', () => {
  * ========================================================================== */
 
 describe('Adversarial Review Hardening (CV, Homography, Neural, Hybrid)', () => {
-  it('WakeOnMotionGate keeps isHandPresent=true while a hand hovers motionless across multiple frames (C9)', () => {
+  it('WakeOnMotionGate uses pure inter-frame gating: flags active hand motion, waits for settleMs, and wakes without a 5s hold lock (C9)', () => {
     const gate = new WakeOnMotionGate({ settleMs: 400, heartbeatMs: 5000 });
     const clean = renderSyntheticBoardImage({ fen: STARTING_FEN });
     const withHand = renderSyntheticBoardImage({
@@ -1141,24 +1317,28 @@ describe('Adversarial Review Hardening (CV, Homography, Neural, Hybrid)', () => 
     gate.evaluate(clean, 1000);
     const enter = gate.evaluate(withHand, 1200);
     expect(enter.isHandPresent).toBe(true);
+    expect(enter.isSettling).toBe(true);
 
-    // Identical motionless hovering frames 85ms apart MUST stay flagged as isHandPresent!
-    for (let t = 1285; t <= 1625; t += 85) {
-      const hover = gate.evaluate(withHand, t);
-      expect(hover.isHandPresent).toBe(true);
-      expect(hover.shouldRunInference).toBe(false);
+    // While still settling (< settleMs after motion), inference stays suppressed without holding isHandPresent forever
+    for (let t = 1285; t <= 1540; t += 85) {
+      const settling = gate.evaluate(withHand, t);
+      expect(settling.isHandPresent).toBe(false);
+      expect(settling.isSettling).toBe(true);
+      expect(settling.shouldRunInference).toBe(false);
     }
 
-    // Hand leaves with e2e4 played -> exit transition still moving, then settles cleanly
+    // Hand leaves with e2e4 played -> exit transition flags motion, then settles cleanly after settleMs
     const exit = gate.evaluate(afterE4, 1750);
     expect(exit.isMoving).toBe(true);
-    expect(exit.isHandPresent).toBe(false);
+    expect(exit.shouldRunInference).toBe(false);
 
     const still1 = gate.evaluate(afterE4, 1850);
     expect(still1.isMoving).toBe(false);
     expect(still1.isHandPresent).toBe(false);
+    expect(still1.isSettling).toBe(true);
     const wake = gate.evaluate(afterE4, 2300);
     expect(wake.shouldRunInference).toBe(true);
+    expect(wake.isSettling).toBe(false);
     expect(wake.reason).toBe('settled_after_motion');
   });
 
@@ -1519,5 +1699,118 @@ describe('Adversarial Review Hardening (CV, Homography, Neural, Hybrid)', () => 
 
     await hybrid.dispose();
   });
+
+  it('WakeOnMotionGate detects a mid-tone hand on a dim/wooden board without gain contraction hiding it, and preserves border detection at 3.5 FPS', () => {
+    const w = 160;
+    const h = 160;
+    const makeDimBoard = (withHand: boolean, borderOnly = false): ImageDataLike => {
+      const data = new Uint8ClampedArray(w * h * 4);
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const sq = ((x >> 4) + (y >> 4)) & 1;
+          let v = sq === 0 ? 78 : 114;
+          if (withHand && !borderOnly && x < w / 2) {
+            v = 96; // mid-tone uniform hand covering 50% of dim board
+          }
+          if (withHand && borderOnly && y < 22) {
+            v = 190; // bright arm entering top border at 3.5 FPS
+          }
+          const p = (y * w + x) * 4;
+          data[p] = v;
+          data[p + 1] = v;
+          data[p + 2] = v;
+          data[p + 3] = 255;
+        }
+      }
+      return { data, width: w, height: h };
+    };
+
+    const gate = new WakeOnMotionGate();
+    const clean = makeDimBoard(false);
+    const halfHand = makeDimBoard(true, false);
+    gate.evaluate(clean, 1000, null);
+    const handRes = gate.evaluate(halfHand, 1085, null);
+    expect(handRes.isHandPresent).toBe(true);
+
+    // Slow 3.5 FPS device (dt = 285ms < 350ms LONG_GAP_MS) must still catch border entry
+    const slowGate = new WakeOnMotionGate();
+    slowGate.evaluate(clean, 1000, null);
+    const borderRes = slowGate.evaluate(makeDimBoard(true, true), 1285, null);
+    expect(borderRes.isHandPresent).toBe(true);
+  });
+
+  it('HybridVisionEngine skips neural on classical initial/settling frames and clears occluded ref + suppresses diffScores + throttles WASM on lowNeuralConfidence', async () => {
+    const corners: BoardCorners = [
+      [0.1, 0.1],
+      [0.9, 0.1],
+      [0.9, 0.9],
+      [0.1, 0.9],
+    ];
+    const startFrame = renderSyntheticBoardImage({
+      fen: STARTING_FEN,
+      width: 160,
+      height: 160,
+      boardMargin: 0.1,
+    });
+    const runSpy = vi.fn(async () => {
+      // Flat uniform probabilities (1/13) -> low confidence (~0.07 < 0.35)
+      const flat = new Float32Array(64 * 13).fill(1 / 13);
+      return [flat];
+    });
+    const neural = new NeuralWasmEngine({
+      corners,
+      runner: {
+        init: async () => ({ threaded: false }),
+        run: runSpy,
+        dispose: () => {},
+      },
+    });
+    const classical = new ClassicalDiffEngine({ corners });
+    const hybrid = new HybridVisionEngine({ corners, classicalEngine: classical, neuralEngine: neural });
+    await hybrid.init();
+    await hybrid.startNeuralInit();
+
+    // Frame 1 (initial, no reference yet): Classical refuses capture (diffScores=null) -> Hybrid MUST return early without running neural!
+    const f1 = await hybrid.processFrameLike(
+      startFrame,
+      makeCtx({ timestamp: 1000, corners, captureReference: true })
+    );
+    expect(f1.diffScores).toBeNull();
+    expect(f1.probs).toBeNull();
+    expect(f1.confidence).toBe(0);
+    expect(runSpy).not.toHaveBeenCalled();
+    expect(classical.hasReferenceFrame()).toBe(false);
+
+    // Frame 2 (still, captureReference: false, classical had NO ref -> classical snapshots, neural returns low confidence < 0.35):
+    // Hybrid MUST clear the occluded classical reference, suppress diffScores, and cap confidence < 0.35!
+    const f2 = await hybrid.processFrameLike(
+      startFrame,
+      makeCtx({ timestamp: 1085, corners, captureReference: false })
+    );
+    expect(runSpy).toHaveBeenCalledTimes(1);
+    expect(classical.hasReferenceFrame()).toBe(false);
+    expect(f2.diffScores).toBeNull();
+    expect(f2.probs).toBeNull();
+    expect(f2.confidence).toBeLessThan(0.35);
+
+    // Re-seed classical reference to verify WASM cooldown throttles back-to-back retries within 450ms
+    classical.setReferenceFrameLike(startFrame, STARTING_FEN);
+    const f3 = await hybrid.processFrameLike(
+      startFrame,
+      makeCtx({ timestamp: 1170, corners, captureReference: false })
+    );
+    expect(runSpy).toHaveBeenCalledTimes(1); // throttled during 450ms cooldown!
+    expect(f3.probs).toBeNull();
+
+    // After 450ms cooldown expires (1085 + 450 = 1535) -> retries neural inference
+    await hybrid.processFrameLike(
+      startFrame,
+      makeCtx({ timestamp: 1600, corners, captureReference: false })
+    );
+    expect(runSpy).toHaveBeenCalledTimes(2);
+
+    await hybrid.dispose();
+  });
 });
+
 
