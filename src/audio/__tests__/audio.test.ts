@@ -1246,4 +1246,79 @@ describe('AudioFeedbackManager — TTS hygiene, voice ranking, settings & captio
 
     manager.dispose();
   });
+
+  it('preserves FIFO order and postCancelDelayMs when a preserved cue arrives during pendingSpeakTimer', () => {
+    vi.useFakeTimers();
+    try {
+      const audioMock = createMockAudioContext('running');
+      const speechMock = createMockSpeechSynthesis();
+      const manager = new AudioFeedbackManager({
+        soundEffects: new SoundEffects({ audioContextFactory: () => audioMock.ctx }),
+        speechSynthesis: speechMock.synth,
+        utteranceFactory: speechMock.utteranceFactory,
+        postCancelDelayMs: 60,
+      });
+
+      // Utterance A starts synchronously on idle synth
+      manager.speak('Old move', { priority: 'normal', cueType: 'REPEAT_OPPONENT_MOVE' });
+      expect(speechMock.spokenUtterances.map((u) => u.text)).toEqual(['Old move']);
+
+      // Utterance B preempts A -> deferred in 60ms timer
+      manager.speak('Wrong move', {
+        priority: 'high',
+        cancelPending: true,
+        cueType: 'MISMATCH_WARNING',
+      });
+      // Utterance C arrives within 60ms and preserves MISMATCH_WARNING -> must queue behind B in FIFO order
+      manager.speak('Knight g 8 to f 6', {
+        priority: 'high',
+        cancelPending: true,
+        cueType: 'ANNOUNCE_OPPONENT_MOVE',
+        preserveActiveCueTypes: ['MISMATCH_WARNING'],
+      });
+      expect(speechMock.spokenUtterances.map((u) => u.text)).toEqual(['Old move']);
+
+      vi.advanceTimersByTime(60);
+      expect(speechMock.spokenUtterances.map((u) => u.text)).toEqual([
+        'Old move',
+        'Wrong move',
+        'Knight g 8 to f 6',
+      ]);
+
+      manager.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('ignores stale onerror after cancel or dispose and invokes onSpeechError on real errors', () => {
+    const audioMock = createMockAudioContext('running');
+    const speechMock = createMockSpeechSynthesis([
+      { name: 'Broken Voice', lang: 'en-US', localService: true, default: true },
+    ]);
+    const errors: string[] = [];
+    const manager = new AudioFeedbackManager({
+      soundEffects: new SoundEffects({ audioContextFactory: () => audioMock.ctx }),
+      speechSynthesis: speechMock.synth,
+      utteranceFactory: speechMock.utteranceFactory,
+      onSpeechError: (info) => errors.push(info.error),
+    });
+
+    manager.speak('First', { priority: 'high', cueType: 'ANNOUNCE_OPPONENT_MOVE' });
+    const firstUtterance = speechMock.spokenUtterances[0];
+    manager.stopAll();
+    // Stale error arriving after stopAll() must NOT trigger telemetry or retry
+    firstUtterance.onerror?.({ error: 'synthesis-failed' });
+    expect(errors).toEqual([]);
+    expect(speechMock.spokenUtterances).toHaveLength(1);
+
+    // Real error on active utterance invokes onSpeechError and retries once with OS default voice
+    manager.speak('Second', { priority: 'high', cueType: 'ANNOUNCE_OPPONENT_MOVE' });
+    speechMock.spokenUtterances[1].onerror?.({ error: 'voice-unavailable' });
+    expect(errors).toEqual(['voice-unavailable']);
+    expect(speechMock.spokenUtterances).toHaveLength(3);
+    expect(speechMock.spokenUtterances[2].voice).toBeNull();
+
+    manager.dispose();
+  });
 });

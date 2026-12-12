@@ -99,6 +99,32 @@ export interface UnlockResult {
   speechUnlocked: boolean;
 }
 
+export interface SpeechErrorInfo {
+  error: string;
+  cueType: AudioCueType | null;
+  voiceName: string | null;
+  voiceLocal: boolean | null;
+  voiceCount: number;
+  retriedWithDefault: boolean;
+  speaking: boolean;
+  pending: boolean;
+  paused: boolean;
+}
+
+export interface SpeechDiagnostics {
+  supported: boolean;
+  voiceCount: number;
+  selectedVoiceName: string | null;
+  selectedVoiceLocal: boolean | null;
+  avoidExplicitVoice: boolean;
+  lastError: string | null;
+  lastErrorAtMs: number;
+  lastStartedAtMs: number;
+  speaking: boolean;
+  pending: boolean;
+  paused: boolean;
+}
+
 export interface AudioFeedbackManagerOptions {
   settings?: Partial<AudioFeedbackSettings>;
   /** Maximum ring buffer entries retained for HUD captions. Default: 50. */
@@ -116,6 +142,8 @@ export interface AudioFeedbackManagerOptions {
    * an injected mock `speechSynthesis` is provided.
    */
   postCancelDelayMs?: number;
+  /** Optional callback invoked on non-canceled Web Speech API errors for telemetry. */
+  onSpeechError?: (info: SpeechErrorInfo) => void;
 }
 
 export const DEFAULT_AUDIO_SETTINGS: AudioFeedbackSettings = {
@@ -265,13 +293,18 @@ export class AudioFeedbackManager implements AudioCueHandler {
   private readonly utteranceFactory: (text: string) => SpeechSynthesisUtteranceLike;
   private readonly maxLogEntries: number;
   private readonly postCancelDelayMs: number;
+  private readonly onSpeechError?: (info: SpeechErrorInfo) => void;
 
   private selectedVoice: SpeechSynthesisVoiceLike | null = null;
   private avoidExplicitVoice = false;
   private lastSpeechError: string | null = null;
+  private lastSpeechErrorAtMs = 0;
+  private lastSpeechStartedAtMs = 0;
   private speechUnlocked = false;
+  private disposed = false;
   private primerUtterance: SpeechSynthesisUtteranceLike | null = null;
   private pendingSpeakTimer: ReturnType<typeof setTimeout> | null = null;
+  private deferredSpeakQueue: Array<() => void> = [];
   private activeUtterances = new Map<
     SpeechSynthesisUtteranceLike,
     { priority: AudioCuePriority; cueType: AudioCueType | null }
@@ -316,6 +349,7 @@ export class AudioFeedbackManager implements AudioCueHandler {
         : options.speechSynthesis === undefined
           ? 60
           : 0;
+    this.onSpeechError = options.onSpeechError;
 
     this.syncSoundEffectsState();
     this.refreshVoice();
@@ -383,6 +417,36 @@ export class AudioFeedbackManager implements AudioCueHandler {
 
   public getLastSpeechError(): string | null {
     return this.lastSpeechError;
+  }
+
+  public getLastSpeechStartedAtMs(): number {
+    return this.lastSpeechStartedAtMs;
+  }
+
+  public getSpeechDiagnostics(): SpeechDiagnostics {
+    let voiceCount = 0;
+    if (this.synth) {
+      try {
+        voiceCount = this.synth.getVoices().length;
+      } catch {
+        voiceCount = 0;
+      }
+    }
+    return {
+      supported: Boolean(this.synth),
+      voiceCount,
+      selectedVoiceName: this.avoidExplicitVoice ? null : (this.selectedVoice?.name ?? null),
+      selectedVoiceLocal: this.avoidExplicitVoice
+        ? null
+        : (this.selectedVoice?.localService ?? null),
+      avoidExplicitVoice: this.avoidExplicitVoice,
+      lastError: this.lastSpeechError,
+      lastErrorAtMs: this.lastSpeechErrorAtMs,
+      lastStartedAtMs: this.lastSpeechStartedAtMs,
+      speaking: Boolean(this.synth?.speaking),
+      pending: Boolean(this.synth?.pending),
+      paused: Boolean(this.synth?.paused),
+    };
   }
 
   public isUnlocked(): UnlockResult {
@@ -693,7 +757,7 @@ export class AudioFeedbackManager implements AudioCueHandler {
     retriedWithDefaultVoice: boolean
   ): boolean {
     const trimmed = text.trim();
-    if (!trimmed) return false;
+    if (!trimmed || this.disposed) return false;
     if (this.settings.muted || !this.settings.speechEnabled || this.settings.volume <= 0) {
       return false;
     }
@@ -724,12 +788,13 @@ export class AudioFeedbackManager implements AudioCueHandler {
     );
 
     // Never let a lower-priority repeat interrupt or pile up behind a higher-priority active announcement
-    if (isBusy && !options.cancelPending && incomingRank < activeRank) {
+    if (!retriedWithDefaultVoice && isBusy && !options.cancelPending && incomingRank < activeRank) {
       return false;
     }
 
     // Do not interrupt or queue a duplicate MISMATCH_WARNING while one is already actively speaking
     if (
+      !retriedWithDefaultVoice &&
       isBusy &&
       options.cueType === 'MISMATCH_WARNING' &&
       this.activeCueType === 'MISMATCH_WARNING' &&
@@ -799,7 +864,10 @@ export class AudioFeedbackManager implements AudioCueHandler {
     }
 
     utterance.onstart = () => {
+      if (this.disposed || !this.activeUtterances.has(utterance)) return;
       this.lastSpeechError = null;
+      this.lastSpeechErrorAtMs = 0;
+      this.lastSpeechStartedAtMs = Date.now();
       this.speechUnlocked = true;
       this.activePriority = priority;
       this.activeCueType = cueType;
@@ -807,6 +875,7 @@ export class AudioFeedbackManager implements AudioCueHandler {
     };
 
     const cleanup = () => {
+      if (!this.activeUtterances.has(utterance)) return;
       this.activeUtterances.delete(utterance);
       const next = this.activeUtterances.values().next().value;
       if (next) {
@@ -819,8 +888,13 @@ export class AudioFeedbackManager implements AudioCueHandler {
         this.activeStartedAtMs = 0;
       }
     };
-    utterance.onend = cleanup;
+    utterance.onend = () => {
+      if (this.disposed || !this.activeUtterances.has(utterance)) return;
+      cleanup();
+    };
     utterance.onerror = (ev: unknown) => {
+      // Ignore stale error events from utterances already canceled or after dispose()
+      if (this.disposed || !this.activeUtterances.has(utterance)) return;
       cleanup();
       const errCode =
         typeof ev === 'object' && ev !== null && 'error' in ev && typeof (ev as { error?: unknown }).error === 'string'
@@ -830,16 +904,30 @@ export class AudioFeedbackManager implements AudioCueHandler {
         return;
       }
       this.lastSpeechError = errCode ?? 'unknown';
+      this.lastSpeechErrorAtMs = Date.now();
+      const willRetryWithDefault = useExplicitVoice && !retriedWithDefaultVoice;
+      const diag = this.getSpeechDiagnostics();
+      this.onSpeechError?.({
+        error: this.lastSpeechError,
+        cueType,
+        voiceName: useExplicitVoice ? (this.selectedVoice?.name ?? null) : null,
+        voiceLocal: useExplicitVoice ? (this.selectedVoice?.localService ?? null) : null,
+        voiceCount: diag.voiceCount,
+        retriedWithDefault: willRetryWithDefault,
+        speaking: diag.speaking,
+        pending: diag.pending,
+        paused: diag.paused,
+      });
       // If an explicitly selected voice failed on Android/desktop Chrome (e.g. voice-unavailable,
       // synthesis-failed, network), fall back to the OS default voice and retry once.
-      if (useExplicitVoice && !retriedWithDefaultVoice) {
+      if (willRetryWithDefault) {
         this.avoidExplicitVoice = true;
         this.speakInternal(trimmed, { ...options, cancelPending: false }, true);
       }
     };
 
     const dispatchSpeak = (): boolean => {
-      if (!this.synth) {
+      if (this.disposed || !this.synth || !this.activeUtterances.has(utterance)) {
         cleanup();
         return false;
       }
@@ -856,11 +944,26 @@ export class AudioFeedbackManager implements AudioCueHandler {
       }
     };
 
+    // If a post-cancel timer is already active and this utterance preserved the pending one,
+    // queue it behind the timer in FIFO order so it neither violates postCancelDelayMs nor plays out of order.
+    if (this.pendingSpeakTimer !== null) {
+      this.deferredSpeakQueue.push(() => {
+        dispatchSpeak();
+      });
+      return true;
+    }
+
     if (didCancel && this.postCancelDelayMs > 0) {
+      this.deferredSpeakQueue.push(() => {
+        dispatchSpeak();
+      });
       this.pendingSpeakTimer = setTimeout(() => {
         this.pendingSpeakTimer = null;
-        if (!this.activeUtterances.has(utterance)) return;
-        dispatchSpeak();
+        const queued = this.deferredSpeakQueue.splice(0);
+        for (const run of queued) {
+          if (this.disposed) break;
+          run();
+        }
       }, this.postCancelDelayMs);
       return true;
     }
@@ -902,6 +1005,7 @@ export class AudioFeedbackManager implements AudioCueHandler {
    * Clean up event listeners and audio resources.
    */
   public dispose(): void {
+    this.disposed = true;
     this.stopAll();
     if (
       this.synth &&
@@ -951,6 +1055,7 @@ export class AudioFeedbackManager implements AudioCueHandler {
       clearTimeout(this.pendingSpeakTimer);
       this.pendingSpeakTimer = null;
     }
+    this.deferredSpeakQueue = [];
     this.primerUtterance = null;
     this.activeUtterances.clear();
     this.activePriority = null;

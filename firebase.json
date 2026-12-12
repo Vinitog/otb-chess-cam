@@ -53,6 +53,13 @@
         }
       },
       {
+        "source": "/api/client-log",
+        "function": {
+          "functionId": "clientLog",
+          "region": "us-central1"
+        }
+      },
+      {
         "source": "**",
         "destination": "/index.html"
       }

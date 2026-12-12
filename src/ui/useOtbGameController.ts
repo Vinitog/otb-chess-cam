@@ -24,7 +24,14 @@ import {
   DEFAULT_AUDIO_SETTINGS,
   type AudioEventLogEntry,
   type AudioFeedbackSettings,
+  type SpeechDiagnostics,
+  type SpeechErrorInfo,
 } from '../audio/index.ts';
+import {
+  clientTelemetry,
+  installGlobalErrorTelemetry,
+  VisionLatencyTracker,
+} from '../platform/clientTelemetry.ts';
 import {
   Maia3PlatformAdapter,
   type Maia3LoadProgress,
@@ -336,6 +343,8 @@ export interface OtbGameController {
   audioUnlocked: boolean;
   audioSettings: AudioFeedbackSettings;
   audioLog: AudioEventLogEntry[];
+  ttsDiagnostics: SpeechDiagnostics | null;
+  ttsTestStatus: null | 'testing' | 'started' | 'error' | 'silent_timeout';
   unlockAudio: () => Promise<void>;
   updateAudioSettings: (patch: Partial<AudioFeedbackSettings>) => void;
   testVoiceCue: () => void;
@@ -439,8 +448,22 @@ export function useOtbGameController(): OtbGameController {
   const audioManagerRef = useRef<AudioFeedbackManager | null>(null);
   const audioDisposedRef = useRef<boolean>(false);
   const audioSettingsRef = useRef<AudioFeedbackSettings>({ ...DEFAULT_AUDIO_SETTINGS });
+  const visionLatencyTrackerRef = useRef<VisionLatencyTracker | null>(null);
+  if (!visionLatencyTrackerRef.current) {
+    visionLatencyTrackerRef.current = new VisionLatencyTracker();
+  }
+  const ttsTestTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const onSpeechErrorRef = useRef<(info: SpeechErrorInfo) => void>(() => {});
+  const createAudioManager = useCallback(
+    () =>
+      new AudioFeedbackManager({
+        settings: audioSettingsRef.current,
+        onSpeechError: (info) => onSpeechErrorRef.current(info),
+      }),
+    []
+  );
   if (!audioManagerRef.current) {
-    audioManagerRef.current = new AudioFeedbackManager({ settings: audioSettingsRef.current });
+    audioManagerRef.current = createAudioManager();
   }
 
   const maiaAdapterRef = useRef<Maia3PlatformAdapter | null>(null);
@@ -534,6 +557,35 @@ export function useOtbGameController(): OtbGameController {
     ...DEFAULT_AUDIO_SETTINGS,
   }));
   const [audioLog, setAudioLog] = useState<AudioEventLogEntry[]>([]);
+  const [ttsDiagnostics, setTtsDiagnostics] = useState<SpeechDiagnostics | null>(() =>
+    audioManagerRef.current?.getSpeechDiagnostics() ?? null
+  );
+  const [ttsTestStatus, setTtsTestStatus] = useState<
+    null | 'testing' | 'started' | 'error' | 'silent_timeout'
+  >(null);
+
+  onSpeechErrorRef.current = (info: SpeechErrorInfo) => {
+    setTtsDiagnostics(audioManagerRef.current?.getSpeechDiagnostics() ?? null);
+    clientTelemetry.record(
+      'tts_error',
+      {
+        error: info.error,
+        cueType: info.cueType,
+        voiceName: info.voiceName,
+        voiceLocal: info.voiceLocal,
+        voiceCount: info.voiceCount,
+        retriedWithDefault: info.retriedWithDefault,
+        speaking: info.speaking,
+        pending: info.pending,
+        paused: info.paused,
+      },
+      {
+        severity: 'error',
+        dedupeKey: `tts:${info.error}:${info.voiceName ?? 'default'}`,
+        dedupeWindowMs: 15_000,
+      }
+    );
+  };
 
   // WakeLock state
   const wakeLockSupported =
@@ -684,6 +736,23 @@ export function useOtbGameController(): OtbGameController {
     if (typeof console !== 'undefined' && typeof console.info === 'function') {
       console.info(
         `[OTB Vision] source=${entry.source} mode=${entry.mode} reason=${entry.triggerReason} outcome=${entry.outcome} latencyMs=${entry.latencyMs}${entry.model ? ` model=${entry.model}` : ''}${entry.details ? ` details=${entry.details}` : ''}`
+      );
+    }
+    if (entry.source === 'cloud_vlm') {
+      visionLatencyTrackerRef.current?.recordHydrogenCall();
+      clientTelemetry.record(
+        'hydrogen_call',
+        {
+          mode: entry.mode,
+          triggerReason: entry.triggerReason,
+          outcome: entry.outcome,
+          latencyMs: entry.latencyMs,
+          model: entry.model ?? null,
+          details: entry.details ?? null,
+          engineId: engineIdRef.current,
+          phase: stateMachineRef.current?.getSnapshot().phase ?? 'IDLE',
+        },
+        { severity: entry.outcome === 'error' ? 'warn' : 'info' }
       );
     }
     setVisionInvocationLog((prev) => {
@@ -927,7 +996,7 @@ export function useOtbGameController(): OtbGameController {
     let cancelled = false;
 
     if (audioDisposedRef.current || !audioManagerRef.current) {
-      audioManagerRef.current = new AudioFeedbackManager({ settings: audioSettingsRef.current });
+      audioManagerRef.current = createAudioManager();
       audioDisposedRef.current = false;
     }
 
@@ -1022,21 +1091,50 @@ export function useOtbGameController(): OtbGameController {
     };
   }, []);
 
+  // Install global error telemetry & periodic vision latency summary flushing
+  useEffect(() => {
+    const flushVisionMetrics = () => {
+      const summary = visionLatencyTrackerRef.current?.snapshotAndReset();
+      if (summary) {
+        clientTelemetry.record('vision_metrics', { ...summary }, { severity: 'info' });
+      }
+    };
+    const unsubGlobalErrors = installGlobalErrorTelemetry(clientTelemetry, {
+      onBeforeUnloadFlush: flushVisionMetrics,
+    });
+    const intervalId = setInterval(flushVisionMetrics, 30_000);
+    return () => {
+      clearInterval(intervalId);
+      if (ttsTestTimerRef.current !== null) {
+        clearTimeout(ttsTestTimerRef.current);
+        ttsTestTimerRef.current = null;
+      }
+      flushVisionMetrics();
+      void clientTelemetry.flush({ keepalive: true });
+      unsubGlobalErrors();
+    };
+  }, []);
+
   // Unlock Web Audio + TTS on first user tap anywhere
   const unlockAudio = useCallback(async (opts?: { skipSpeechPrimer?: boolean }) => {
     if (audioDisposedRef.current || !audioManagerRef.current) {
-      audioManagerRef.current = new AudioFeedbackManager({ settings: audioSettingsRef.current });
+      audioManagerRef.current = createAudioManager();
       audioDisposedRef.current = false;
     }
     const audio = audioManagerRef.current;
     const res = await audio.unlock(opts);
     setAudioUnlocked(res.audioUnlocked || res.speechUnlocked);
-  }, []);
+    setTtsDiagnostics(audio.getSpeechDiagnostics());
+  }, [createAudioManager]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    const handleFirstGesture = () => {
-      void unlockAudio();
+    const handleFirstGesture = (ev: Event) => {
+      const target = ev.target as Element | null;
+      const skipSpeechPrimer = Boolean(
+        target && typeof target.closest === 'function' && target.closest('[data-skip-speech-primer]')
+      );
+      void unlockAudio({ skipSpeechPrimer });
     };
     window.addEventListener('pointerdown', handleFirstGesture, { once: true, passive: true });
     window.addEventListener('keydown', handleFirstGesture, { once: true, passive: true });
@@ -1486,6 +1584,7 @@ export function useOtbGameController(): OtbGameController {
       const reqGameId = snap.gameId;
       const reqPosKey = `${snap.gameId ?? ''}|${snap.currentFen}|${snap.phase}|${snap.pendingOpponent?.move.uci ?? ''}`;
       const frameReqId = ++frameReqSeqRef.current;
+      const frameStartMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
       inFlightFrameRef.current = true;
 
       void reqEngine
@@ -1494,6 +1593,13 @@ export function useOtbGameController(): OtbGameController {
           if (cancelled || visionEngineRef.current !== reqEngine || !streamRef.current) {
             return;
           }
+
+          const frameLatencyMs =
+            (typeof performance !== 'undefined' ? performance.now() : Date.now()) - frameStartMs;
+          visionLatencyTrackerRef.current?.recordFrame(frameLatencyMs, {
+            engineId: engineIdRef.current,
+            isHandPresent: obs.isHandPresent,
+          });
 
           const currentSnap = sm.getSnapshot();
           const isStillCleanFrame = !obs.isHandPresent && obs.motionScore <= 0.12;
@@ -1622,10 +1728,25 @@ export function useOtbGameController(): OtbGameController {
 
           const actions = sm.onObservation(obs);
           if (actions.length > 0) {
+            for (const act of actions) {
+              if (
+                act.type === 'AUDIO_CUE' &&
+                (act.cue.type === 'PENDING_SEND_READOUT' ||
+                  act.cue.type === 'CONFIRM_OPPONENT_PLACED')
+              ) {
+                visionLatencyTrackerRef.current?.recordLocalMove();
+              }
+            }
             executeSyncActions(actions, isStillCleanFrame ? imageData : null);
           }
           const nextSnap = sm.getSnapshot();
           setSnapshot(nextSnap);
+          if (nextSnap.phase === 'GAME_OVER') {
+            const summary = visionLatencyTrackerRef.current?.snapshotAndReset();
+            if (summary) {
+              clientTelemetry.record('vision_metrics', { ...summary }, { severity: 'info' });
+            }
+          }
 
           // Kick off one-shot automatic board setup verification on the first clean frame of a new game
           // (fallback for resumed games or when game started bypassing pre-game check)
@@ -4191,15 +4312,60 @@ export function useOtbGameController(): OtbGameController {
   }, []);
 
   const testVoiceCue = useCallback(() => {
+    const audio = audioManagerRef.current!;
+    const curSettings = audio.getSettings();
+    if (curSettings.muted || !curSettings.speechEnabled || curSettings.volume <= 0) {
+      setTtsTestStatus(null);
+      setTtsDiagnostics(audio.getSpeechDiagnostics());
+      return;
+    }
+
     void unlockAudio({ skipSpeechPrimer: true });
-    audioManagerRef.current!.playCue({
+    const testStartedAtMs = Date.now();
+    const startedBefore = audio.getLastSpeechStartedAtMs();
+    setTtsTestStatus('testing');
+    audio.playCue({
       type: 'ANNOUNCE_OPPONENT_MOVE',
       text: 'Knight g8 to f6',
       priority: 'high',
-      timestamp: Date.now(),
+      timestamp: testStartedAtMs,
       uci: 'g8f6',
       san: 'Nf6',
     });
+    setTtsDiagnostics(audio.getSpeechDiagnostics());
+
+    if (ttsTestTimerRef.current !== null) {
+      clearTimeout(ttsTestTimerRef.current);
+    }
+    ttsTestTimerRef.current = setTimeout(() => {
+      ttsTestTimerRef.current = null;
+      const diag = audio.getSpeechDiagnostics();
+      setTtsDiagnostics(diag);
+      const hasFreshError = Boolean(diag.lastError && diag.lastErrorAtMs >= testStartedAtMs);
+      const outcome: 'started' | 'error' | 'silent_timeout' =
+        diag.lastStartedAtMs > startedBefore
+          ? 'started'
+          : hasFreshError
+            ? 'error'
+            : 'silent_timeout';
+      setTtsTestStatus(outcome);
+      clientTelemetry.record(
+        'tts_test',
+        {
+          outcome,
+          supported: diag.supported,
+          voiceCount: diag.voiceCount,
+          voiceName: diag.selectedVoiceName,
+          voiceLocal: diag.selectedVoiceLocal,
+          avoidExplicitVoice: diag.avoidExplicitVoice,
+          lastError: hasFreshError ? diag.lastError : null,
+          speaking: diag.speaking,
+          pending: diag.pending,
+          paused: diag.paused,
+        },
+        { severity: outcome === 'started' ? 'info' : 'warn', immediate: true }
+      );
+    }, 1500);
   }, [unlockAudio]);
 
   const playBoardLockedChime = useCallback(() => {
@@ -4418,6 +4584,8 @@ export function useOtbGameController(): OtbGameController {
     audioUnlocked,
     audioSettings,
     audioLog,
+    ttsDiagnostics,
+    ttsTestStatus,
     unlockAudio,
     updateAudioSettings,
     testVoiceCue,

@@ -4,6 +4,7 @@ import { getAppCheck } from 'firebase-admin/app-check';
 import { onRequest } from 'firebase-functions/v2/https';
 import { defineSecret } from 'firebase-functions/params';
 import * as logger from 'firebase-functions/logger';
+import { createClientLogHandler } from './clientLog';
 import { buildUserPrompt, SYSTEM_PROMPT, type VisionProxyMode } from './prompts';
 import {
   extractDebugToken,
@@ -46,6 +47,7 @@ const MAX_REQUEST_BYTES = 2_500_000;
 const DEBUG_REQUEST_DEADLINE_MS = 15_000;
 
 const rateLimiter = new SlidingWindowRateLimiter(20, 120);
+const clientLogRateLimiter = new SlidingWindowRateLimiter(30, 120);
 const debugRateLimiter = new SlidingWindowRateLimiter(30, 180);
 const debugAuthFailLimiter = new SlidingWindowRateLimiter(5, 20);
 
@@ -1040,6 +1042,27 @@ export const visionProxy = onRequest(
     secrets: [openRouterApiKey, debugReadToken],
   },
   createVisionProxyHandler()
+);
+
+/**
+ * Lightweight, App-Check-protected client telemetry endpoint for TTS errors/tests,
+ * aggregated local vision detection latency, Hydrogen escalation reasons/frequency,
+ * and unhandled client errors. Writes structured JSON directly to Cloud Logging.
+ */
+export const clientLog = onRequest(
+  {
+    region: 'us-central1',
+    memory: '256MiB',
+    concurrency: 16,
+    timeoutSeconds: 10,
+    maxInstances: 2,
+  },
+  createClientLogHandler({
+    isAllowedOrigin,
+    extractClientIp,
+    verifyAppCheckToken: defaultVerifyAppCheckToken,
+    rateLimiter: clientLogRateLimiter,
+  })
 );
 
 /**

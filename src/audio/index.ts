@@ -27,6 +27,8 @@ export {
   type AudioFeedbackManagerOptions,
   type AudioFeedbackSettings,
   type AudioLogListener,
+  type SpeechDiagnostics,
+  type SpeechErrorInfo,
   type SpeechSynthesisLike,
   type SpeechSynthesisUtteranceLike,
   type SpeechSynthesisVoiceLike,

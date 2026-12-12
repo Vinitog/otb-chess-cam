@@ -280,10 +280,40 @@ export function SettingsModal({
               <button
                 type="button"
                 className="btn btn-secondary btn-sm"
+                data-skip-speech-primer="true"
+                disabled={
+                  controller.audioSettings.muted ||
+                  !controller.audioSettings.speechEnabled ||
+                  controller.audioSettings.volume <= 0
+                }
                 onClick={controller.testVoiceCue}
               >
                 <Volume2 size={14} /> Test Voice
               </button>
+              {controller.audioSettings.muted || !controller.audioSettings.speechEnabled ? (
+                <small className="field-hint">
+                  {controller.audioSettings.muted
+                    ? 'Audio is muted — unmute to test voice.'
+                    : 'Voice Announcements are off.'}
+                </small>
+              ) : (
+                controller.ttsDiagnostics &&
+                (controller.ttsTestStatus || controller.ttsDiagnostics.lastError) && (
+                  <small className="field-hint">
+                    {!controller.ttsDiagnostics.supported
+                      ? 'Web Speech API unavailable in this browser.'
+                      : controller.ttsTestStatus === 'testing'
+                        ? `Testing… (${controller.ttsDiagnostics.voiceCount} voices)`
+                        : controller.ttsTestStatus === 'started'
+                          ? `Voice OK · ${controller.ttsDiagnostics.selectedVoiceName ?? 'System default'} (${controller.ttsDiagnostics.voiceCount} voices)`
+                          : controller.ttsTestStatus === 'error' && controller.ttsDiagnostics.lastError
+                            ? `TTS error: ${controller.ttsDiagnostics.lastError} (${controller.ttsDiagnostics.voiceCount} voices)`
+                            : controller.ttsTestStatus === 'silent_timeout'
+                              ? `No speech callback (${controller.ttsDiagnostics.voiceCount} voices) — check device Text-to-Speech settings.`
+                              : `Last TTS error: ${controller.ttsDiagnostics.lastError} (${controller.ttsDiagnostics.voiceCount} voices)`}
+                  </small>
+                )
+              )}
             </div>
 
             <label className="toggle-row">
