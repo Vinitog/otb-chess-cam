@@ -21,6 +21,8 @@ import {
   clientTelemetry,
   installGlobalErrorTelemetry,
 } from '../platform/clientTelemetry.ts';
+import { setLogGameId } from '../platform/logContext.ts';
+import { buildGameSummaryData } from './controller/gameSummary.ts';
 import {
   ClassicalDiffEngine,
   HybridVisionEngine,
@@ -107,6 +109,7 @@ export type {
  *   9. frame loop (~85 ms) -> controller/frameLoop.ts
  *  10. unmount cleanup
  *  11. periodic AI scheduler
+ *  12. game log context + end-of-game summary (controller/gameSummary.ts)
  * The only known load-bearing pair is 1 -> 4 (Maia preload starts before the progress
  * subscription); the rest are kept in place deliberately.
  */
@@ -2235,6 +2238,39 @@ export function useOtbGameController(): OtbGameController {
   const dismissTimeScrambleOffer = useCallback(() => {
     setTimeScrambleDismissedGameId(snapshot.gameId ?? 'dismissed');
   }, [snapshot.gameId]);
+
+  // 12. Game log context + end-of-game summary. Appended after effects 1–11 so their order
+  // is unchanged. Keeps the telemetry / VLM log context on the current game id, and records
+  // one `game_summary` (result + full UCI move list) per finished game.
+  const gameLogRef = useRef<{
+    gameId: string | null;
+    startedAtMs: number | null;
+    summarizedGameId: string | null;
+  }>({ gameId: null, startedAtMs: null, summarizedGameId: null });
+  useEffect(() => {
+    const log = gameLogRef.current;
+    if (snapshot.gameId !== log.gameId) {
+      log.gameId = snapshot.gameId;
+      log.startedAtMs = snapshot.gameId ? Date.now() : null;
+    }
+    setLogGameId(snapshot.gameId);
+    if (
+      snapshot.phase === 'GAME_OVER' &&
+      snapshot.gameId &&
+      log.summarizedGameId !== snapshot.gameId
+    ) {
+      log.summarizedGameId = snapshot.gameId;
+      clientTelemetry.record(
+        'game_summary',
+        buildGameSummaryData(snapshot, {
+          platformId,
+          engineId,
+          startedAtMs: log.startedAtMs,
+        }),
+        { severity: 'info', immediate: true }
+      );
+    }
+  }, [snapshot, platformId, engineId]);
 
   // Late-bound cross-domain ports for the extracted orchestration functions (ADR-001 §4.1).
   // Refreshed every render; read only at call time, never placed in dependency arrays.

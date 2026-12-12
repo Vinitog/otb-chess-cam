@@ -969,19 +969,41 @@ export function buildPgnFromHistory(
     whiteName?: string;
     blackName?: string;
     result?: string;
+    /** PGN date, `YYYY.MM.DD`. */
+    date?: string;
+    site?: string;
+    /** Overboard / platform game id, written as a custom `GameId` tag. */
+    gameId?: string;
+    /** Start position when it is not the standard one (adds `SetUp` + `FEN`). */
+    initialFen?: string;
   }
 ): string {
-  const headers: string[] = [
-    `[Event "Overboard"]`,
-    `[White "${options?.whiteName ?? 'White'}"]`,
-    `[Black "${options?.blackName ?? 'Black'}"]`,
-    `[Result "${options?.result ?? '*'}"]`,
-  ];
+  const esc = (v: string) => v.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  const headers: string[] = [`[Event "Overboard"]`];
+  if (options?.site) headers.push(`[Site "${esc(options.site)}"]`);
+  if (options?.date) headers.push(`[Date "${esc(options.date)}"]`);
+  headers.push(
+    `[White "${esc(options?.whiteName ?? 'White')}"]`,
+    `[Black "${esc(options?.blackName ?? 'Black')}"]`,
+    `[Result "${options?.result ?? '*'}"]`
+  );
+  if (options?.gameId) headers.push(`[GameId "${esc(options.gameId)}"]`);
+  if (options?.initialFen) {
+    headers.push(`[SetUp "1"]`, `[FEN "${esc(options.initialFen)}"]`);
+  }
 
   const moveTokens: string[] = [];
+  // Honour a custom start position: its side to move and full-move number.
+  const fenParts = options?.initialFen?.split(' ') ?? [];
+  const blackStarts = fenParts[1] === 'b';
+  const startMoveNo = Number.parseInt(fenParts[5] ?? '1', 10) || 1;
   for (let i = 0; i < moves.length; i++) {
-    if (i % 2 === 0) {
-      moveTokens.push(`${Math.floor(i / 2) + 1}. ${moves[i].san}`);
+    const ply = i + (blackStarts ? 1 : 0);
+    const moveNo = startMoveNo + Math.floor(ply / 2);
+    if (ply % 2 === 0) {
+      moveTokens.push(`${moveNo}. ${moves[i].san}`);
+    } else if (i === 0) {
+      moveTokens.push(`${moveNo}... ${moves[i].san}`);
     } else {
       moveTokens.push(moves[i].san);
     }

@@ -227,3 +227,45 @@ test('createClientLogHandler enforces OPTIONS origin, 405, 413 chunked body cap,
   assert.equal(res429.statusCode, 429);
   assert.ok(res429.headers['retry-after']);
 });
+
+test('client log accepts game_summary and promotes a sanitized gameId to the top level', async () => {
+  const logged = [];
+  const handler = createClientLogHandler({
+    isAllowedOrigin,
+    extractClientIp,
+    verifyAppCheckToken: async (token) => token === 'valid-token',
+    requireAppCheck: true,
+    logSink: {
+      info: (msg, data) => logged.push({ level: 'info', msg, data }),
+      warn: (msg, data) => logged.push({ level: 'warn', msg, data }),
+      error: (msg, data) => logged.push({ level: 'error', msg, data }),
+    },
+  });
+  const res = createMockRes();
+  await handler(
+    {
+      method: 'POST',
+      headers: { origin: 'https://otb-chess-cam.web.app', 'x-firebase-appcheck': 'valid-token' },
+      body: {
+        sessionId: 's1',
+        events: [
+          {
+            type: 'game_summary',
+            severity: 'info',
+            ts: 1,
+            data: { gameId: 'maia3-1-17971<script>', plies: 2, moves_1: 'e2e4 e7e5' },
+          },
+          { type: 'vision_metrics', severity: 'info', ts: 2, data: { frameCount: 3 } },
+        ],
+      },
+      ip: '1.2.3.4',
+    },
+    res
+  );
+  assert.equal(res.statusCode, 200);
+  assert.equal(logged.length, 2);
+  assert.equal(logged[0].msg, 'client_game_summary');
+  assert.equal(logged[0].data.gameId, 'maia3-1-17971script');
+  assert.equal(logged[0].data.data.moves_1, 'e2e4 e7e5');
+  assert.equal(logged[1].data.gameId, null);
+});

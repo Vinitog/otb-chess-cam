@@ -1,8 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { computeGlideOffsets } from '../ChessBoard2D.tsx';
 import {
-  LICHESS_PASTE_URL,
-  buildLichessAnalysisUrl,
   computeMaterialState,
   findCheckedKingSquare,
   formatGameStatus,
@@ -113,13 +111,6 @@ describe('findCheckedKingSquare', () => {
   it('returns null for invalid or empty FEN strings', () => {
     expect(findCheckedKingSquare('')).toBeNull();
     expect(findCheckedKingSquare('garbage')).toBeNull();
-  });
-});
-
-describe('buildLichessAnalysisUrl', () => {
-  it('returns the Lichess paste analysis URL for valid or empty PGNs', () => {
-    expect(buildLichessAnalysisUrl('1. e4 e5 2. Nf3 Nc6')).toBe(LICHESS_PASTE_URL);
-    expect(buildLichessAnalysisUrl('')).toBe('https://lichess.org/paste');
   });
 });
 

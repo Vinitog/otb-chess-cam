@@ -9,6 +9,7 @@ export const ALLOWED_CLIENT_LOG_TYPES = new Set([
   'tts_test',
   'vision_metrics',
   'hydrogen_call',
+  'game_summary',
   'client_error',
 ] as const);
 
@@ -17,6 +18,7 @@ export type ClientLogEventType =
   | 'tts_test'
   | 'vision_metrics'
   | 'hydrogen_call'
+  | 'game_summary'
   | 'client_error';
 
 export type ClientLogSeverity = 'info' | 'warn' | 'error';
@@ -289,6 +291,11 @@ export function createClientLogHandler(deps: ClientLogHandlerDeps) {
         appVersion,
         displayMode,
         clientTs: ev.ts,
+        // Promoted out of `data` so logs can be filtered by jsonPayload.gameId.
+        gameId:
+          typeof ev.data.gameId === 'string'
+            ? ev.data.gameId.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 64) || null
+            : null,
         userAgent,
         data: ev.data,
       };

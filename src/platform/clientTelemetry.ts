@@ -10,12 +10,14 @@
  */
 
 import { getAppCheckTokenHeader } from './firebaseAppCheck.ts';
+import { getLogGameId } from './logContext.ts';
 
 export type TelemetryEventType =
   | 'tts_error'
   | 'tts_test'
   | 'vision_metrics'
   | 'hydrogen_call'
+  | 'game_summary'
   | 'client_error';
 
 export type TelemetrySeverity = 'info' | 'warn' | 'error';
@@ -183,7 +185,8 @@ export class ClientTelemetry {
       type,
       severity: options.severity ?? 'info',
       ts: now,
-      data: cleanData(data),
+      // The current game id goes first so the 24-key cap can never drop it.
+      data: cleanData({ gameId: getLogGameId() ?? undefined, ...data }),
     });
 
     if (this.queue.length > this.maxQueueSize) {
