@@ -16,6 +16,7 @@ interface MockOrtSession {
 
 const { mockOrtEnv, mockSessionCreate, MockOrtTensor } = vi.hoisted(() => {
   const mockOrtEnv = {
+    versions: { common: '9.9.9', web: '9.9.9' },
     wasm: {
       wasmPaths: undefined as string | undefined,
       numThreads: 1 as number | undefined,
@@ -432,7 +433,7 @@ describe('maia3.worker.ts', () => {
     ).toBe(true);
   });
 
-  it('M13: configures /ort/ wasmPaths, checks navigator.gpu.requestAdapter(), tries webgpu alone, falls back from threaded WASM to single-threaded WASM, and recovers from WebGPU runtime run() errors', async () => {
+  it('M13: configures versioned /ort/<version>/ wasmPaths, checks navigator.gpu.requestAdapter(), tries webgpu alone, falls back from threaded WASM to single-threaded WASM, and recovers from WebGPU runtime run() errors', async () => {
     const modelUrl = 'https://models.test/maia3-gpu.onnx';
     const validBytes = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
     globalThis.fetch = vi.fn(async () => new Response(validBytes, { status: 200 })) as typeof fetch;
@@ -473,7 +474,7 @@ describe('maia3.worker.ts', () => {
 
     await enqueueWorkerOperation({ type: 'init', requestId: 20, modelTier: '5m', modelUrl });
 
-    expect(mockOrtEnv.wasm.wasmPaths).toBe('/ort/');
+    expect(mockOrtEnv.wasm.wasmPaths).toBe('/ort/9.9.9/');
     expect(seenProviders).toEqual([['wasm'], ['wasm']]);
     expect(seenNumThreads).toEqual([4, 1]);
     expect(

@@ -407,6 +407,12 @@ async function writeToIdb(key: string, bytes: Uint8Array): Promise<void> {
         db.close();
         resolve();
       };
+      // Quota / commit-time failures fire ONLY `abort` (no `error`). Without this handler the
+      // promise never settles and NeuralWasmEngine.init() hangs forever on iOS / private mode.
+      tx.onabort = () => {
+        db.close();
+        resolve();
+      };
     } catch {
       db.close();
       resolve();
@@ -796,14 +802,13 @@ export class LiteRtWasmRunner implements NeuralInferenceRunner {
     }
     this.compiledModel = compiled;
 
-    // Cache bytes ONLY after verification AND loadAndCompile succeed
+    // Cache bytes ONLY after verification AND loadAndCompile succeed. Persisting is best-effort
+    // and must never gate readiness: the model is already compiled in memory, and a slow or
+    // wedged storage backend (quota prompts, iOS private mode) would otherwise stall init().
     if (!cached) {
-      try {
-        await writeCachedModelBytes(this.modelUrl, modelBytes);
-      } catch {
+      void writeCachedModelBytes(this.modelUrl, modelBytes).catch(() => {
         // Non-fatal: storage quota errors should not break an already compiled model
-      }
-      this.assertInitAlive(gen);
+      });
     }
 
     emit({

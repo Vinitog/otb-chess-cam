@@ -2707,12 +2707,6 @@ a.btn {
   border-radius: 2px;
 }
 
-.debug-overlay-img {
-  width: 100%;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border-strong);
-}
-
 /* ============================================================================
  * Responsive Breakpoints (Mobile -> Tablet Landscape -> Desktop)
  * ========================================================================== */

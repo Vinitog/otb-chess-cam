@@ -449,7 +449,10 @@ function configureOrtEnvironment(): void {
   installIosSafariWasmMemoryFix();
 
   if (isBrowserOrWorkerEnv()) {
-    ort.env.wasm.wasmPaths = '/ort/';
+    // Versioned directory (see scripts/copy-ort.mjs): /ort/** is cached immutable, so the path
+    // must change whenever the onnxruntime-web JS glue changes.
+    const ortVersion = (ort.env as { versions?: { web?: string } }).versions?.web;
+    ort.env.wasm.wasmPaths = ortVersion ? `/ort/${ortVersion}/` : '/ort/';
   }
 
   const isolated = Boolean(

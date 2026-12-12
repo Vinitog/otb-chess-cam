@@ -35,8 +35,9 @@ jobs:
           ls -lh public/litert/2.6.0/
           test -f public/litert/2.6.0/litert_wasm_internal.wasm
           test -f public/litert/2.6.0/litert_wasm_threaded_internal.wasm
-          ls -lh public/ort/
-          test -f public/ort/ort-wasm-simd-threaded.wasm
+          ORT_VERSION=$(node -p "require('./node_modules/onnxruntime-web/package.json').version")
+          ls -lh "public/ort/$ORT_VERSION/"
+          test -f "public/ort/$ORT_VERSION/ort-wasm-simd-threaded.wasm"
 
       - name: Typecheck
         run: npm run typecheck
@@ -61,7 +62,7 @@ jobs:
           test -f dist/index.html
           test -f dist/sw.js
           test -f dist/litert/2.6.0/litert_wasm_internal.wasm
-          test -f dist/ort/ort-wasm-simd-threaded.wasm
+          test -f "dist/ort/$(node -p "require('./node_modules/onnxruntime-web/package.json').version")/ort-wasm-simd-threaded.wasm"
 
       - name: Check Firebase deployment configuration
         id: firebase-config

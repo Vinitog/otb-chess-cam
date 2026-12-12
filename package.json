@@ -12,7 +12,7 @@
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit",
     "copy:litert": "mkdir -p public/litert/2.6.0 && cp node_modules/@litertjs/core/wasm/* public/litert/2.6.0/",
-    "copy:ort": "mkdir -p public/ort && cp node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.wasm node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.mjs node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.jsep.wasm node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.jsep.mjs public/ort/",
+    "copy:ort": "node scripts/copy-ort.mjs",
     "postinstall": "npm run copy:litert && npm run copy:ort"
   },
   "dependencies": {

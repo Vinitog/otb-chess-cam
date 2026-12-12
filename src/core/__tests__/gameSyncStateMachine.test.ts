@@ -150,6 +150,55 @@ describe('GameSyncStateMachine — Hands-free outgoing move & 1.5s physical undo
     expect(submitted).toEqual([]);
     expect(cues.some((c) => c.type === 'SEND_CANCELED' && c.uci === 'e2e4')).toBe(true);
   });
+
+  it('keeps a manual Cancel sticky while the piece is still on the target square', () => {
+    const submitted: string[] = [];
+    const sm = new GameSyncStateMachine(
+      { outgoingStabilityMs: 1000, undoWindowMs: 1500 },
+      { onSubmitMove: (uci) => submitted.push(uci) }
+    );
+    sm.startGame({ gameId: 'g-cancel', playerColor: 'w', nowMs: 0 });
+    const e4 = resolveUciMove(STARTING_FEN, 'e2e4')!;
+    const d4 = resolveUciMove(STARTING_FEN, 'd2d4')!;
+
+    sm.onObservation(obs(1000, e4.fenAfter));
+    sm.onObservation(obs(2000, e4.fenAfter));
+    expect(sm.getSnapshot().phase).toBe('PENDING_SEND');
+
+    // Player taps Cancel without touching the board
+    sm.cancelPendingSend(2200);
+    expect(sm.getSnapshot().phase).toBe('YOUR_TURN');
+
+    // Board unchanged for many seconds: e2e4 must NOT re-enter PENDING_SEND or be submitted
+    for (let t = 2300; t <= 8000; t += 300) {
+      sm.onObservation(obs(t, e4.fenAfter));
+      sm.tick(t);
+    }
+    expect(sm.getSnapshot().phase).toBe('YOUR_TURN');
+    expect(sm.getSnapshot().candidateMove).toBeNull();
+    expect(submitted).toEqual([]);
+
+    // Player resets the pawn (STAY) and then plays a different move -> normal flow resumes
+    sm.onObservation(obs(8300, STARTING_FEN));
+    sm.onObservation(obs(9000, d4.fenAfter));
+    sm.onObservation(obs(10000, d4.fenAfter));
+    expect(sm.getSnapshot().phase).toBe('PENDING_SEND');
+    expect(sm.getSnapshot().pendingOutgoing?.move.uci).toBe('d2d4');
+  });
+
+  it('allows re-playing the canceled move after the board returned to the start position', () => {
+    const sm = new GameSyncStateMachine({ outgoingStabilityMs: 1000, undoWindowMs: 1500 }, {});
+    sm.startGame({ gameId: 'g-cancel2', playerColor: 'w', nowMs: 0 });
+    const e4 = resolveUciMove(STARTING_FEN, 'e2e4')!;
+    sm.onObservation(obs(1000, e4.fenAfter));
+    sm.onObservation(obs(2000, e4.fenAfter));
+    sm.cancelPendingSend(2100);
+    sm.onObservation(obs(2500, STARTING_FEN));
+    sm.onObservation(obs(3000, e4.fenAfter));
+    sm.onObservation(obs(4000, e4.fenAfter));
+    expect(sm.getSnapshot().phase).toBe('PENDING_SEND');
+    expect(sm.getSnapshot().pendingOutgoing?.move.uci).toBe('e2e4');
+  });
 });
 
 describe('GameSyncStateMachine — Incoming opponent move verification, repeats, and mismatch recovery', () => {

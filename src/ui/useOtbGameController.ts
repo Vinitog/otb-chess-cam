@@ -51,7 +51,6 @@ import {
   DEFAULT_AI_VISION_SETTINGS,
   HybridVisionEngine,
   NeuralWasmEngine,
-  RemotePythonEngine,
   SimulatedCameraEngine,
   analyzeBoardLighting,
   buildShadowLogEntry,
@@ -87,8 +86,6 @@ import {
   type AiVisionSettings,
   type LightingDiagnostics,
   type NeuralDownloadProgress,
-  type RemoteHealthResponse,
-  type RemoteServerEngineId,
   type ShadowComparisonLogEntry,
   type ShadowComparisonSummary,
   type VisionEngineId,
@@ -109,6 +106,7 @@ import {
   requestCameraStream,
   resolveGameStartOrientationAndCorners,
   stopMediaStreamTracks,
+  watchStreamEnded,
   syncEngineOrientationAndCorners,
   transitionCanonicalCorners,
   type CameraDeviceOption,
@@ -118,18 +116,10 @@ import {
 
 export type PlatformId = 'maia3' | 'lichess';
 
-const DEFAULT_CONTROLLER_REMOTE_WS_URL = 'ws://localhost:8765/ws/cv';
-
 export interface Maia3UiSettings {
   maiaElo: number;
   playerElo: number;
   temperature: number;
-}
-
-export interface RemoteServerUiSettings {
-  wsUrl: string;
-  serverEngine: RemoteServerEngineId;
-  includeDebugOverlay: boolean;
 }
 
 export interface AiVisionLastResult {
@@ -367,11 +357,6 @@ export interface OtbGameController {
   neuralProgress: NeuralDownloadProgress;
   clearNeuralCache: () => Promise<void>;
   retryNeuralDownload: () => Promise<void>;
-  remoteSettings: RemoteServerUiSettings;
-  updateRemoteSettings: (patch: Partial<RemoteServerUiSettings>) => void;
-  remoteHealth: RemoteHealthResponse | null;
-  remoteHealthLoading: boolean;
-  checkRemoteServerHealth: () => Promise<void>;
 
   // Camera & Calibration
   cameraActive: boolean;
@@ -501,6 +486,12 @@ export function useOtbGameController(): OtbGameController {
   const captureCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const cameraReqIdRef = useRef<number>(0);
+  /** Unsubscribes the `ended` watcher of the currently installed camera stream. */
+  const streamEndedUnsubRef = useRef<(() => void) | null>(null);
+  /** Set when the OS killed the camera while the page was hidden; auto-restart on return. */
+  const resumeCameraOnVisibleRef = useRef<boolean>(false);
+  /** Latest startCamera (it is declared after the visibility effect that needs it). */
+  const startCameraRef = useRef<(() => Promise<void>) | null>(null);
   const inFlightFrameRef = useRef<boolean>(false);
   const frameReqSeqRef = useRef<number>(0);
   const captureRefNextFrameRef = useRef<boolean>(false);
@@ -603,14 +594,6 @@ export function useOtbGameController(): OtbGameController {
   const [engineError, setEngineError] = useState<string | null>(null);
   const [neuralProgress, setNeuralProgress] =
     useState<NeuralDownloadProgress>(DEFAULT_NEURAL_PROGRESS);
-  const [remoteSettings, setRemoteSettings] = useState<RemoteServerUiSettings>({
-    wsUrl: DEFAULT_CONTROLLER_REMOTE_WS_URL,
-    serverEngine: 'classical_opencv',
-    includeDebugOverlay: true,
-  });
-  const remoteSettingsRef = useRef<RemoteServerUiSettings>(remoteSettings);
-  const [remoteHealth, setRemoteHealth] = useState<RemoteHealthResponse | null>(null);
-  const [remoteHealthLoading, setRemoteHealthLoading] = useState<boolean>(false);
 
   // Camera & calibration state
   const [cameraActive, setCameraActive] = useState<boolean>(false);
@@ -993,9 +976,6 @@ export function useOtbGameController(): OtbGameController {
               captureRefNextFrameRef.current = false;
             } else {
               captureRefNextFrameRef.current = true;
-              if (engine instanceof RemotePythonEngine && engine.isReady()) {
-                engine.resetReference();
-              }
             }
             break;
           }
@@ -1039,15 +1019,6 @@ export function useOtbGameController(): OtbGameController {
           orientation: orientationRef.current,
           corners: calibratedCorners,
         });
-      } else if (curId === 'remote-python') {
-        const cfg = remoteSettingsRef.current;
-        visionEngineRef.current = new RemotePythonEngine({
-          wsUrl: cfg.wsUrl,
-          serverEngine: cfg.serverEngine,
-          orientation: 'white',
-          corners: cornersRef.current,
-          includeDebugOverlay: cfg.includeDebugOverlay,
-        });
       } else {
         visionEngineRef.current = new HybridVisionEngine({
           corners: calibratedCorners,
@@ -1072,12 +1043,20 @@ export function useOtbGameController(): OtbGameController {
 
     if (eng) {
       if (eng instanceof HybridVisionEngine) {
-        void eng.init().then(() => {
-          if (!cancelled && visionEngineRef.current === eng) {
-            setEngineReady(true);
-            setEngineLoading(false);
-          }
-        });
+        void eng
+          .init()
+          .then(() => {
+            if (!cancelled && visionEngineRef.current === eng) {
+              setEngineReady(true);
+              setEngineLoading(false);
+            }
+          })
+          .catch((err) => {
+            if (!cancelled && visionEngineRef.current === eng) {
+              setEngineError(err instanceof Error ? err.message : String(err));
+              setEngineLoading(false);
+            }
+          });
       } else if (eng.isReady && !eng.isReady()) {
         setEngineLoading(true);
         void eng
@@ -1467,7 +1446,12 @@ export function useOtbGameController(): OtbGameController {
   useEffect(() => {
     if (typeof document === 'undefined') return;
     const onVisibility = () => {
-      if (document.visibilityState === 'visible' && wakeLockEnabled && (isGameActive || cameraActive)) {
+      if (document.visibilityState !== 'visible') return;
+      if (resumeCameraOnVisibleRef.current) {
+        resumeCameraOnVisibleRef.current = false;
+        void startCameraRef.current?.();
+      }
+      if (wakeLockEnabled && (isGameActive || cameraActive)) {
         void acquireWakeLock();
       }
     };
@@ -2026,6 +2010,9 @@ export function useOtbGameController(): OtbGameController {
 
   const stopCamera = useCallback(() => {
     cameraReqIdRef.current += 1;
+    resumeCameraOnVisibleRef.current = false;
+    streamEndedUnsubRef.current?.();
+    streamEndedUnsubRef.current = null;
     stopMediaStreamTracks(streamRef.current);
     streamRef.current = null;
     referenceFrameImageDataRef.current = null;
@@ -2098,6 +2085,22 @@ export function useOtbGameController(): OtbGameController {
             prevTrackDeviceId !== nextTrackDeviceId);
 
         streamRef.current = nextStream;
+        streamEndedUnsubRef.current?.();
+        streamEndedUnsubRef.current = watchStreamEnded(nextStream, () => {
+          // The OS / browser reclaimed the camera (backgrounding, phone call, unplugged USB).
+          // Tear down explicitly so the UI stops claiming "Camera Ready" over a frozen frame.
+          if (streamRef.current !== nextStream) return;
+          const hidden =
+            typeof document !== 'undefined' && document.visibilityState === 'hidden';
+          stopCamera();
+          if (hidden) {
+            resumeCameraOnVisibleRef.current = true;
+            setCameraError('Camera was paused by the system. Resuming when you return…');
+          } else {
+            setCameraError('Camera disconnected. Tap Start Camera to resume.');
+            speakSystemError('Camera disconnected. Tap start camera to resume.', 'urgent');
+          }
+        });
         setCameraStream(nextStream);
         setCameraFacingMode(facing);
         if (opts?.deviceId !== undefined) {
@@ -2141,6 +2144,8 @@ export function useOtbGameController(): OtbGameController {
         await refreshCameraDevices();
       } catch (err) {
         if (reqId !== cameraReqIdRef.current) return;
+        streamEndedUnsubRef.current?.();
+        streamEndedUnsubRef.current = null;
         stopMediaStreamTracks(streamRef.current);
         streamRef.current = null;
         if (captureVideoRef.current) {
@@ -2160,9 +2165,11 @@ export function useOtbGameController(): OtbGameController {
       refreshCameraDevices,
       setIsBoardCalibrated,
       speakSystemError,
+      stopCamera,
       unlockAudio,
     ]
   );
+  startCameraRef.current = () => startCamera();
 
   const switchCameraFacing = useCallback(async () => {
     const nextFacing = cameraFacingMode === 'environment' ? 'user' : 'environment';
@@ -2183,6 +2190,8 @@ export function useOtbGameController(): OtbGameController {
     return () => {
       cameraReqIdRef.current += 1;
       engineSwitchReqIdRef.current += 1;
+      streamEndedUnsubRef.current?.();
+      streamEndedUnsubRef.current = null;
       stopMediaStreamTracks(streamRef.current);
       streamRef.current = null;
       void releaseWakeLock();
@@ -2281,24 +2290,6 @@ export function useOtbGameController(): OtbGameController {
             void Promise.resolve(neural.dispose()).catch(() => {});
             return;
           }
-        } else {
-          const cfg = remoteSettingsRef.current;
-          // Canonical corners already encode [a8, h8, h1, a1], so keep server orientation='white'
-          // to prevent classical_opencv.py from applying a second 180° rotation.
-          const remote = new RemotePythonEngine({
-            wsUrl: cfg.wsUrl,
-            serverEngine: cfg.serverEngine,
-            orientation: 'white',
-            corners: cornersRef.current,
-            includeDebugOverlay: cfg.includeDebugOverlay,
-          });
-          candidateEngine = remote;
-          visionEngineRef.current = remote;
-          await remote.init();
-          if (reqId !== engineSwitchReqIdRef.current) {
-            void Promise.resolve(remote.dispose()).catch(() => {});
-            return;
-          }
         }
 
         visionEngineRef.current = candidateEngine;
@@ -2313,6 +2304,36 @@ export function useOtbGameController(): OtbGameController {
           return;
         }
         const msg = err instanceof Error ? err.message : String(err);
+        if (candidateEngine) {
+          if (visionEngineRef.current === candidateEngine) visionEngineRef.current = null;
+          void Promise.resolve(candidateEngine.dispose()).catch(() => {});
+        }
+        // Never leave the player with no vision (a mid-game switch would otherwise strand
+        // them): fall back to the zero-download classical engine, which cannot fail to load.
+        if (nextId !== 'classical-diff' && nextId !== 'simulated') {
+          try {
+            const fallback = new ClassicalDiffEngine({
+              corners: cornersRef.current,
+              orientation: orientationRef.current,
+            });
+            await fallback.init();
+            if (reqId !== engineSwitchReqIdRef.current) {
+              void Promise.resolve(fallback.dispose()).catch(() => {});
+              return;
+            }
+            visionEngineRef.current = fallback;
+            visionEngineDisposedRef.current = false;
+            captureRefNextFrameRef.current = true;
+            engineIdRef.current = 'classical-diff';
+            setEngineId('classical-diff');
+            setEngineError(`${msg} — switched to Classical Diff.`);
+            setEngineReady(true);
+            speakSystemError('Vision engine failed to load. Using classical vision instead.', 'high');
+            return;
+          } catch {
+            // Fall through to the plain error state below
+          }
+        }
         setEngineError(msg);
         setEngineReady(false);
         speakSystemError(`Vision engine error: ${msg}`, 'high');
@@ -2356,35 +2377,6 @@ export function useOtbGameController(): OtbGameController {
           setEngineLoading(false);
         }
       }
-    }
-  }, []);
-
-  const updateRemoteSettings = useCallback((patch: Partial<RemoteServerUiSettings>) => {
-    setRemoteSettings((prev) => {
-      const next = { ...prev, ...patch };
-      remoteSettingsRef.current = next;
-      const eng = visionEngineRef.current;
-      if (eng instanceof RemotePythonEngine) {
-        eng.setServerEngine(next.serverEngine);
-        eng.setIncludeDebugOverlay(next.includeDebugOverlay);
-      }
-      return next;
-    });
-  }, []);
-
-  const checkRemoteServerHealth = useCallback(async () => {
-    setRemoteHealthLoading(true);
-    setEngineError(null);
-    try {
-      const probe = new RemotePythonEngine({ wsUrl: remoteSettingsRef.current.wsUrl });
-      const res = await probe.checkHealth();
-      setRemoteHealth(res);
-    } catch (err) {
-      setRemoteHealth(null);
-      const msg = err instanceof Error ? err.message : String(err);
-      setEngineError(`Companion server unreachable: ${msg}`);
-    } finally {
-      setRemoteHealthLoading(false);
     }
   }, []);
 
@@ -2441,14 +2433,7 @@ export function useOtbGameController(): OtbGameController {
       }
 
       const eng = visionEngineRef.current;
-      if (eng instanceof RemotePythonEngine) {
-        const res = await eng.requestAutoCornersFromFrame(img, true);
-        if (res.detectedCorners) {
-          setCorners(res.detectedCorners);
-          setIsBoardCalibrated(true);
-          return;
-        }
-      } else if (
+      if (
         (eng instanceof NeuralWasmEngine && eng.isReady()) ||
         (eng instanceof HybridVisionEngine && eng.isNeuralReady())
       ) {
@@ -4911,11 +4896,6 @@ export function useOtbGameController(): OtbGameController {
     neuralProgress,
     clearNeuralCache,
     retryNeuralDownload,
-    remoteSettings,
-    updateRemoteSettings,
-    remoteHealth,
-    remoteHealthLoading,
-    checkRemoteServerHealth,
 
     cameraActive,
     cameraError,

@@ -62,26 +62,6 @@ export {
 } from './neuralWasmEngine.ts';
 
 export {
-  RemotePythonEngine,
-  DEFAULT_REMOTE_WS_URL,
-  deriveHttpBaseUrl,
-  deriveWsUrl,
-  parseRemoteObservation,
-  encodeImageDataToJpeg,
-  checkServerHealth,
-  requestAutoCorners,
-  type RemoteServerEngineId,
-  type RemoteConnectionState,
-  type RemoteEngineHealthInfo,
-  type RemoteRuntimeInfo,
-  type RemoteGpuInfo,
-  type RemoteHealthResponse,
-  type RemoteAutoCornersResponse,
-  type WebSocketLike,
-  type RemotePythonEngineOptions,
-} from './remotePythonEngine.ts';
-
-export {
   SimulatedCameraEngine,
   parseFenToClasses,
   classesToFenPlacement,
@@ -167,14 +147,12 @@ import type { BoardVisionEngine, VisionEngineMode } from '../types/index.ts';
 import { ClassicalDiffEngine, type ClassicalDiffEngineOptions } from './classicalDiffEngine.ts';
 import { HybridVisionEngine, type HybridVisionEngineOptions } from './hybridVisionEngine.ts';
 import { NeuralWasmEngine, type NeuralWasmEngineOptions } from './neuralWasmEngine.ts';
-import { RemotePythonEngine, type RemotePythonEngineOptions } from './remotePythonEngine.ts';
 import { SimulatedCameraEngine, type SimulatedEngineOptions } from './simulatedEngine.ts';
 
 export type VisionEngineId =
   | 'hybrid-neural'
   | 'classical-diff'
   | 'neural-wasm'
-  | 'remote-python'
   | 'simulated';
 
 export interface VisionEngineDescriptor {
@@ -185,7 +163,6 @@ export interface VisionEngineDescriptor {
   mode: VisionEngineMode;
   downloadLabel: string;
   requiresCamera: boolean;
-  requiresServer: boolean;
 }
 
 export const VISION_ENGINE_CATALOG: readonly VisionEngineDescriptor[] = [
@@ -198,7 +175,6 @@ export const VISION_ENGINE_CATALOG: readonly VisionEngineDescriptor[] = [
     mode: 'hybrid',
     downloadLabel: '21.8 MB (Default · Cached)',
     requiresCamera: true,
-    requiresServer: false,
   },
   {
     id: 'neural-wasm',
@@ -209,7 +185,6 @@ export const VISION_ENGINE_CATALOG: readonly VisionEngineDescriptor[] = [
     mode: 'probabilistic',
     downloadLabel: '21.8 MB (Cached)',
     requiresCamera: true,
-    requiresServer: false,
   },
   {
     id: 'classical-diff',
@@ -220,18 +195,6 @@ export const VISION_ENGINE_CATALOG: readonly VisionEngineDescriptor[] = [
     mode: 'diff',
     downloadLabel: '0 MB (Instant)',
     requiresCamera: true,
-    requiresServer: false,
-  },
-  {
-    id: 'remote-python',
-    name: 'Companion Python Server (WebSocket)',
-    shortName: 'Python Server',
-    description:
-      'Streams 640px JPEG frames over WebSocket to local FastAPI CV server (OpenCV / ONNX / YOLO).',
-    mode: 'hybrid',
-    downloadLabel: 'Local Server',
-    requiresCamera: true,
-    requiresServer: true,
   },
   {
     id: 'simulated',
@@ -242,7 +205,6 @@ export const VISION_ENGINE_CATALOG: readonly VisionEngineDescriptor[] = [
     mode: 'hybrid',
     downloadLabel: '0 MB (Dry-Run)',
     requiresCamera: false,
-    requiresServer: false,
   },
 ] as const;
 
@@ -250,7 +212,6 @@ export interface CreateVisionEngineOptionsMap {
   'hybrid-neural'?: HybridVisionEngineOptions;
   'classical-diff'?: ClassicalDiffEngineOptions;
   'neural-wasm'?: NeuralWasmEngineOptions;
-  'remote-python'?: RemotePythonEngineOptions;
   simulated?: SimulatedEngineOptions;
 }
 
@@ -268,8 +229,6 @@ export function createVisionEngine<K extends VisionEngineId>(
       return new ClassicalDiffEngine(options as ClassicalDiffEngineOptions | undefined);
     case 'neural-wasm':
       return new NeuralWasmEngine(options as NeuralWasmEngineOptions | undefined);
-    case 'remote-python':
-      return new RemotePythonEngine(options as RemotePythonEngineOptions | undefined);
     case 'simulated':
       return new SimulatedCameraEngine(options as SimulatedEngineOptions | undefined);
   }

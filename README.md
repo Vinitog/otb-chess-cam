@@ -53,47 +53,11 @@ You do **not** need a physical chessboard, tripod, or Lichess account to test th
      - **Half-Complete Castling** → tests partial-castle guidance (`Move rook h8 to f8`).
      - **Hold Hand in Frame** / **Put Piece Back (Undo)** → pauses or cancels the 1.5s undo window.
 2. **CV Lab Synthetic Generator:**
-   - Open the **CV Lab** tab, keep **Synthetic Generator** selected (`Start Position`, `1. e4`, `2. Nf3`, `Kingside Castling O-O`), adjust **Perspective Tilt** and **Brightness Shift**, and click **Run Benchmark** to compare `Classical Diff`, `Neural WASM`, and `Remote Python Server` side-by-side.
+   - Open the **CV Lab** tab, keep **Synthetic Generator** selected (`Start Position`, `1. e4`, `2. Nf3`, `Kingside Castling O-O`), adjust **Perspective Tilt** and **Brightness Shift**, and click **Run Benchmark** to compare `Classical Diff` and `Neural WASM` side-by-side.
 
 ---
 
-## 3. Optional Companion Python CV Server
-
-The PWA runs **100% client-side** (`Classical Diff` 0 MB or `Browser Neural MobileNetV4-320` 21.8 MB cached via LiteRT.js WASM). For desktop GPU acceleration or custom OpenCV/ONNX/YOLO experiments, start the optional FastAPI server under [`server/`](server/README.md):
-
-```bash
-cd server
-python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt
-
-# Launch on port 8000 (matches the PWA's default ws://localhost:8000/ws/cv URL)
-.venv/bin/uvicorn main:app --host 0.0.0.0 --port 8000 --reload
-```
-
-Verify health:
-```bash
-curl http://localhost:8000/api/health
-```
-
-### Optional Pretrained Neural Weights
-`classical_opencv` works out of the box with zero downloads. To enable neural square-query inference on the server:
-```bash
-cd server
-.venv/bin/python download_models.py --list
-.venv/bin/python download_models.py --model chessq-lite             # 12.2 MB ONNX (CPU/CUDA)
-.venv/bin/python download_models.py --model chesscam-mobilenetv4-v5 # 21.8 MB LiteRT (.tflite)
-```
-
-In the PWA (**Play → Setup → CV Engine** or **CV Lab**), select **Remote Python Server**, confirm `ws://localhost:8000/ws/cv`, and click **Health** to inspect available runtimes/GPUs.
-
-Run backend tests:
-```bash
-server/.venv/bin/pytest server/tests -v
-```
-
----
-
-## 4. Connecting Lichess (Board API)
+## 3. Connecting Lichess (Board API)
 
 Open **Play → Setup → Opponent → Lichess Board API**:
 
@@ -111,7 +75,7 @@ Open **Play → Setup → Opponent → Lichess Board API**:
 
 ---
 
-## 5. Hosting on Firebase
+## 4. Hosting on Firebase
 
 **Firebase Hosting** is an ideal home for OTB Chess Cam because the entire PWA runs **100% client-side** (including `Classical Diff`, on-device `MobileNetV4-320` LiteRT.js WASM, and `Maia-3` ONNX Runtime Web):
 
@@ -140,12 +104,9 @@ Open **Play → Setup → Opponent → Lichess Board API**:
 - **Option B — Interactive Firebase CLI Setup:**
   Run `npx firebase-tools init hosting:github` locally to let Firebase provision the service account and GitHub secret automatically.
 
-### Note on the Optional Python CV Server
-Firebase Hosting serves static frontend assets only — the optional FastAPI/WebSocket CV server under [`server/`](server/README.md) is **not** hosted on Firebase Hosting. Most players do not need it (both `Classical Diff` and `Browser Neural MobileNetV4-320` run locally in the browser); if you want remote GPU/CPU inference, run `server/` locally on your machine or deploy it separately as a container (for example on **Google Cloud Run**).
-
 ---
 
-## 6. Architecture Overview
+## 5. Architecture Overview
 
 ```text
 otb-chess-cam/
@@ -164,7 +125,6 @@ otb-chess-cam/
 │   │   ├── homography.ts       # DLT/IRLS homography warp + pre-game lighting/glare diagnostics
 │   │   ├── classicalDiffEngine.ts # 0 MB 4-corner warp + luma/chroma/Sobel diff engine
 │   │   ├── neuralWasmEngine.ts # On-device MobileNetV4-320 LiteRT.js WASM engine (cached in IDB/Cache)
-│   │   ├── remotePythonEngine.ts # WebSocket JPEG streamer + HTTP health/auto-corners client
 │   │   └── simulatedEngine.ts  # Camera-less dry-run engine (moves, mistakes, partial castle, hand)
 │   ├── platform/
 │   │   ├── maia3Codec.ts       # Maia-3 4352-move vocabulary codec, Black mirroring, legal masking
@@ -183,7 +143,6 @@ otb-chess-cam/
 │       ├── CalibrateView.tsx   # Touch-draggable 4-corner quad, 8x8 grid, glare meter, 8x8 heatmap
 │       ├── CvLabView.tsx       # Side-by-side CV benchmark workbench (Synthetic / Camera / Upload)
 │       └── cameraUtils.ts      # Track-stop-before-switch camera helper & synthetic board renderer
-├── server/                     # Optional FastAPI + WebSocket Python CV server (OpenCV / ONNX / YOLO)
 └── docs/
     └── PRIOR_ART_AND_LESSONS.md # 2020–2026 OTB CV & e-board prior-art analysis & UX failure mitigations
 ```

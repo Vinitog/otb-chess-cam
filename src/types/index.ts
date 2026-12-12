@@ -156,15 +156,13 @@ export interface BoardObservation {
   isCached?: boolean;
   /** Optional raw median square shift before background noise-floor subtraction (for bump/drift detection). */
   rawGlobalDrift?: number;
-  /** Optional base64 data URL of a debug visualization overlay (e.g. warped board / diff heatmap). */
-  debugOverlayDataUrl?: string;
 }
 
 export type VisionEngineMode = 'probabilistic' | 'diff' | 'hybrid';
 
 /**
  * Pluggable Computer Vision engine interface.
- * Implementations: ClassicalDiffEngine, BrowserNeuralEngine, RemotePythonEngine, MockSimulatorEngine.
+ * Implementations: ClassicalDiffEngine, NeuralWasmEngine, HybridVisionEngine, SimulatedCameraEngine.
  */
 export interface BoardVisionEngine {
   readonly id: string;
