@@ -1008,9 +1008,8 @@ export function buildPgnFromHistory(
       moveTokens.push(moves[i].san);
     }
   }
-  if (options?.result && options.result !== '*') {
-    moveTokens.push(options.result);
-  }
+  // PGN movetext always ends with a game termination marker ('*' = unfinished).
+  moveTokens.push(options?.result ?? '*');
   return `${headers.join('\n')}\n\n${moveTokens.join(' ')}`.trim();
 }
 

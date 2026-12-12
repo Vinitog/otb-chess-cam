@@ -2254,6 +2254,11 @@ export function useOtbGameController(): OtbGameController {
       log.startedAtMs = snapshot.gameId ? Date.now() : null;
     }
     setLogGameId(snapshot.gameId);
+    // An optimistic GAME_OVER (our mating/drawing move) can be rolled back if the platform
+    // rejects the move; re-arm so the real end of the game is still summarized.
+    if (snapshot.phase !== 'GAME_OVER' && log.summarizedGameId === snapshot.gameId) {
+      log.summarizedGameId = null;
+    }
     if (
       snapshot.phase === 'GAME_OVER' &&
       snapshot.gameId &&

@@ -68,7 +68,7 @@ describe('PGN export', () => {
     expect(pgn).toContain('[SetUp "1"]');
     expect(pgn).toContain(`[FEN "${fen}"]`);
     expect(pgn).toContain('[Result "*"]');
-    expect(pgn).toMatch(/1\.\.\. e5 2\. Nf3$/);
+    expect(pgn).toMatch(/1\.\.\. e5 2\. Nf3 \*$/);
   });
 
   it('escapes quotes in header values', () => {

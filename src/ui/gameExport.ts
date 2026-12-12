@@ -125,7 +125,8 @@ export function downloadTextFile(fileName: string, text: string, mime = 'applica
   document.body.appendChild(a);
   a.click();
   a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1_000);
+  // Revoke late: slow/lazy downloads (notably mobile) still need the URL.
+  setTimeout(() => URL.revokeObjectURL(url), 60_000);
 }
 
 /**

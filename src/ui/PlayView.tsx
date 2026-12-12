@@ -575,11 +575,11 @@ export function PlayView({
   };
 
   const handleCopyPgn = async () => {
-    if (await copyText(pgnText)) flashExport('pgn');
+    flashExport((await copyText(pgnText)) ? 'pgn' : 'copy-failed');
   };
 
   const handleCopyGameId = async () => {
-    if (snapshot.gameId && (await copyText(snapshot.gameId))) flashExport('id');
+    if (snapshot.gameId) flashExport((await copyText(snapshot.gameId)) ? 'id' : 'copy-failed');
   };
 
   const handleShareGame = async () => {
@@ -1695,7 +1695,6 @@ export function PlayView({
                         type="button"
                         className="btn btn-ghost btn-xs"
                         onClick={() => void handleCopyGameId()}
-                        aria-label="Copy game ID"
                       >
                         <Copy size={13} /> {exportFlash === 'id' ? 'Copied!' : 'Copy'}
                       </button>
@@ -1719,7 +1718,8 @@ export function PlayView({
                       className="btn btn-ghost btn-sm"
                       onClick={() => void handleCopyPgn()}
                     >
-                      <Copy size={14} /> {copiedPgn ? 'Copied PGN!' : 'Copy PGN'}
+                      <Copy size={14} />{' '}
+                      {copiedPgn ? 'Copied PGN!' : exportFlash === 'copy-failed' ? 'Copy failed' : 'Copy PGN'}
                     </button>
                     <button type="button" className="btn btn-ghost btn-sm" onClick={handleDownloadPgn}>
                       <Download size={14} /> {exportFlash === 'download' ? 'Saved!' : 'Download PGN'}
@@ -1730,7 +1730,7 @@ export function PlayView({
                       rel="noopener noreferrer"
                       className="btn btn-ghost btn-sm"
                       onClick={lichessOpen.needsPaste ? () => void handleCopyPgn() : undefined}
-                      title={lichessOpen.needsPaste ? 'PGN copied — paste it on Lichess' : undefined}
+                      title={lichessOpen.needsPaste ? 'Copies the PGN, then paste it on Lichess' : undefined}
                     >
                       <ExternalLink size={14} /> Open in Lichess
                     </a>
@@ -1740,7 +1740,7 @@ export function PlayView({
                       rel="noopener noreferrer"
                       className="btn btn-ghost btn-sm"
                       onClick={handleOpenChessCom}
-                      title="PGN copied — paste it into Chess.com analysis"
+                      title="Copies the PGN, then paste it into Chess.com analysis"
                     >
                       <ExternalLink size={14} /> Open in Chess.com
                     </a>
@@ -1947,7 +1947,6 @@ export function PlayView({
                           className="btn btn-ghost btn-xs"
                           tabIndex={showMoreDrawer ? 0 : -1}
                           onClick={() => void handleCopyGameId()}
-                          aria-label="Copy game ID"
                         >
                           <Copy size={13} /> {exportFlash === 'id' ? 'Copied!' : 'Copy'}
                         </button>
