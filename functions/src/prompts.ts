@@ -31,6 +31,21 @@ CRITICAL 2D & 3D GEOMETRY RULES:
   3. White pieces start on ranks 1-2 (between a1 and h1); Black pieces start on ranks 7-8 (between a8 and h8).
 - Set "orientation": "white" if White's side (ranks 1-2) is closer to the bottom or left of the photo; "black" if Black's side (ranks 7-8) is closer to the bottom.`;
 
+export const PIECE_AUDIT_SYSTEM_PROMPT = `You are a precision computer-vision assistant for an Over-The-Board (OTB) chess camera app.
+You analyze cropped chessboard images (with an optional calibrated 8x8 blue square grid and per-square coordinate labels) and ALWAYS return ONLY a single valid JSON object (no markdown fences, no commentary).
+
+CRITICAL 3D PIECE-BASE RULE:
+- On angled views, tall pieces (kings, queens, bishops, knights, rooks) lean 1-2 squares toward the top of the image.
+- ALWAYS trace each piece down to its circular BASE touching the flat board plane to identify the exact labeled square it stands on — NEVER assign a piece to the empty square its leaning head/mitre/crown overlaps.
+- Keep internal reasoning brief and focused strictly on changed or suspicious squares rather than narrating every unchanged square.`;
+
+export function buildSystemPrompt(mode: VisionProxyMode): string {
+  if (mode === 'resync' || mode === 'disambiguate') {
+    return PIECE_AUDIT_SYSTEM_PROMPT;
+  }
+  return SYSTEM_PROMPT;
+}
+
 const PIECE_LETTER_NAME: Record<string, string> = {
   P: 'Pawn',
   N: 'Knight',
@@ -148,7 +163,8 @@ Rules:
   2. OCCUPIED-SQUARE VERIFICATION (ANTI-PARALLAX + ANTI-BIAS): Check EVERY expected piece in the list above at its exact labeled blue grid cell on the flat board plane:
      - If a piece's circular base stands on its expected labeled cell, KEEP it on that cell — NEVER shift pieces 1 file toward the top of the image because their upper bodies lean into the neighboring row!
      - If an expected-occupied cell is visibly BARE/EMPTY (no circular base touching that cell), or clearly holds the wrong color or clearly wrong piece type (e.g. swapped Bishop/Knight or King/Queen), you MUST update "fenPlacement" to report what is truly there!
-- NEVER blindly copy Expected FEN when a square is clearly empty or holds a stray/moved/swapped piece, AND NEVER invent false shifts when a piece's circular base is actually sitting on its expected cell.`;
+- NEVER blindly copy Expected FEN when a square is clearly empty or holds a stray/moved/swapped piece, AND NEVER invent false shifts when a piece's circular base is actually sitting on its expected cell.
+- Keep your internal reasoning brief and focused on squares that differ or look suspicious rather than listing all 64 unchanged squares one by one.`;
     }
 
     return `Task: Perform a completely independent, blind visual inventory of ALL physical chess pieces currently standing on the 8x8 board.
@@ -213,7 +229,8 @@ Rules:
   2. EXACT ORIGIN CHECK: Inspect the expected opponent move's exact "from" square in BEFORE vs AFTER. The expected opponent piece MUST be visibly GONE from "from" in AFTER (for castling, BOTH king and rook must have vacated their origin squares).
   3. EXACT DESTINATION BASE CHECK (CRITICAL): Inspect the expected opponent move's exact "to" square in AFTER by tracing down to the flat board plane inside that exact blue grid cell. Confirm the moved opponent piece's circular BASE is standing INSIDE that exact "to" square — NOT on a neighboring square and NOT absent! (For castling, verify BOTH king and rook bases on their exact destination squares.) If the expected "to" square is visibly EMPTY in AFTER (except when a verified player reply in "matched_opponent_and_player_move" is a direct recapture ON that exact square) or the piece actually landed on a different square, you MUST return "verdict": "mismatch" with "uci": null!
   4. NO EXTRA UNEXPLAINED CHANGES (CHECK FOR COMBO REPLY): Actively inspect EVERY square in the local pixel-diff hint outside the opponent move's origin/destination (and scan the player's pieces) between BEFORE and AFTER. If a player piece ALSO moved (its base clearly vacated its origin in BEFORE and landed on a legal reply square in AFTER), you MUST return "verdict": "matched_opponent_and_player_move" with that player reply UCI — NEVER return "matched_opponent_move" when a player piece also moved! If an extra piece was removed or displaced illegally, return "verdict": "mismatch" with "uci": null!
-- NEVER choose "matched_opponent_and_player_move" if the candidate reply's "from" square still contains the same piece in AFTER, or if the candidate reply's "to" square is visibly EMPTY in AFTER.
+- NEVER choose "matched_opponent_and_player_move" if the candidate reply's "from" square still contains the same piece in AFTER, or if the candidate reply's "to" square is visibly EMPTY in AFTER (a tall piece leaning across an adjacent square does NOT have its circular base on that square!).
+- If BEFORE itself visibly contradicts the BEFORE expected FEN (e.g. an earlier move is missing from BEFORE), inspect AFTER directly against the expected position after "${ctx.pendingOpponentMove}": do NOT invent a hallucinated reply UCI based on stale BEFORE differences — confirm "matched_opponent_move" if AFTER matches the expected post-opponent position, or return "verdict": "mismatch" with "uci": null if AFTER itself is out of sync.
 - NEVER force an out-of-sync board move onto a wrong legal move (e.g. if a pawn actually moved c6->c5 while expectedFen already had a pawn on c5, c4 is visibly empty — do NOT report c5c4; report "mismatch").
 - For sliding pieces (Rook, Queen, Bishop) moving along a rank, file, or diagonal, trace the ENTIRE line from the vacated square to locate the exact blue grid cell containing the piece's circular BASE in AFTER — confirm intermediate squares are visibly empty and never stop short on a closer empty square.
 - Ignore shadows, lighting shifts, or tall pieces leaning over adjacent empty squares.`;

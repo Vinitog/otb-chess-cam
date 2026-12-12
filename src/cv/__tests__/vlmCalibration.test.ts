@@ -1174,8 +1174,8 @@ describe('VLM Calibration & Sync Client', () => {
     activeDiffs[squareToIndex('a1')] = 0.55;
     activeDiffs[squareToIndex('c1')] = 0.68;
 
-    const matchingProbs = fenToSyntheticProbs(expectedFen, 0.96);
-    const rc1Probs = fenToSyntheticProbs(rc1.fenAfter, 0.96);
+    const matchingProbs = fenToSyntheticProbs(expectedFen, 0.04);
+    const rc1Probs = fenToSyntheticProbs(rc1.fenAfter, 0.04);
 
     // Flat diff + neural sees Rc1 (poisoned BEFORE reference!) -> must choose 'resync'
     expect(hasNeuralBoardDisagreement(rc1Probs, expectedFen)).toBe(true);
@@ -1196,6 +1196,130 @@ describe('VLM Calibration & Sync Client', () => {
 
     // Classical-Diff-only (no probs) -> 'disambiguate'
     expect(chooseVlmEscalationMode({ diffScores: flatDiffs }, expectedFen)).toBe('disambiguate');
+
+    // Single-square oblique neural occlusion glitch (1 square disagrees, 63 squares match)
+    // must NOT trigger a 15s full-board resync on an untouched board!
+    const singleGlitchProbs = matchingProbs.map((row) => [...row]);
+    singleGlitchProbs[squareToIndex('a8')] = new Array<number>(13).fill(0.01);
+    singleGlitchProbs[squareToIndex('a8')][0] = 0.88; // Empty instead of bR on a8 only
+    expect(hasNeuralBoardDisagreement(singleGlitchProbs, expectedFen)).toBe(false);
+    expect(
+      chooseVlmEscalationMode({ diffScores: flatDiffs, probs: singleGlitchProbs }, expectedFen)
+    ).toBe('disambiguate');
+  });
+
+  it('blocks phantom combo moves via neural Empty veto and poisoned-BEFORE extra diff check (Bc4/c6/Bb3 incident)', () => {
+    const fenAfterBc4 = 'r1bqk2r/ppp1ppn1/7p/1N1n4/2B3p1/4P3/PP1N1PPP/R2QK2R b KQkq - 0 13';
+    const oppC6 = resolveUciMove(fenAfterBc4, 'c7c6')!;
+
+    // Poisoned BEFORE (still had bishop on f1 & black pawn on c4) caused diffs on c7, c6, c4, b4, f1,
+    // plus faint 0.19 shadow on b3 while b3 is actually EMPTY and c4 still holds the white bishop.
+    const poisonedDiffs = new Array<number>(64).fill(0.02);
+    poisonedDiffs[squareToIndex('c7')] = 0.55;
+    poisonedDiffs[squareToIndex('c6')] = 0.68;
+    poisonedDiffs[squareToIndex('c4')] = 0.72;
+    poisonedDiffs[squareToIndex('b4')] = 0.61;
+    poisonedDiffs[squareToIndex('f1')] = 0.74;
+    poisonedDiffs[squareToIndex('b3')] = 0.19;
+
+    // 1. Even WITHOUT neural probs, unexplained diff on f1 outside [c7c6, c4b3] forces needs_resync
+    //    instead of blindly submitting phantom Bb3!
+    const noProbsRes = resolveOpponentVlmDisambiguation({
+      verdict: 'matched_opponent_and_player_move',
+      confidence: 0.98,
+      detectedUci: 'c4b3',
+      opponentMove: oppC6,
+      diffScores: poisonedDiffs,
+      perspectiveBleedDir: [-1, 0],
+    });
+    expect(noProbsRes.action).toBe('needs_resync');
+    expect(noProbsRes.reason).toBe('combo_extra_board_change');
+
+    // 2. WITH neural probs matching actual board (after c7c6: c4=wB, b3=Empty), verifyVlmMoveAgainstLocalDiff
+    //    directly vetoes c4b3 via origin_occupied_neural (and if c4 vacated to another square while b3 stays empty,
+    //    vetoes via destination_empty_neural)!
+    const actualAfterC6Probs = fenToSyntheticProbs(oppC6.fenAfter, 0.05);
+    const bb3Move = resolveUciMove(oppC6.fenAfter, 'c4b3')!;
+    const bb3Check = verifyVlmMoveAgainstLocalDiff(bb3Move, poisonedDiffs, [-1, 0], {
+      probs: actualAfterC6Probs,
+    });
+    expect(bb3Check.supported).toBe(false);
+    expect(bb3Check.reason).toBe('origin_occupied_neural');
+
+    const be2Move = resolveUciMove(oppC6.fenAfter, 'c4e2')!;
+    const afterBe2Probs = fenToSyntheticProbs(be2Move.fenAfter, 0.05);
+    const bb3DestEmpty = verifyVlmMoveAgainstLocalDiff(bb3Move, poisonedDiffs, [-1, 0], {
+      probs: afterBe2Probs,
+    });
+    expect(bb3DestEmpty.supported).toBe(false);
+    expect(bb3DestEmpty.reason).toBe('destination_empty_neural');
+
+    // 2b. On a completely untouched board awaiting a non-capture opponent move (c7c6),
+    //     origin_occupied_neural MUST fire before destination_empty_neural so a false VLM
+    //     matched_opponent_move returns quiet reject_unchanged instead of nagging MISMATCH!
+    const untouchedDiffs = new Array<number>(64).fill(0.01);
+    const untouchedProbs = fenToSyntheticProbs(fenAfterBc4, 0.05);
+    const untouchedDecision = resolveOpponentVlmDisambiguation({
+      verdict: 'matched_opponent_move',
+      confidence: 0.92,
+      detectedUci: 'c7c6',
+      opponentMove: oppC6,
+      diffScores: untouchedDiffs,
+      perspectiveBleedDir: [-1, 0],
+      probs: untouchedProbs,
+    });
+    expect(untouchedDecision.action).toBe('reject_unchanged');
+    expect(untouchedDecision.reason).toBe('opponent_origin_occupied_neural_quiet');
+
+    // 3. Clean opponent move Nxg7 (f5g7) with 2-step oblique bleed (f7, e7) + mild shadow noise (e8, e3)
+    //    when neural probs confirm every square outside Nxg7 matches post-Nxg7 FEN -> confirms immediately!
+    const fenBeforeNxg7 = 'r1bqk2r/ppp1ppB1/7p/1N1n1n2/2p3p1/4P3/PP1N1PPP/R2QKB1R b KQkq - 0 12';
+    const nxg7 = resolveUciMove(fenBeforeNxg7, 'f5g7')!;
+    const nxg7Diffs = new Array<number>(64).fill(0.02);
+    nxg7Diffs[squareToIndex('f5')] = 0.78;
+    nxg7Diffs[squareToIndex('g7')] = 0.65;
+    nxg7Diffs[squareToIndex('f7')] = 0.42; // 1-step oblique bleed
+    nxg7Diffs[squareToIndex('e7')] = 0.36; // 2-step oblique bleed of tall knight on g7
+    nxg7Diffs[squareToIndex('e8')] = 0.38; // mild rim shadow
+    nxg7Diffs[squareToIndex('e3')] = 0.29; // mild shadow
+    const nxg7Probs = fenToSyntheticProbs(nxg7.fenAfter, 0.05);
+    const nxg7Decision = resolveOpponentVlmDisambiguation({
+      verdict: 'matched_opponent_move',
+      confidence: 0.98,
+      detectedUci: 'f5g7',
+      opponentMove: nxg7,
+      diffScores: nxg7Diffs,
+      perspectiveBleedDir: [-1, 0],
+      probs: nxg7Probs,
+    });
+    expect(nxg7Decision.action).toBe('confirm_opponent');
+  });
+
+  it('uses area-averaged board fingerprints so isolated 1px edge noise stays below same_frame threshold', () => {
+    const rendered = renderSyntheticChessboardFrame(STARTING_FEN, { width: 240, height: 240 });
+    const base = rendered.imageData;
+    const noisy = {
+      width: base.width,
+      height: base.height,
+      data: new Uint8ClampedArray(base.data),
+    };
+    // Perturb 4 isolated single pixels inside the board (simulating 1px edge/compression jitter)
+    for (const [px, py] of [
+      [60, 60],
+      [110, 90],
+      [140, 130],
+      [180, 170],
+    ]) {
+      const idx = (py * base.width + px) * 4;
+      noisy.data[idx] = 255 - noisy.data[idx];
+      noisy.data[idx + 1] = 255 - noisy.data[idx + 1];
+      noisy.data[idx + 2] = 255 - noisy.data[idx + 2];
+    }
+    const diff = computeFingerprintDiff(
+      computeBoardFingerprint(base, rendered.corners),
+      computeBoardFingerprint(noisy, rendered.corners)
+    );
+    expect(diff).toBeLessThan(0.015);
   });
 });
 

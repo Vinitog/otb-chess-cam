@@ -973,3 +973,61 @@ test('debugStorage uses inverted-timestamp prefix, refreshes 401 token, paginate
     invalidateGcpAccessToken();
   }
 });
+
+test('visionProxy uses concise piece-audit system prompt for resync/disambiguate and full geometry prompt for calibrate', async () => {
+  const prevEmu = process.env.FUNCTIONS_EMULATOR;
+  process.env.FUNCTIONS_EMULATOR = 'true';
+  try {
+    const capturedSystems = {};
+    const handler = createVisionProxyHandler({
+      rateLimiterImpl: new SlidingWindowRateLimiter(100, 500),
+      getOpenRouterApiKey: () => 'sk-test',
+      saveDebugCaptureImpl: async () => null,
+      fetchImpl: async (_url, init) => {
+        const parsed = JSON.parse(String(init?.body ?? '{}'));
+        const sysMsg = parsed.messages?.[0]?.content ?? '';
+        const userText = parsed.messages?.[1]?.content?.[0]?.text ?? '';
+        const modeTag = userText.includes('Calibrate')
+          ? 'calibrate'
+          : userText.includes('verdict')
+            ? 'disambiguate'
+            : 'resync';
+        capturedSystems[modeTag] = sysMsg;
+        if (modeTag === 'disambiguate') {
+          return openRouterJsonResponse({ verdict: 'unchanged', uci: null, confidence: 0.9 });
+        }
+        return openRouterJsonResponse({
+          boardVisible: true,
+          handPresent: false,
+          orientation: 'white',
+          fenPlacement: 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR',
+          confidence: 0.92,
+          issues: [],
+        });
+      },
+    });
+
+    await invokeHandler(handler, {
+      body: { mode: 'calibrate', imageBase64: VALID_JPEG_DATA_URL },
+    });
+    await invokeHandler(handler, {
+      body: { mode: 'resync', imageBase64: VALID_JPEG_DATA_URL },
+    });
+    await invokeHandler(handler, {
+      body: {
+        mode: 'disambiguate',
+        imageBase64: VALID_JPEG_DATA_URL,
+        legalMoves: ['e2e4 (e4)'],
+      },
+    });
+
+    assert.match(capturedSystems.calibrate, /CLOCKWISE order/);
+    assert.doesNotMatch(capturedSystems.resync, /CLOCKWISE order/);
+    assert.doesNotMatch(capturedSystems.disambiguate, /CLOCKWISE order/);
+    assert.match(capturedSystems.resync, /circular BASE/);
+    assert.match(capturedSystems.disambiguate, /circular BASE/);
+  } finally {
+    if (prevEmu === undefined) delete process.env.FUNCTIONS_EMULATOR;
+    else process.env.FUNCTIONS_EMULATOR = prevEmu;
+  }
+});

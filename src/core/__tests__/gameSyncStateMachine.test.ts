@@ -1049,4 +1049,111 @@ describe('GameSyncStateMachine — Adversarial review regressions (C3/M2, C5, M1
     expect(sm.getSnapshot().pendingOpponent?.announceCount).toBe(3);
     expect(sm.getSnapshot().pendingOpponent?.nextRepeatAtMs).toBe(75_000);
   });
+
+  it('commits VLM PENDING_SEND on poisoned flat-diff hybrid observations without false STAY cancel, while still canceling on true physical undo', () => {
+    const submitted: string[] = [];
+    const sm = new GameSyncStateMachine(
+      { undoWindowMs: 1200 },
+      { onSubmitMove: (uci) => submitted.push(uci) }
+    );
+    sm.startGame({ gameId: 'g-flat-diff-vlm', playerColor: 'w', nowMs: 0 });
+    const d4 = resolveUciMove(STARTING_FEN, 'd2d4')!;
+    const flatDiffs = new Array<number>(64).fill(0.01);
+
+    // Resync detected 1. d4 even though BEFORE reference was poisoned with 1. d4 (flat diffs)
+    expect(sm.startPendingSendFromVlm('d2d4', 1000).result.ok).toBe(true);
+    expect(sm.getSnapshot().phase).toBe('PENDING_SEND');
+
+    // Hybrid observation: diffScores flat (0.01), probs clearly show d2->d4 on board
+    sm.onObservation({
+      ...obs(1600, d4.fenAfter),
+      diffScores: flatDiffs,
+    });
+    expect(sm.getSnapshot().phase).toBe('PENDING_SEND');
+    expect(sm.getSnapshot().pendingOutgoing?.remainingUndoMs).toBe(600);
+
+    // Completes 1200ms undo window cleanly and submits d2d4 instead of looping cancel!
+    sm.onObservation({
+      ...obs(2300, d4.fenAfter),
+      diffScores: flatDiffs,
+    });
+    expect(sm.getSnapshot().phase).toBe('WAITING_OPPONENT_ONLINE');
+    expect(submitted).toEqual(['d2d4']);
+
+    // True physical undo: if player puts d4 pawn back on d2 (probs match STARTING_FEN), MUST cancel!
+    const submitted2: string[] = [];
+    const smUndo = new GameSyncStateMachine(
+      { undoWindowMs: 1200 },
+      { onSubmitMove: (uci) => submitted2.push(uci) }
+    );
+    smUndo.startGame({ gameId: 'g-flat-diff-undo', playerColor: 'w', nowMs: 0 });
+    expect(smUndo.startPendingSendFromVlm('d2d4', 1000).result.ok).toBe(true);
+    smUndo.onObservation({
+      ...obs(1400, STARTING_FEN),
+      diffScores: flatDiffs,
+    });
+    expect(smUndo.getSnapshot().phase).toBe('YOUR_TURN');
+    expect(submitted2).toEqual([]);
+
+    // Combo VLM PENDING_SEND with poisoned flat BEFORE must NOT deadlock on MATCH_PREV,
+    // and canceling + returning to S_1 must cleanly clear comboBaseFen & request a reference frame!
+    const comboSubmitted: string[] = [];
+    const comboRefFrames: string[] = [];
+    const smComboFlat = new GameSyncStateMachine(
+      { undoWindowMs: 1200 },
+      {
+        onSubmitMove: (uci) => comboSubmitted.push(uci),
+        onRequestReferenceFrame: (fen) => comboRefFrames.push(fen),
+      }
+    );
+    smComboFlat.startGame({ gameId: 'g-combo-flat', playerColor: 'w', moves: ['e2e4'], nowMs: 0 });
+    const fenAfterE4 = smComboFlat.getSnapshot().currentFen;
+    const nf6 = resolveUciMove(fenAfterE4, 'g8f6')!;
+    const d4AfterNf6 = resolveUciMove(nf6.fenAfter, 'd2d4')!;
+    smComboFlat.receiveOpponentMove('g8f6', 100);
+    expect(smComboFlat.confirmOpponentAndStartPendingSend('d2d4', 1000, 'vlm').result.ok).toBe(
+      true
+    );
+    expect(smComboFlat.getSnapshot().phase).toBe('PENDING_SEND');
+
+    // Flat diff (BEFORE poisoned with S_2) + neural sees d4AfterNf6 -> advances & commits!
+    smComboFlat.onObservation({
+      ...obs(1600, d4AfterNf6.fenAfter),
+      diffScores: flatDiffs,
+    });
+    expect(smComboFlat.getSnapshot().phase).toBe('PENDING_SEND');
+    expect(smComboFlat.getSnapshot().pendingOutgoing?.remainingUndoMs).toBe(600);
+    smComboFlat.onObservation({
+      ...obs(2300, d4AfterNf6.fenAfter),
+      diffScores: flatDiffs,
+    });
+    expect(smComboFlat.getSnapshot().phase).toBe('WAITING_OPPONENT_ONLINE');
+    expect(comboSubmitted).toEqual(['d2d4']);
+
+    // Cancel combo VLM PENDING_SEND on poisoned BEFORE, then physically undo reply to S_1:
+    // neuralCleanlyMatchesFen(S_1) must clear comboBaseFen and request fresh reference for S_1!
+    const smComboCancel = new GameSyncStateMachine(
+      { undoWindowMs: 1200 },
+      { onRequestReferenceFrame: (fen) => comboRefFrames.push(fen) }
+    );
+    smComboCancel.startGame({
+      gameId: 'g-combo-cancel-flat',
+      playerColor: 'w',
+      moves: ['e2e4'],
+      nowMs: 0,
+    });
+    smComboCancel.receiveOpponentMove('g8f6', 100);
+    expect(smComboCancel.confirmOpponentAndStartPendingSend('d2d4', 1000, 'vlm').result.ok).toBe(
+      true
+    );
+    smComboCancel.cancelPendingSend(1300);
+    expect(smComboCancel.getSnapshot().phase).toBe('YOUR_TURN');
+    const recoveryActs = smComboCancel.onObservation({
+      ...obs(1600, nf6.fenAfter),
+      diffScores: flatDiffs,
+    });
+    expect(
+      recoveryActs.some((a) => a.type === 'REQUEST_REFERENCE_FRAME' && a.fen === nf6.fenAfter)
+    ).toBe(true);
+  });
 });

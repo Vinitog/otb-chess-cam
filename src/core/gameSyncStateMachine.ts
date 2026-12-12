@@ -19,7 +19,10 @@ import {
 import {
   LegalMoveTracker,
   STARTING_FEN,
+  fenToBoardClasses,
+  getCastlingSquares,
   resolveUciMove,
+  squareToIndex,
 } from './legalMoveTracker.ts';
 
 export const DEFAULT_SYNC_CONFIG: GameSyncConfig = {
@@ -62,6 +65,69 @@ const TERMINAL_STATUSES = new Set<GameStatus>([
   'unknownFinish',
   'variantEnd',
 ]);
+
+/**
+ * Detect when a hybrid observation only failed to confirm a VLM-verified move (producing `STAY`,
+ * `MATCH_PREV`, or downgraded `MATCH_EXPECTED`) because the BEFORE diff reference is flat/poisoned,
+ * while on-device neural probabilities still clearly see `move` standing on the board (including
+ * castling rook squares) rather than a wrong piece or physical undo.
+ */
+function isFlatDiffPoisonedVlmMove(
+  observation: BoardObservation,
+  baseFen: string,
+  move: MoveDetail,
+  requireFlatDiff = true
+): boolean {
+  const { probs, diffScores } = observation;
+  if (!probs || probs.length !== 64 || !diffScores || diffScores.length !== 64) {
+    return false;
+  }
+  if (requireFlatDiff) {
+    let maxDiff = 0;
+    for (let i = 0; i < 64; i++) {
+      const v = diffScores[i] ?? 0;
+      if (v > maxDiff) maxDiff = v;
+    }
+    if (maxDiff >= 0.25) return false;
+  }
+
+  const baseClasses = fenToBoardClasses(baseFen);
+  const afterClasses = fenToBoardClasses(move.fenAfter);
+  const fromIdx = squareToIndex(move.from);
+  const toIdx = squareToIndex(move.to);
+  const pFromOrig = probs[fromIdx]?.[baseClasses[fromIdx]] ?? 0;
+  const pToAfter = probs[toIdx]?.[afterClasses[toIdx]] ?? 0;
+  if (pFromOrig >= 0.35 || pToAfter < 0.45) {
+    return false;
+  }
+
+  const castle = getCastlingSquares({ color: move.color, flags: move.flags });
+  if (castle) {
+    const rookFromIdx = squareToIndex(castle[2]);
+    const rookToIdx = squareToIndex(castle[3]);
+    const pRookFromOrig = probs[rookFromIdx]?.[baseClasses[rookFromIdx]] ?? 0;
+    const pRookToAfter = probs[rookToIdx]?.[afterClasses[rookToIdx]] ?? 0;
+    if (pRookFromOrig >= 0.35 || pRookToAfter < 0.45) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Check if on-device neural probabilities cleanly match every square of `targetFen`
+ * (used to recover a canceled combo `YOUR_TURN` back to `S_1` even if `BEFORE` was poisoned).
+ */
+function neuralCleanlyMatchesFen(observation: BoardObservation, targetFen: string): boolean {
+  const { probs } = observation;
+  if (!probs || probs.length !== 64) return false;
+  const expected = fenToBoardClasses(targetFen);
+  for (let i = 0; i < 64; i++) {
+    const pExp = probs[i]?.[expected[i]] ?? 0;
+    if (pExp < 0.55) return false;
+  }
+  return true;
+}
 
 function describeGameOver(status: GameStatus, winner?: PlayerColor): string {
   const winnerLabel = winner === 'w' ? 'White' : winner === 'b' ? 'Black' : null;
@@ -652,7 +718,12 @@ export class GameSyncStateMachine {
             this.comboOpponentMove,
             this.currentFen
           );
-          if (verify.kind === 'MATCH_EXPECTED') {
+          if (
+            verify.kind === 'MATCH_EXPECTED' ||
+            (!observation.isHandPresent &&
+              observation.motionScore <= this.tracker.getConfig().motionThreshold &&
+              neuralCleanlyMatchesFen(observation, this.currentFen))
+          ) {
             this.comboBaseFen = null;
             this.comboOpponentMove = null;
             this.canceledComboReplyUci = null;
@@ -730,9 +801,25 @@ export class GameSyncStateMachine {
             this.currentFen
           );
 
+          // When BEFORE was already poisoned (flat diffs) or replyFromDiff was low while neural
+          // clearly sees the VLM combo reply on the board, do not let hybrid diff-veto downgrade
+          // into a false MATCH_PREV deadlock or false MATCH_EXPECTED cancel.
+          const isPoisonedComboVlm =
+            isVlmPending &&
+            (verify.kind === 'MATCH_PREV'
+              ? isFlatDiffPoisonedVlmMove(observation, this.currentFen, this.pendingOutgoing.move, true)
+              : verify.kind === 'MATCH_EXPECTED'
+                ? isFlatDiffPoisonedVlmMove(
+                    observation,
+                    this.currentFen,
+                    this.pendingOutgoing.move,
+                    false
+                  )
+                : false);
+
           // Player physically took back their own move (board back to S_1 = after opponent move)
           // Allowed for both local AND VLM pending moves!
-          if (verify.kind === 'MATCH_EXPECTED') {
+          if (verify.kind === 'MATCH_EXPECTED' && !isPoisonedComboVlm) {
             const canceledMove = this.pendingOutgoing.move;
             this.pendingOutgoing = null;
             this.comboBaseFen = null;
@@ -791,7 +878,7 @@ export class GameSyncStateMachine {
 
           // Do NOT advance/commit undo countdown on MATCH_PREV, PARTIAL_CASTLE, or local MISMATCH
           if (
-            verify.kind === 'MATCH_PREV' ||
+            (verify.kind === 'MATCH_PREV' && !isPoisonedComboVlm) ||
             verify.kind === 'PARTIAL_CASTLE' ||
             (!isVlmPending && verify.kind === 'MISMATCH')
           ) {
@@ -804,8 +891,15 @@ export class GameSyncStateMachine {
         } else {
           const evaluation = this.tracker.evaluateFrame(observation);
 
-          // Board physically returned to S_curr -> cancel outgoing move (even for VLM pending)!
-          if (evaluation.kind === 'STAY') {
+          // Board physically returned to S_curr -> cancel outgoing move (even for VLM pending),
+          // EXCEPT when a hybrid observation only returned STAY because its BEFORE diff baseline
+          // is flat/poisoned while neural probabilities still clearly see the VLM move on the board!
+          const isFlatDiffPoisonedStay =
+            isVlmPending &&
+            evaluation.kind === 'STAY' &&
+            isFlatDiffPoisonedVlmMove(observation, this.currentFen, this.pendingOutgoing.move, true);
+
+          if (evaluation.kind === 'STAY' && !isFlatDiffPoisonedStay) {
             const canceledMove = this.pendingOutgoing.move;
             this.pendingOutgoing = null;
             this.undoAccumulatedMs = 0;

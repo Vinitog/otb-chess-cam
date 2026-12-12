@@ -5,7 +5,7 @@ import { onRequest } from 'firebase-functions/v2/https';
 import { defineSecret } from 'firebase-functions/params';
 import * as logger from 'firebase-functions/logger';
 import { createClientLogHandler } from './clientLog';
-import { buildUserPrompt, SYSTEM_PROMPT, type VisionProxyMode } from './prompts';
+import { buildSystemPrompt, buildUserPrompt, type VisionProxyMode } from './prompts';
 import {
   extractDebugToken,
   hasOriginHeader,
@@ -277,7 +277,7 @@ async function callOpenRouterOnce(params: OpenRouterCallParams): Promise<OpenRou
         reasoning: { effort: params.reasoningEffort },
         response_format: { type: 'json_object' },
         messages: [
-          { role: 'system', content: SYSTEM_PROMPT },
+          { role: 'system', content: buildSystemPrompt(params.mode) },
           {
             role: 'user',
             content: [

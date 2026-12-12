@@ -1,5 +1,6 @@
 import {
   PIECE_CLASSES,
+  PieceClassIndex,
   type BoardCorners,
   type BoardObservation,
   type BoardOrientation,
@@ -9,6 +10,7 @@ import {
 import {
   fenToBoardClasses,
   indexToSquare,
+  pieceToClassId,
   squareToIndex,
   enumerateLegalMoves,
   resolveUciMove,
@@ -716,8 +718,68 @@ export function verifyVlmMoveAgainstLocalDiff(
   move: MoveDetail,
   diffScores: readonly number[] | null | undefined,
   perspectiveBleedDir?: readonly [number, number] | null,
-  options?: { allowRecaptureOnSquare?: string | null }
+  options?: {
+    allowRecaptureOnSquare?: string | null;
+    probs?: BoardObservation['probs'] | null;
+  }
 ): VlmMoveDiffVerification {
+  const fromIdx = squareToIndex(move.from);
+  const toIdx = squareToIndex(move.to);
+  const isDirectRecapture = Boolean(
+    options?.allowRecaptureOnSquare && move.to === options.allowRecaptureOnSquare
+  );
+
+  // Neural probability veto: when on-device MobileNetV4 probabilities are available, block
+  // obvious VLM hallucinations where the destination is confidently EMPTY or the origin still
+  // confidently holds the unmoved piece (e.g., phantom c4b3 when b3 is empty & bishop is on c4).
+  const probs = options?.probs;
+  if (probs && probs.length === 64) {
+    const fromRow = probs[fromIdx];
+    const toRow = probs[toIdx];
+    const origClass = pieceToClassId(move.color, move.piece);
+    const movedClass = pieceToClassId(move.color, move.promotion ?? move.piece);
+    const fromDiffVal = diffScores && diffScores.length === 64 ? (diffScores[fromIdx] ?? 0) : 1;
+    const toDiffVal = diffScores && diffScores.length === 64 ? (diffScores[toIdx] ?? 0) : 1;
+
+    if (fromRow) {
+      const pOrigFrom = fromRow[origClass] ?? 0;
+      const pEmptyFrom = fromRow[PieceClassIndex.Empty] ?? 0;
+      if (pOrigFrom >= 0.8 && pEmptyFrom < 0.15) {
+        return {
+          supported: false,
+          fromDiff: fromDiffVal,
+          toDiff: toDiffVal,
+          toBleedDiff: 0,
+          reason: 'origin_occupied_neural',
+        };
+      }
+    }
+
+    if (toRow) {
+      const pEmptyTo = toRow[PieceClassIndex.Empty] ?? 0;
+      const pMovedTo = toRow[movedClass] ?? 0;
+      if (isDirectRecapture) {
+        if (pEmptyTo >= 0.8) {
+          return {
+            supported: false,
+            fromDiff: fromDiffVal,
+            toDiff: toDiffVal,
+            toBleedDiff: 0,
+            reason: 'destination_empty_neural',
+          };
+        }
+      } else if (pEmptyTo >= 0.78 && pMovedTo < 0.15) {
+        return {
+          supported: false,
+          fromDiff: fromDiffVal,
+          toDiff: toDiffVal,
+          toBleedDiff: 0,
+          reason: 'destination_empty_neural',
+        };
+      }
+    }
+  }
+
   if (!diffScores || diffScores.length !== 64) {
     return {
       supported: true,
@@ -728,8 +790,6 @@ export function verifyVlmMoveAgainstLocalDiff(
     };
   }
 
-  const fromIdx = squareToIndex(move.from);
-  const toIdx = squareToIndex(move.to);
   const fromDiff = diffScores[fromIdx] ?? 0;
   const toDiff = diffScores[toIdx] ?? 0;
 
@@ -751,9 +811,6 @@ export function verifyVlmMoveAgainstLocalDiff(
   const isTallPiece = move.piece !== 'p';
   const fromSupported =
     fromDiff >= 0.18 || (isTallPiece && fromDiff >= 0.12 && fromBleedDiff >= 0.28);
-  const isDirectRecapture = Boolean(
-    options?.allowRecaptureOnSquare && move.to === options.allowRecaptureOnSquare
-  );
   const toSupported =
     isDirectRecapture ||
     (isTallPiece
@@ -815,6 +872,7 @@ export interface OpponentVlmDisambiguationInput {
   diffScores: readonly number[] | null | undefined;
   perspectiveBleedDir?: readonly [number, number] | null;
   localMismatchHint?: string | null;
+  probs?: BoardObservation['probs'] | null;
 }
 
 export interface OpponentVlmDisambiguationDecision {
@@ -831,17 +889,24 @@ export interface OpponentVlmDisambiguationDecision {
 
 /**
  * Detect whether the local 64-square diff map contains a localized physical change OUTSIDE
- * the expected opponent move's own footprint (its changed squares and their 1-step oblique
- * 3D bleed neighbors), excluding uniform global lighting drift.
+ * the explained move(s)' own footprint (their changed squares and oblique 3D bleed neighbors,
+ * up to 2 steps for tall pieces on low-angle views), excluding uniform global lighting drift.
  *
- * Used to prevent a VLM `matched_opponent_move` verdict from silently overwriting the clean
- * BEFORE reference frame when a second piece (e.g. a fast combo reply by the player) ALSO
- * moved in the same frame.
+ * Used to:
+ * 1. Prevent a VLM `matched_opponent_move` verdict from silently overwriting the clean
+ *    BEFORE reference frame when a second piece (e.g. a fast combo reply) ALSO moved.
+ * 2. Prevent a VLM `matched_opponent_and_player_move` verdict from committing a hallucinated
+ *    combo move when `BEFORE` itself is poisoned and leaves strong unexplained squares elsewhere.
  */
 export function hasUnexplainedExtraBoardChange(
-  opponentMove: MoveDetail,
+  explainedMoves: MoveDetail | readonly MoveDetail[],
   diffScores: readonly number[] | null | undefined,
-  perspectiveBleedDir?: readonly [number, number] | null
+  perspectiveBleedDir?: readonly [number, number] | null,
+  options?: {
+    probs?: BoardObservation['probs'] | null;
+    referenceFenAfter?: string | null;
+    vlmConfidence?: number;
+  }
 ): boolean {
   if (!diffScores || diffScores.length !== 64) return false;
 
@@ -857,21 +922,36 @@ export function hasUnexplainedExtraBoardChange(
     return false;
   }
 
-  const baseExplained = new Set<number>(opponentMove.changedSquares);
-  baseExplained.add(squareToIndex(opponentMove.from));
-  baseExplained.add(squareToIndex(opponentMove.to));
-
-  const explained = new Set<number>(baseExplained);
-  if (perspectiveBleedDir) {
+  const moves = Array.isArray(explainedMoves) ? explainedMoves : [explainedMoves];
+  const explained = new Set<number>();
+  const addBleed = (sqIdx: number, steps: number) => {
+    if (!perspectiveBleedDir) return;
     const [df, dr] = perspectiveBleedDir;
-    if (df !== 0 || dr !== 0) {
-      for (const sqIdx of baseExplained) {
-        const f = (sqIdx % 8) + df;
-        const r = Math.floor(sqIdx / 8) + dr;
-        if (f >= 0 && f < 8 && r >= 0 && r < 8) {
-          explained.add(r * 8 + f);
-        }
+    if (df === 0 && dr === 0) return;
+    for (let s = 1; s <= steps; s++) {
+      const f = (sqIdx % 8) + df * s;
+      const r = Math.floor(sqIdx / 8) + dr * s;
+      if (f >= 0 && f < 8 && r >= 0 && r < 8) {
+        explained.add(r * 8 + f);
       }
+    }
+  };
+
+  for (const move of moves) {
+    const fromIdx = squareToIndex(move.from);
+    const toIdx = squareToIndex(move.to);
+    const moveSquares = new Set<number>(move.changedSquares);
+    moveSquares.add(fromIdx);
+    moveSquares.add(toIdx);
+    const isCastle = move.flags.includes('k') || move.flags.includes('q');
+    const isTall =
+      move.piece !== 'p' ||
+      move.promotion !== undefined ||
+      (move.captured !== undefined && move.captured !== 'p');
+    for (const sqIdx of moveSquares) {
+      explained.add(sqIdx);
+      const needsTwoStepBleed = isCastle || (isTall && (sqIdx === fromIdx || sqIdx === toIdx));
+      addBleed(sqIdx, needsTwoStepBleed ? 2 : 1);
     }
   }
 
@@ -887,14 +967,41 @@ export function hasUnexplainedExtraBoardChange(
     } else if (v > secondMaxExtra) {
       secondMaxExtra = v;
     }
-    if (v >= 0.22) moderateExtraCount++;
+    if (v >= 0.25) moderateExtraCount++;
   }
 
-  return (
-    (maxExtra >= 0.32 && secondMaxExtra >= 0.16) ||
-    (maxExtra >= 0.28 && moderateExtraCount >= 2) ||
-    maxExtra >= 0.65
-  );
+  const diffHasExtra =
+    (maxExtra >= 0.4 && secondMaxExtra >= 0.22) ||
+    (maxExtra >= 0.34 && moderateExtraCount >= 2) ||
+    maxExtra >= 0.68;
+
+  if (!diffHasExtra) return false;
+
+  // When high-confidence VLM (>=0.90) AND on-device MobileNetV4 BOTH agree every square
+  // outside the explained move footprint still matches the expected post-move FEN, do not
+  // let moderate shadow/rim jitter (<0.58) veto a valid confirmation into a slow 15s resync.
+  if (
+    maxExtra < 0.58 &&
+    (options?.vlmConfidence ?? 0) >= 0.9 &&
+    options?.probs &&
+    options.probs.length === 64 &&
+    options.referenceFenAfter
+  ) {
+    const probDisagree = computeProbDisagreementScores(options.probs, options.referenceFenAfter);
+    if (probDisagree) {
+      let maxExtraProbDisagree = 0;
+      for (let i = 0; i < 64; i++) {
+        if (explained.has(i)) continue;
+        const d = probDisagree[i] ?? 0;
+        if (d > maxExtraProbDisagree) maxExtraProbDisagree = d;
+      }
+      if (maxExtraProbDisagree < 0.4) {
+        return false;
+      }
+    }
+  }
+
+  return true;
 }
 
 function buildOpponentDiffMismatchHint(
@@ -905,10 +1012,10 @@ function buildOpponentDiffMismatchHint(
   if (diffReason === 'castling_rook_unchanged') {
     return `Castling incomplete for ${opponentMove.spokenFull}. Please move the rook too.`;
   }
-  if (diffReason === 'destination_unchanged') {
+  if (diffReason === 'destination_unchanged' || diffReason === 'destination_empty_neural') {
     return `Board mismatch: ${opponentMove.to} looks unchanged. Please place ${opponentMove.spokenFull}.`;
   }
-  if (diffReason === 'origin_unchanged') {
+  if (diffReason === 'origin_unchanged' || diffReason === 'origin_occupied_neural') {
     return `Board mismatch: ${opponentMove.from} looks unchanged. Please place ${opponentMove.spokenFull}.`;
   }
   const trimmedLocal = typeof localMismatchHint === 'string' ? localMismatchHint.trim() : '';
@@ -917,14 +1024,13 @@ function buildOpponentDiffMismatchHint(
 
 /**
  * Guard VLM `matched_opponent_move` and `matched_opponent_and_player_move` verdicts against
- * local physical square-change scores so VLM confirmation bias (e.g. confirming `e7e6` when the
- * user actually placed the pawn on `d6`, or confirming `Be7` when `e7` is still empty) can NEVER
- * falsely advance the game or overwrite the clean reference frame.
+ * local physical square-change scores and on-device neural probabilities so VLM confirmation bias
+ * or poisoned-BEFORE hallucinations can NEVER falsely advance the game or corrupt the reference frame.
  */
 export function resolveOpponentVlmDisambiguation(
   input: OpponentVlmDisambiguationInput
 ): OpponentVlmDisambiguationDecision {
-  const { opponentMove, diffScores, perspectiveBleedDir, localMismatchHint } = input;
+  const { opponentMove, diffScores, perspectiveBleedDir, localMismatchHint, probs } = input;
 
   if (input.verdict === 'matched_opponent_and_player_move' && input.detectedUci) {
     const resolvedReply = resolveUciMove(opponentMove.fenAfter, input.detectedUci);
@@ -934,15 +1040,37 @@ export function resolveOpponentVlmDisambiguation(
         resolvedReply,
         diffScores,
         perspectiveBleedDir,
-        { allowRecaptureOnSquare: opponentMove.to }
+        { allowRecaptureOnSquare: opponentMove.to, probs }
       );
       const oppCheckForCombo = verifyVlmMoveAgainstLocalDiff(
         opponentMove,
         diffScores,
         perspectiveBleedDir,
-        isDirectRecapture ? { allowRecaptureOnSquare: opponentMove.to } : undefined
+        {
+          allowRecaptureOnSquare: isDirectRecapture ? opponentMove.to : null,
+          probs,
+        }
       );
       if (oppCheckForCombo.supported && replyCheck.supported) {
+        if (
+          hasUnexplainedExtraBoardChange(
+            [opponentMove, resolvedReply],
+            diffScores,
+            perspectiveBleedDir,
+            {
+              probs,
+              referenceFenAfter: resolvedReply.fenAfter,
+              vlmConfidence: input.confidence,
+            }
+          )
+        ) {
+          return {
+            action: 'needs_resync',
+            replyMove: null,
+            mismatchHint: null,
+            reason: 'combo_extra_board_change',
+          };
+        }
         return {
           action: 'confirm_opponent_and_pending_send',
           replyMove: resolvedReply,
@@ -954,9 +1082,17 @@ export function resolveOpponentVlmDisambiguation(
   }
 
   // Verify the opponent move itself (either primary matched_opponent_move or fallback when combo reply failed)
-  const oppCheck = verifyVlmMoveAgainstLocalDiff(opponentMove, diffScores, perspectiveBleedDir);
+  const oppCheck = verifyVlmMoveAgainstLocalDiff(opponentMove, diffScores, perspectiveBleedDir, {
+    probs,
+  });
   if (oppCheck.supported) {
-    if (hasUnexplainedExtraBoardChange(opponentMove, diffScores, perspectiveBleedDir)) {
+    if (
+      hasUnexplainedExtraBoardChange(opponentMove, diffScores, perspectiveBleedDir, {
+        probs,
+        referenceFenAfter: opponentMove.fenAfter,
+        vlmConfidence: input.confidence,
+      })
+    ) {
       return {
         action: 'needs_resync',
         replyMove: null,
@@ -975,9 +1111,20 @@ export function resolveOpponentVlmDisambiguation(
     };
   }
 
-  // Distinguish a real misplaced piece (mismatch warning) from an untouched/glare board (quiet reject)
+  // Distinguish a real misplaced piece (mismatch warning) from an untouched/glare board (quiet reject).
+  // Only treat destination_empty_neural as physicalPieceMoved when the origin actually moved
+  // (fromDiff >= 0.18 or neural confirms origin is no longer holding the original piece).
+  const destEmptyWithOriginMoved =
+    oppCheck.reason === 'destination_empty_neural' &&
+    (oppCheck.fromDiff >= 0.18 ||
+      (probs &&
+        probs.length === 64 &&
+        (probs[squareToIndex(opponentMove.from)]?.[
+          pieceToClassId(opponentMove.color, opponentMove.piece)
+        ] ?? 1) < 0.45));
   const physicalPieceMoved =
     oppCheck.reason === 'destination_unchanged' ||
+    destEmptyWithOriginMoved ||
     oppCheck.reason === 'castling_rook_unchanged' ||
     hasMeaningfulBoardChange(diffScores);
 
@@ -1024,8 +1171,9 @@ function computeProbDisagreementScores(
 
 /**
  * Determine whether neural per-square class probabilities strongly disagree with `referenceFen`.
- * Requires either strong disagreement on >=1 square or paired disagreement on >=2 squares so mild
- * single-square neural uncertainty does not spuriously trigger cloud escalation.
+ * Requires paired disagreement on >=2 squares (a real chess move or out-of-sync position always
+ * alters at least 2 squares: from + to) so a single occluded far-rank square on an oblique view
+ * never spuriously triggers a slow 15s full-board `resync` on an untouched board.
  */
 export function hasNeuralBoardDisagreement(
   probs: BoardObservation['probs'],
@@ -1035,13 +1183,22 @@ export function hasNeuralBoardDisagreement(
   if (!probScores) return false;
 
   let maxDisagree = 0;
+  let secondMaxDisagree = 0;
   let moderateCount = 0;
   for (let i = 0; i < 64; i++) {
     const v = probScores[i] ?? 0;
-    if (v > maxDisagree) maxDisagree = v;
+    if (v >= maxDisagree) {
+      secondMaxDisagree = maxDisagree;
+      maxDisagree = v;
+    } else if (v > secondMaxDisagree) {
+      secondMaxDisagree = v;
+    }
     if (v >= 0.35) moderateCount++;
   }
-  return maxDisagree >= 0.65 || (maxDisagree >= 0.45 && moderateCount >= 2);
+  return (
+    (maxDisagree >= 0.45 && moderateCount >= 2) ||
+    (maxDisagree >= 0.72 && secondMaxDisagree >= 0.25)
+  );
 }
 
 /**
@@ -1301,43 +1458,23 @@ export function computeFrameFingerprint(
 }
 
 /**
- * Exposure-invariant, board-cropped 16x16 fingerprint: samples only inside the calibrated
- * board ROI (ignoring people/arms/table outside the board) and subtracts mean luminance so
- * phone auto-exposure drift does not spuriously re-trigger VLM escalation or repeat speech.
+ * Exposure-invariant, board-scoped 16x16 fingerprint: warps directly inside the calibrated
+ * 8x8 board quad via homography (when calibrated) with 3x3 area-averaged box sampling per
+ * cell (ignoring table clutter & 1px edge noise) and subtracts mean luminance so phone
+ * auto-exposure drift does not spuriously re-trigger VLM escalation or repeat speech.
  */
 export function computeBoardFingerprint(
   imageData: ImageDataLike,
   corners?: BoardCorners | null,
   gridSize = 16
 ): Float32Array {
-  const n = gridSize * gridSize;
-  const out = new Float32Array(n);
-  const { data, width, height } = imageData;
-  if (width <= 0 || height <= 0 || data.length < width * height * 4) {
-    return out;
-  }
-
-  const rect =
-    corners && isConvexQuad(corners, 0.01)
-      ? computeBoardCropRect(corners, 0.02)
-      : { x0: 0, y0: 0, x1: 1, y1: 1 };
-  const xStart = rect.x0 * width;
-  const yStart = rect.y0 * height;
-  const spanW = Math.max(1, (rect.x1 - rect.x0) * width);
-  const spanH = Math.max(1, (rect.y1 - rect.y0) * height);
-
+  const out = computeFrameFingerprint(imageData, gridSize, corners);
+  const n = out.length;
+  if (n === 0) return out;
   let sum = 0;
-  for (let gy = 0; gy < gridSize; gy++) {
-    const py = Math.min(height - 1, Math.max(0, Math.floor(yStart + ((gy + 0.5) / gridSize) * spanH)));
-    for (let gx = 0; gx < gridSize; gx++) {
-      const px = Math.min(width - 1, Math.max(0, Math.floor(xStart + ((gx + 0.5) / gridSize) * spanW)));
-      const idx = (py * width + px) * 4;
-      const luma = ((77 * data[idx] + 150 * data[idx + 1] + 29 * data[idx + 2]) >> 8) / 255;
-      out[gy * gridSize + gx] = luma;
-      sum += luma;
-    }
+  for (let i = 0; i < n; i++) {
+    sum += out[i];
   }
-
   const mean = sum / n;
   for (let i = 0; i < n; i++) {
     out[i] -= mean;
