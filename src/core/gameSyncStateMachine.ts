@@ -179,12 +179,20 @@ export class GameSyncStateMachine {
   private pendingOutgoing: PendingOutgoingMove | null = null;
   private undoAccumulatedMs = 0;
   private lastUndoTickMs = 0;
+  private lastPendingObservationAtMs = 0;
   private undoPausedByInvalidBoard = false;
   private lastCommittedBeforeFen: string | null = null;
   private lastCommittedUci: string | null = null;
   private comboBaseFen: string | null = null;
   private comboOpponentMove: MoveDetail | null = null;
   private canceledComboReplyUci: string | null = null;
+  /**
+   * UCI of a normal (non-combo) PENDING_SEND the player canceled with the Cancel button.
+   * While the board still shows that move, YOUR_TURN must not re-detect it and auto-send it
+   * again ~2.5s later. Cleared once the board returns to the reference (STAY), a different
+   * move stabilizes into PENDING_SEND, or the game state advances.
+   */
+  private canceledPendingUci: string | null = null;
 
   private pendingOpponent: PendingOpponentMove | null = null;
   private mismatch: MismatchDiagnostics | null = null;
@@ -284,12 +292,14 @@ export class GameSyncStateMachine {
     this.winner = undefined;
     this.pendingOutgoing = null;
     this.undoAccumulatedMs = 0;
+    this.lastPendingObservationAtMs = 0;
     this.undoPausedByInvalidBoard = false;
     this.lastCommittedBeforeFen = null;
     this.lastCommittedUci = null;
     this.comboBaseFen = null;
     this.comboOpponentMove = null;
     this.canceledComboReplyUci = null;
+    this.canceledPendingUci = null;
     this.pendingOpponent = null;
     this.mismatch = null;
     this.mismatchSettledSinceMs = null;
@@ -367,6 +377,7 @@ export class GameSyncStateMachine {
     this.comboBaseFen = null;
     this.comboOpponentMove = null;
     this.canceledComboReplyUci = null;
+    this.canceledPendingUci = null;
     this.pendingOpponent = null;
     this.mismatch = null;
     this.mismatchSettledSinceMs = null;
@@ -480,6 +491,7 @@ export class GameSyncStateMachine {
           this.comboBaseFen = null;
           this.comboOpponentMove = null;
           this.canceledComboReplyUci = null;
+          this.canceledPendingUci = null;
           this.undoAccumulatedMs = 0;
           this.undoPausedByInvalidBoard = false;
           this.lastCommittedBeforeFen = null;
@@ -539,6 +551,8 @@ export class GameSyncStateMachine {
               // Intermediate ply in a multi-ply catch-up batch: advance logical board directly
               this.currentFen = detail.fenAfter;
               this.moveHistory.push(detail);
+              this.canceledComboReplyUci = null;
+              this.canceledPendingUci = null;
               this.tracker.setFen(this.currentFen);
               continue;
             }
@@ -571,6 +585,7 @@ export class GameSyncStateMachine {
               this.comboBaseFen = null;
               this.comboOpponentMove = null;
               this.canceledComboReplyUci = null;
+              this.canceledPendingUci = null;
               this.undoAccumulatedMs = 0;
               this.undoPausedByInvalidBoard = false;
               this.candidateMove = null;
@@ -727,6 +742,7 @@ export class GameSyncStateMachine {
             this.comboBaseFen = null;
             this.comboOpponentMove = null;
             this.canceledComboReplyUci = null;
+            this.canceledPendingUci = null;
             this.candidateMove = null;
             this.stabilityProgress = 0;
             this.tracker.resetStability();
@@ -743,6 +759,7 @@ export class GameSyncStateMachine {
             );
             if (verify.stableDurationMs >= this.config.outgoingStabilityMs) {
               this.canceledComboReplyUci = null;
+              this.canceledPendingUci = null;
               this.enterPendingSend(verify.playerReplyCandidate.move, nowMs, actions, 'local');
             }
           } else {
@@ -753,6 +770,24 @@ export class GameSyncStateMachine {
         }
 
         const evaluation = this.tracker.evaluateFrame(observation);
+
+        if (this.canceledPendingUci !== null) {
+          if (evaluation.kind === 'STAY') {
+            // Board is back to the reference position: the cancel is resolved.
+            this.canceledPendingUci = null;
+          } else if (
+            evaluation.kind === 'MOVE_CANDIDATE' &&
+            evaluation.bestCandidate &&
+            evaluation.bestCandidate.move.uci === this.canceledPendingUci
+          ) {
+            // Same physical board as when the player hit Cancel: do not re-send it.
+            this.candidateMove = null;
+            this.stabilityProgress = 0;
+            break;
+          }
+          // For a different MOVE_CANDIDATE, do not clear canceledPendingUci on a single noisy
+          // frame; let it accumulate stability below and clear inside enterPendingSend() once stable.
+        }
 
         if (evaluation.kind === 'MOVE_CANDIDATE' && evaluation.bestCandidate) {
           this.candidateMove = evaluation.bestCandidate.move;
@@ -776,6 +811,7 @@ export class GameSyncStateMachine {
           this.comboBaseFen = null;
           this.comboOpponentMove = null;
           this.canceledComboReplyUci = null;
+          this.canceledPendingUci = null;
           this.undoPausedByInvalidBoard = false;
           this.transitionTo('YOUR_TURN', actions);
           break;
@@ -825,6 +861,7 @@ export class GameSyncStateMachine {
             this.comboBaseFen = null;
             this.comboOpponentMove = null;
             this.canceledComboReplyUci = null;
+            this.canceledPendingUci = null;
             this.undoAccumulatedMs = 0;
             this.undoPausedByInvalidBoard = false;
             this.candidateMove = null;
@@ -856,6 +893,7 @@ export class GameSyncStateMachine {
             const canceledMove = this.pendingOutgoing.move;
             this.pendingOutgoing = null;
             this.canceledComboReplyUci = null;
+            this.canceledPendingUci = null;
             this.undoAccumulatedMs = 0;
             this.undoPausedByInvalidBoard = false;
             this.candidateMove = verify.playerReplyCandidate.move;
@@ -902,6 +940,7 @@ export class GameSyncStateMachine {
           if (evaluation.kind === 'STAY' && !isFlatDiffPoisonedStay) {
             const canceledMove = this.pendingOutgoing.move;
             this.pendingOutgoing = null;
+            this.canceledPendingUci = null;
             this.undoAccumulatedMs = 0;
             this.undoPausedByInvalidBoard = false;
             this.candidateMove = null;
@@ -930,6 +969,7 @@ export class GameSyncStateMachine {
           ) {
             const canceledMove = this.pendingOutgoing.move;
             this.pendingOutgoing = null;
+            this.canceledPendingUci = null;
             this.undoAccumulatedMs = 0;
             this.undoPausedByInvalidBoard = false;
             this.candidateMove = evaluation.bestCandidate.move;
@@ -962,6 +1002,8 @@ export class GameSyncStateMachine {
 
           this.undoPausedByInvalidBoard = false;
         }
+
+        this.lastPendingObservationAtMs = nowMs;
 
         // Advance physical undo countdown (do not charge hand-paused time when resuming)
         if (this.pendingOutgoing.pausedByHand) {
@@ -1145,7 +1187,10 @@ export class GameSyncStateMachine {
     const actions: GameSyncOutputAction[] = [];
 
     if (this.phase === 'PENDING_SEND' && this.pendingOutgoing) {
-      if (this.pendingOutgoing.pausedByHand || this.undoPausedByInvalidBoard) {
+      const maxStaleObservationMs = Math.max(this.config.undoWindowMs, 1500);
+      const observationStale =
+        nowMs - this.lastPendingObservationAtMs > maxStaleObservationMs;
+      if (this.pendingOutgoing.pausedByHand || this.undoPausedByInvalidBoard || observationStale) {
         this.lastUndoTickMs = nowMs;
       } else {
         const delta = Math.max(0, nowMs - this.lastUndoTickMs);
@@ -1381,6 +1426,9 @@ export class GameSyncStateMachine {
         this.comboBaseFen = null;
         this.comboOpponentMove = null;
         this.canceledComboReplyUci = null;
+        // The piece is usually still on the target square: remember the canceled move so the
+        // tracker's next stable MOVE_CANDIDATE for it is not auto-sent again.
+        this.canceledPendingUci = move.uci;
       }
       this.transitionTo('YOUR_TURN', actions);
       this.emitAudio(
@@ -1418,6 +1466,7 @@ export class GameSyncStateMachine {
     this.comboBaseFen = null;
     this.comboOpponentMove = null;
     this.canceledComboReplyUci = null;
+    this.canceledPendingUci = null;
     this.undoAccumulatedMs = 0;
     this.undoPausedByInvalidBoard = false;
     this.candidateMove = null;
@@ -1553,7 +1602,9 @@ export class GameSyncStateMachine {
     };
     this.undoAccumulatedMs = 0;
     this.lastUndoTickMs = nowMs;
+    this.lastPendingObservationAtMs = nowMs;
     this.undoPausedByInvalidBoard = false;
+    this.canceledPendingUci = null;
     this.stabilityProgress = 1;
     this.candidateMove = move;
 
@@ -1585,6 +1636,7 @@ export class GameSyncStateMachine {
     this.comboBaseFen = null;
     this.comboOpponentMove = null;
     this.canceledComboReplyUci = null;
+    this.canceledPendingUci = null;
     this.undoAccumulatedMs = 0;
     this.undoPausedByInvalidBoard = false;
     this.candidateMove = null;
@@ -1631,6 +1683,7 @@ export class GameSyncStateMachine {
     this.comboBaseFen = null;
     this.comboOpponentMove = null;
     this.canceledComboReplyUci = null;
+    this.canceledPendingUci = null;
     this.candidateMove = null;
     this.stabilityProgress = 0;
     this.tracker.setFen(this.currentFen);
@@ -1651,6 +1704,8 @@ export class GameSyncStateMachine {
     // An opponent move arriving confirms our previous move is settled on the server
     this.lastCommittedBeforeFen = null;
     this.lastCommittedUci = null;
+    this.canceledComboReplyUci = null;
+    this.canceledPendingUci = null;
 
     if (this.phase === 'TIME_SCRAMBLE') {
       this.currentFen = detail.fenAfter;
@@ -1764,6 +1819,8 @@ export class GameSyncStateMachine {
     this.mismatchSettledSinceMs = null;
     this.lastMismatchWarnAtMs = null;
     this.mismatchWarnCount = 0;
+    this.canceledComboReplyUci = null;
+    this.canceledPendingUci = null;
     this.tracker.setFen(this.currentFen);
     this.requestReferenceFrame(actions);
 
@@ -1830,6 +1887,7 @@ export class GameSyncStateMachine {
     this.comboBaseFen = baseFen;
     this.comboOpponentMove = oppMove;
     this.canceledComboReplyUci = null;
+    this.canceledPendingUci = null;
     this.enterPendingSend(playerReply, nowMs, actions, source);
   }
 
@@ -1856,6 +1914,7 @@ export class GameSyncStateMachine {
     this.comboBaseFen = null;
     this.comboOpponentMove = null;
     this.canceledComboReplyUci = null;
+    this.canceledPendingUci = null;
     this.undoPausedByInvalidBoard = false;
     this.pendingOpponent = null;
     this.mismatch = null;

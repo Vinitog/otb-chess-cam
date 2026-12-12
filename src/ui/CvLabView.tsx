@@ -6,7 +6,6 @@ import {
   Image as ImageIcon,
   Play,
   RefreshCw,
-  Server,
   Sliders,
   Sparkles,
   Square,
@@ -22,9 +21,7 @@ import { LegalMoveTracker, STARTING_FEN } from '../core/legalMoveTracker.ts';
 import {
   ClassicalDiffEngine,
   NeuralWasmEngine,
-  RemotePythonEngine,
   type NeuralDownloadProgress,
-  type RemoteServerEngineId,
 } from '../cv/index.ts';
 import {
   DEFAULT_BOARD_CORNERS,
@@ -41,7 +38,7 @@ interface CvLabViewProps {
 }
 
 type LabInputMode = 'synthetic' | 'camera' | 'upload';
-type BenchmarkEngineKey = 'classical' | 'neural' | 'remote';
+type BenchmarkEngineKey = 'classical' | 'neural';
 
 interface EngineBenchmarkResult {
   key: BenchmarkEngineKey;
@@ -65,12 +62,7 @@ export function CvLabView({ controller }: CvLabViewProps) {
   const [enabledEngines, setEnabledEngines] = useState<Record<BenchmarkEngineKey, boolean>>({
     classical: true,
     neural: false,
-    remote: false,
   });
-  const [remoteWsUrl, setRemoteWsUrl] = useState<string>(controller.remoteSettings.wsUrl);
-  const [remoteSubEngine, setRemoteSubEngine] = useState<RemoteServerEngineId>(
-    controller.remoteSettings.serverEngine
-  );
   // Keep latest controller in a ref so 85-150ms controller re-renders never starve Auto-Run interval
   const controllerRef = useRef<OtbGameController>(controller);
   controllerRef.current = controller;
@@ -93,7 +85,6 @@ export function CvLabView({ controller }: CvLabViewProps) {
   // Persistent dedicated lab engine instances so benchmarking does not disturb Play mode
   const classicalRef = useRef<ClassicalDiffEngine | null>(null);
   const neuralRef = useRef<NeuralWasmEngine | null>(null);
-  const remoteRef = useRef<RemotePythonEngine | null>(null);
 
   const [results, setResults] = useState<Record<BenchmarkEngineKey, EngineBenchmarkResult>>({
     classical: {
@@ -117,16 +108,6 @@ export function CvLabView({ controller }: CvLabViewProps) {
       womSkipPercent: null,
       neuralProgress: null,
     },
-    remote: {
-      key: 'remote',
-      title: 'Remote Python Server',
-      running: false,
-      error: null,
-      observation: null,
-      heatmap: null,
-      evaluation: null,
-      womSkipPercent: null,
-    },
   });
 
   const activePreset =
@@ -139,8 +120,6 @@ export function CvLabView({ controller }: CvLabViewProps) {
       classicalRef.current = null;
       void neuralRef.current?.dispose();
       neuralRef.current = null;
-      remoteRef.current?.dispose();
-      remoteRef.current = null;
       if (uploadedMediaUrlRef.current) {
         URL.revokeObjectURL(uploadedMediaUrlRef.current);
         uploadedMediaUrlRef.current = null;
@@ -255,7 +234,7 @@ export function CvLabView({ controller }: CvLabViewProps) {
 
     inFlightBenchmarkRef.current = true;
     setIsRunning(true);
-    const activeKeys = (['classical', 'neural', 'remote'] as const).filter(
+    const activeKeys = (['classical', 'neural'] as const).filter(
       (k) => enabledEngines[k]
     );
 
@@ -296,7 +275,7 @@ export function CvLabView({ controller }: CvLabViewProps) {
           }
           obs = await eng.processFrame(input.testFrame, frameCtx);
           womSkipPercent = eng.getWakeOnMotionStats().skipPercent;
-        } else if (key === 'neural') {
+        } else {
           if (!neuralRef.current) {
             neuralRef.current = new NeuralWasmEngine({
               orientation: input.orientation,
@@ -318,27 +297,6 @@ export function CvLabView({ controller }: CvLabViewProps) {
           const tel = eng.getTelemetry();
           womSkipPercent = tel.wakeOnMotion.skipPercent;
           neuralProg = tel.loadProgress;
-        } else {
-          if (!remoteRef.current) {
-            remoteRef.current = new RemotePythonEngine({
-              wsUrl: remoteWsUrl,
-              serverEngine: remoteSubEngine,
-              orientation: 'white',
-              corners: input.corners,
-              includeDebugOverlay: true,
-            });
-          }
-          const eng = remoteRef.current;
-          eng.setServerEngine(remoteSubEngine);
-          syncEngineOrientationAndCorners(eng, input.corners, input.orientation);
-          eng.setIncludeDebugOverlay(true);
-          if (!eng.isReady()) {
-            await eng.init();
-          }
-          if (input.refFrame) {
-            eng.setReferenceFrame(input.refFrame, input.refFen);
-          }
-          obs = await eng.processFrame(input.testFrame, frameCtx);
         }
 
         // Score top legal move candidates via LegalMoveTracker
@@ -378,7 +336,7 @@ export function CvLabView({ controller }: CvLabViewProps) {
       inFlightBenchmarkRef.current = false;
       setIsRunning(false);
     }
-  }, [resolveLabInput, enabledEngines, remoteWsUrl, remoteSubEngine]);
+  }, [resolveLabInput, enabledEngines]);
 
   const runBenchmarkRef = useRef(runBenchmarkOnce);
   runBenchmarkRef.current = runBenchmarkOnce;
@@ -451,7 +409,7 @@ export function CvLabView({ controller }: CvLabViewProps) {
     setEnabledEngines((prev) => ({ ...prev, [key]: !prev[key] }));
   };
 
-  const enabledList = (['classical', 'neural', 'remote'] as const).filter(
+  const enabledList = (['classical', 'neural'] as const).filter(
     (k) => enabledEngines[k]
   );
 
@@ -666,41 +624,7 @@ export function CvLabView({ controller }: CvLabViewProps) {
                 >
                   <Sparkles size={13} /> Neural WASM
                 </button>
-                <button
-                  type="button"
-                  className={`chip-btn ${enabledEngines.remote ? 'active' : ''}`}
-                  onClick={() => toggleEngine('remote')}
-                >
-                  <Server size={13} /> Remote Python
-                </button>
               </div>
-
-              {enabledEngines.remote && (
-                <div className="input-row">
-                  <input
-                    type="text"
-                    className="text-input"
-                    value={remoteWsUrl}
-                    onChange={(e) => {
-                      setRemoteWsUrl(e.target.value);
-                      remoteRef.current?.dispose();
-                      remoteRef.current = null;
-                    }}
-                    placeholder="ws://localhost:8765/ws/cv"
-                  />
-                  <select
-                    className="select-input"
-                    value={remoteSubEngine}
-                    onChange={(e) =>
-                      setRemoteSubEngine(e.target.value as RemoteServerEngineId)
-                    }
-                  >
-                    <option value="classical_opencv">classical_opencv</option>
-                    <option value="onnx_square_query">onnx_square_query</option>
-                    <option value="yolo_stub">yolo_stub</option>
-                  </select>
-                </div>
-              )}
             </div>
           </div>
         </div>
@@ -832,18 +756,6 @@ export function CvLabView({ controller }: CvLabViewProps) {
                           return <span key={sq} style={{ backgroundColor: bg }} />;
                         })}
                       </div>
-                    </div>
-                  )}
-
-                  {/* Remote Python Server Debug Overlay Image */}
-                  {obs.debugOverlayDataUrl && (
-                    <div className="stack-xs">
-                      <span className="field-label">Remote Python Debug Overlay</span>
-                      <img
-                        src={obs.debugOverlayDataUrl}
-                        alt="Remote Python server debug overlay"
-                        className="debug-overlay-img"
-                      />
                     </div>
                   )}
                 </>

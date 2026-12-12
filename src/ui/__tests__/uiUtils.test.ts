@@ -26,11 +26,11 @@ import {
   stopMediaStreamTracks,
   syncEngineOrientationAndCorners,
   transitionCanonicalCorners,
+  watchStreamEnded,
 } from '../cameraUtils.ts';
 import { isConvexQuad } from '../../cv/homography.ts';
 import { ClassicalDiffEngine } from '../../cv/classicalDiffEngine.ts';
 import { NeuralWasmEngine } from '../../cv/neuralWasmEngine.ts';
-import { RemotePythonEngine, type WebSocketLike } from '../../cv/remotePythonEngine.ts';
 import { SimulatedCameraEngine } from '../../cv/simulatedEngine.ts';
 import { AudioFeedbackManager } from '../../audio/index.ts';
 import { LegalMoveTracker, STARTING_FEN, resolveUciMove } from '../../core/legalMoveTracker.ts';
@@ -184,7 +184,7 @@ describe('UI & Camera Utilities', () => {
     audio2.dispose();
   });
 
-  it('keeps canonical [a8,h8,h1,a1] corners consistent across ClassicalDiff, NeuralWasm, and RemotePython without double 180° flip', () => {
+  it('keeps canonical [a8,h8,h1,a1] corners consistent across ClassicalDiff and NeuralWasm without double 180° flip', () => {
     const blackCorners = transitionCanonicalCorners(DEFAULT_BOARD_CORNERS, 'white', 'black');
     expect(blackCorners[0]).toEqual(DEFAULT_BOARD_CORNERS[2]); // a8 moved to bottom-right
     expect(blackCorners[2]).toEqual(DEFAULT_BOARD_CORNERS[0]); // h1 moved to top-left
@@ -201,15 +201,6 @@ describe('UI & Camera Utilities', () => {
     const neural = new NeuralWasmEngine({ orientation: 'white' });
     syncEngineOrientationAndCorners(neural, blackCorners, 'black');
     expect(neural.getOrientation()).toBe('black');
-
-    // RemotePython receives orientation='white' alongside canonical corners so server doesn't double-rotate 180°
-    const remote = new RemotePythonEngine({ wsUrl: 'ws://localhost:8000/ws/cv' });
-    const setOrientationSpy = vi.spyOn(remote, 'setOrientation');
-    const setCornersSpy = vi.spyOn(remote, 'setCorners');
-    syncEngineOrientationAndCorners(remote, blackCorners, 'black');
-    expect(setOrientationSpy).toHaveBeenCalledWith('white');
-    expect(setCornersSpy).toHaveBeenCalledTimes(1);
-    expect(setCornersSpy).toHaveBeenCalledWith(blackCorners);
   });
 
   it('preserves already-calibrated physical corners on gameStart even when playerColor differs from camera orientation', () => {
@@ -251,83 +242,6 @@ describe('UI & Camera Utilities', () => {
     });
     expect(uncalibratedBlack.orientation).toBe('black');
     expect(uncalibratedBlack.corners[0]).toEqual(DEFAULT_BOARD_CORNERS[2]);
-  });
-
-  it('serializes RemotePythonEngine processFrame strictly behind async setReferenceFrame', async () => {
-    const sentMessages: Array<{ kind: 'text' | 'binary'; payload: string | number }> = [];
-    let activeSocket: WebSocketLike | null = null;
-
-    const fakeWsFactory = (): WebSocketLike => {
-      const ws: WebSocketLike = {
-        readyState: 0,
-        binaryType: 'arraybuffer',
-        onopen: null,
-        onclose: null,
-        onerror: null,
-        onmessage: null,
-        send(data) {
-          if (typeof data === 'string') {
-            const parsed = JSON.parse(data) as { type?: string };
-            sentMessages.push({ kind: 'text', payload: parsed.type ?? 'unknown' });
-          } else {
-            sentMessages.push({ kind: 'binary', payload: (data as Uint8Array).byteLength });
-            // Simulate immediate server observation response
-            ws.onmessage?.({
-              data: JSON.stringify({
-                type: 'observation',
-                engineId: 'classical_opencv',
-                timestamp: 5000,
-                latencyMs: 5,
-                motionScore: 0.01,
-                isHandPresent: false,
-                diffScores: new Array(64).fill(0),
-                confidence: 0.92,
-              }),
-            });
-          }
-        },
-        close() {
-          (ws as { readyState: number }).readyState = 3;
-        },
-      };
-      activeSocket = ws;
-      queueMicrotask(() => {
-        (ws as { readyState: number }).readyState = 1;
-        ws.onopen?.({});
-      });
-      return ws;
-    };
-
-    let encodeCount = 0;
-    const remote = new RemotePythonEngine({
-      wsUrl: 'ws://localhost:8000/ws/cv',
-      webSocketFactory: fakeWsFactory,
-      frameEncoder: async () => {
-        encodeCount++;
-        // Make first encode (setReferenceFrame) noticeably slower than second (processFrame)
-        await new Promise((r) => setTimeout(r, encodeCount === 1 ? 35 : 2));
-        return new Uint8Array([0xff, 0xd8, 0xff, encodeCount]);
-      },
-    });
-
-    await remote.init();
-    expect(activeSocket).not.toBeNull();
-
-    const frame = renderSyntheticChessboardFrame(STARTING_FEN, { width: 64, height: 64 }).imageData;
-    remote.setReferenceFrame(frame, STARTING_FEN);
-    await remote.processFrame(frame, {
-      timestamp: 5000,
-      fen: STARTING_FEN,
-      playerColor: 'w',
-      corners: DEFAULT_BOARD_CORNERS,
-    });
-
-    const refIdx = sentMessages.findIndex((m) => m.kind === 'text' && m.payload === 'set_reference');
-    const frameIdx = sentMessages.findIndex((m) => m.kind === 'binary');
-    expect(refIdx).toBeGreaterThanOrEqual(0);
-    expect(frameIdx).toBeGreaterThan(refIdx);
-
-    remote.dispose();
   });
 
   it('preserves ML model caches in public/sw.js during activate cleanup', () => {
@@ -975,5 +889,47 @@ describe('UI & Camera Utilities', () => {
     });
     expect(timedOut.nextState.needsReposition).toBe(false);
     expect(timedOut.nextState.steadySinceMs).toBe(25_000);
+  });
+
+  it('watchStreamEnded fires once on ended, handles already-ended tracks, and respects unsubscribe before microtask', async () => {
+    // 1. Live track firing ended event once
+    const listeners = new Map<string, Set<() => void>>();
+    const liveTrack = {
+      readyState: 'live',
+      addEventListener(type: string, fn: () => void) {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type)!.add(fn);
+      },
+      removeEventListener(type: string, fn: () => void) {
+        listeners.get(type)?.delete(fn);
+      },
+    } as unknown as MediaStreamTrack;
+    const onEnded = vi.fn();
+    watchStreamEnded({ getVideoTracks: () => [liveTrack] } as unknown as MediaStream, onEnded);
+    for (const fn of [...(listeners.get('ended') ?? [])]) fn();
+    for (const fn of [...(listeners.get('ended') ?? [])]) fn();
+    expect(onEnded).toHaveBeenCalledTimes(1);
+    expect(listeners.get('ended')?.size ?? 0).toBe(0);
+
+    // 2. Already-ended track fires via microtask unless unsubscribed first
+    const deadTrack = {
+      readyState: 'ended',
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    } as unknown as MediaStreamTrack;
+    const onDead = vi.fn();
+    watchStreamEnded({ getVideoTracks: () => [deadTrack] } as unknown as MediaStream, onDead);
+    expect(onDead).not.toHaveBeenCalled();
+    await Promise.resolve();
+    expect(onDead).toHaveBeenCalledTimes(1);
+
+    const onCanceled = vi.fn();
+    const unsub = watchStreamEnded(
+      { getVideoTracks: () => [deadTrack] } as unknown as MediaStream,
+      onCanceled
+    );
+    unsub();
+    await Promise.resolve();
+    expect(onCanceled).not.toHaveBeenCalled();
   });
 });

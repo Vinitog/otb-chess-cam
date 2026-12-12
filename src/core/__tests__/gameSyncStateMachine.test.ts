@@ -150,6 +150,128 @@ describe('GameSyncStateMachine — Hands-free outgoing move & 1.5s physical undo
     expect(submitted).toEqual([]);
     expect(cues.some((c) => c.type === 'SEND_CANCELED' && c.uci === 'e2e4')).toBe(true);
   });
+
+  it('keeps a manual Cancel sticky while the piece is still on the target square', () => {
+    const submitted: string[] = [];
+    const sm = new GameSyncStateMachine(
+      { outgoingStabilityMs: 1000, undoWindowMs: 1500 },
+      { onSubmitMove: (uci) => submitted.push(uci) }
+    );
+    sm.startGame({ gameId: 'g-cancel', playerColor: 'w', nowMs: 0 });
+    const e4 = resolveUciMove(STARTING_FEN, 'e2e4')!;
+    const d4 = resolveUciMove(STARTING_FEN, 'd2d4')!;
+
+    sm.onObservation(obs(1000, e4.fenAfter));
+    sm.onObservation(obs(2000, e4.fenAfter));
+    expect(sm.getSnapshot().phase).toBe('PENDING_SEND');
+
+    // Player taps Cancel without touching the board
+    sm.cancelPendingSend(2200);
+    expect(sm.getSnapshot().phase).toBe('YOUR_TURN');
+
+    // Board unchanged for many seconds: e2e4 must NOT re-enter PENDING_SEND or be submitted
+    for (let t = 2300; t <= 8000; t += 300) {
+      sm.onObservation(obs(t, e4.fenAfter));
+      sm.tick(t);
+    }
+    expect(sm.getSnapshot().phase).toBe('YOUR_TURN');
+    expect(sm.getSnapshot().candidateMove).toBeNull();
+    expect(submitted).toEqual([]);
+
+    // Player resets the pawn (STAY) and then plays a different move -> normal flow resumes
+    sm.onObservation(obs(8300, STARTING_FEN));
+    sm.onObservation(obs(9000, d4.fenAfter));
+    sm.onObservation(obs(10000, d4.fenAfter));
+    expect(sm.getSnapshot().phase).toBe('PENDING_SEND');
+    expect(sm.getSnapshot().pendingOutgoing?.move.uci).toBe('d2d4');
+  });
+
+  it('allows re-playing the canceled move after the board returned to the start position', () => {
+    const sm = new GameSyncStateMachine({ outgoingStabilityMs: 1000, undoWindowMs: 1500 }, {});
+    sm.startGame({ gameId: 'g-cancel2', playerColor: 'w', nowMs: 0 });
+    const e4 = resolveUciMove(STARTING_FEN, 'e2e4')!;
+    sm.onObservation(obs(1000, e4.fenAfter));
+    sm.onObservation(obs(2000, e4.fenAfter));
+    sm.cancelPendingSend(2100);
+    sm.onObservation(obs(2500, STARTING_FEN));
+    sm.onObservation(obs(3000, e4.fenAfter));
+    sm.onObservation(obs(4000, e4.fenAfter));
+    expect(sm.getSnapshot().phase).toBe('PENDING_SEND');
+    expect(sm.getSnapshot().pendingOutgoing?.move.uci).toBe('e2e4');
+  });
+
+  it('keeps manual Cancel sticky across a single-frame alternate candidate flicker and clears it on VLM pending or next turn', () => {
+    const submitted: string[] = [];
+    const sm = new GameSyncStateMachine(
+      { outgoingStabilityMs: 1000, undoWindowMs: 1500 },
+      { onSubmitMove: (uci) => submitted.push(uci) }
+    );
+    sm.startGame({ gameId: 'g-cancel-edge', playerColor: 'w', nowMs: 0 });
+    const e4 = resolveUciMove(STARTING_FEN, 'e2e4')!;
+    const d4 = resolveUciMove(STARTING_FEN, 'd2d4')!;
+
+    // Trigger and cancel e2e4
+    sm.onObservation(obs(1000, e4.fenAfter));
+    sm.onObservation(obs(2000, e4.fenAfter));
+    sm.cancelPendingSend(2100);
+    expect(sm.getSnapshot().phase).toBe('YOUR_TURN');
+
+    // A single transient flicker to d2d4 must NOT wipe sticky cancel for e2e4
+    sm.onObservation(obs(2200, d4.fenAfter));
+    sm.onObservation(obs(2300, e4.fenAfter));
+    sm.onObservation(obs(3500, e4.fenAfter));
+    expect(sm.getSnapshot().phase).toBe('YOUR_TURN');
+    expect(submitted).toEqual([]);
+
+    // VLM enters PENDING_SEND for d2d4 -> clears stale e2e4 cancel; switching to e2e4 works after stability
+    expect(sm.startPendingSendFromVlm('d2d4', 3600).result.ok).toBe(true);
+    sm.onObservation(obs(3700, e4.fenAfter));
+    expect(sm.getSnapshot().phase).toBe('YOUR_TURN');
+    sm.onObservation(obs(3800, e4.fenAfter));
+    sm.onObservation(obs(4900, e4.fenAfter));
+    expect(sm.getSnapshot().phase).toBe('PENDING_SEND');
+    expect(sm.getSnapshot().pendingOutgoing?.move.uci).toBe('e2e4');
+
+    // Cancel g1f3, then advance a full turn via multi-ply catch-up -> g1f3 is allowed on the next turn
+    sm.reset();
+    sm.startGame({ gameId: 'g-cancel-turn', playerColor: 'w', nowMs: 0 });
+    const nf3 = resolveUciMove(STARTING_FEN, 'g1f3')!;
+    sm.onObservation(obs(1000, nf3.fenAfter));
+    sm.onObservation(obs(2000, nf3.fenAfter));
+    sm.cancelPendingSend(2100);
+
+    sm.onPlatformEvent(
+      { type: 'gameState', gameId: 'g-cancel-turn', moves: ['e2e4', 'e7e5'], status: 'started' },
+      2500
+    );
+    sm.confirmOpponentMoveManually(2600);
+    expect(sm.getSnapshot().phase).toBe('YOUR_TURN');
+
+    const nf3Turn2 = resolveUciMove(sm.getSnapshot().currentFen, 'g1f3')!;
+    sm.onObservation(obs(3000, nf3Turn2.fenAfter));
+    sm.onObservation(obs(4100, nf3Turn2.fenAfter));
+    expect(sm.getSnapshot().phase).toBe('PENDING_SEND');
+    expect(sm.getSnapshot().pendingOutgoing?.move.uci).toBe('g1f3');
+  });
+
+  it('pauses PENDING_SEND tick() instead of blindly committing when observations go stale (e.g. backgrounded tab)', () => {
+    const submitted: string[] = [];
+    const sm = new GameSyncStateMachine(
+      { outgoingStabilityMs: 1000, undoWindowMs: 1500 },
+      { onSubmitMove: (uci) => submitted.push(uci) }
+    );
+    sm.startGame({ gameId: 'g-stale-tick', playerColor: 'w', nowMs: 0 });
+    const e4 = resolveUciMove(STARTING_FEN, 'e2e4')!;
+
+    sm.onObservation(obs(1000, e4.fenAfter));
+    sm.onObservation(obs(2000, e4.fenAfter));
+    expect(sm.getSnapshot().phase).toBe('PENDING_SEND');
+
+    // No fresh observations arrive and wall clock jumps by 5s (tab backgrounded / camera stalled)
+    sm.tick(7000);
+    expect(sm.getSnapshot().phase).toBe('PENDING_SEND');
+    expect(submitted).toEqual([]);
+  });
 });
 
 describe('GameSyncStateMachine — Incoming opponent move verification, repeats, and mismatch recovery', () => {

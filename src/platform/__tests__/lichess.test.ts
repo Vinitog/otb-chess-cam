@@ -957,6 +957,79 @@ describe('Move Submission, Sequential Request Queue & Game Actions', () => {
     await adapter.disconnect();
   });
 
+  it('times out a hung queued request so later moves/resign are not blocked forever', async () => {
+    const eventStream = createControlledStream();
+    const gameStream = createControlledStream();
+    const calledPaths: string[] = [];
+    let hangNextMove = true;
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/api/account') return jsonResponse({ id: 'alice', username: 'Alice' });
+      if (url.pathname === '/api/stream/event') return streamResponse(eventStream.stream);
+      if (url.pathname === '/api/challenge/ai') return jsonResponse({ id: 'g1' });
+      if (url.pathname === '/api/board/game/stream/g1') return streamResponse(gameStream.stream);
+      calledPaths.push(url.pathname);
+      if (url.pathname.includes('/move/') && hangNextMove) {
+        hangNextMove = false;
+        // Never resolves on its own — only the adapter's abort signal can end it
+        return new Promise<Response>((_, reject) => {
+          init?.signal?.addEventListener('abort', () =>
+            reject(new DOMException('aborted', 'AbortError'))
+          );
+        });
+      }
+      return jsonResponse({ ok: true });
+    };
+
+    const adapter = new LichessPlatformAdapter({
+      fetchFn: mockFetch,
+      storage: new MemoryStorage(),
+      requestTimeoutMs: 30,
+    });
+    await adapter.connect({ token: 'lip_test' });
+    await adapter.startGame({ mode: 'ai', aiLevel: 2 });
+
+    const rejected: PlatformEvent[] = [];
+    adapter.onEvent((e) => {
+      if (e.type === 'moveRejected') rejected.push(e);
+    });
+
+    const hung = adapter.submitMove('e2e4');
+    const resign = adapter.resign();
+    await expect(hung).rejects.toMatchObject({ code: 'REQUEST_TIMEOUT' });
+    await expect(resign).resolves.toBeUndefined();
+    expect(rejected).toHaveLength(1);
+    expect(calledPaths).toEqual(['/api/board/game/g1/move/e2e4', '/api/board/game/g1/resign']);
+
+    await adapter.disconnect();
+  });
+
+  it('times out a hung DELETE /api/token during logout(true) and still clears local credentials', async () => {
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/api/token' && init?.method === 'DELETE') {
+        return new Promise<Response>((_, reject) => {
+          init?.signal?.addEventListener('abort', () =>
+            reject(new DOMException('aborted', 'AbortError'))
+          );
+        });
+      }
+      return jsonResponse({ ok: true });
+    };
+
+    const adapter = new LichessPlatformAdapter({
+      fetchFn: mockFetch,
+      storage: new MemoryStorage(),
+      requestTimeoutMs: 25,
+    });
+    adapter.setPersonalToken('lip_test');
+    expect(adapter.isAuthenticated()).toBe(true);
+
+    await adapter.logout(true);
+    expect(adapter.isAuthenticated()).toBe(false);
+  });
+
   it('emits moveRejected on HTTP 400 without tearing down the game stream', async () => {
     const eventStream = createControlledStream();
     const gameStream = createControlledStream();

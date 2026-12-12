@@ -108,6 +108,12 @@ export interface LichessAdapterOptions {
   reconnectMaxDelayMs?: number;
   /** Idle read timeout (ms) for NDJSON streams (resets on every chunk including keepalives). Default: 25000. Pass 0 to disable. */
   streamIdleTimeoutMs?: number;
+  /**
+   * Timeout (ms) for finite REST requests in the serialized request queue (moves, resign, draw…).
+   * Without it one stalled mobile request blocks every later action while the clock runs.
+   * Default: 15000. Pass 0 to disable.
+   */
+  requestTimeoutMs?: number;
   /** Fallback delay (ms) before emitting gameOver from /api/stream/event gameFinish while a game stream is active. Default: 750. */
   gameFinishFallbackDelayMs?: number;
   /** Grace window (ms) after a real-time seek stream closes cleanly before rejecting with SEEK_ENDED. Default: 1500. */
@@ -813,6 +819,7 @@ export class LichessPlatformAdapter implements PlatformAdapter {
   private readonly reconnectBaseDelayMs: number;
   private readonly reconnectMaxDelayMs: number;
   private readonly streamIdleTimeoutMs: number;
+  private readonly requestTimeoutMs: number;
   private readonly gameFinishFallbackDelayMs: number;
   private readonly seekEndGraceMs: number;
 
@@ -849,6 +856,7 @@ export class LichessPlatformAdapter implements PlatformAdapter {
   constructor(options?: LichessAdapterOptions) {
     this.baseUrl = (options?.baseUrl ?? LICHESS_BASE_URL).replace(/\/+$/, '');
     this.fetchFn = options?.fetchFn ?? ((...args) => globalThis.fetch(...args));
+    this.requestTimeoutMs = Math.max(0, options?.requestTimeoutMs ?? 15_000);
     this.storage = options?.storage === undefined ? getDefaultStorage() : options.storage;
     if (options?.oauthStorage !== undefined) {
       this.oauthStorage = options.oauthStorage;
@@ -1064,7 +1072,7 @@ export class LichessPlatformAdapter implements PlatformAdapter {
       client_id: clientId,
     });
 
-    const response = await this.fetchFn(`${this.baseUrl}/api/token`, {
+    const response = await this.fetchWithTimeout(`${this.baseUrl}/api/token`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/x-www-form-urlencoded',
@@ -1151,7 +1159,7 @@ export class LichessPlatformAdapter implements PlatformAdapter {
     await this.disconnect();
     if (revokeRemoteToken && tokenToRevoke) {
       try {
-        await this.fetchFn(`${this.baseUrl}/api/token`, {
+        await this.fetchWithTimeout(`${this.baseUrl}/api/token`, {
           method: 'DELETE',
           headers: { Authorization: `Bearer ${tokenToRevoke}` },
         });
@@ -2611,7 +2619,7 @@ export class LichessPlatformAdapter implements PlatformAdapter {
 
       try {
         this.assertNotRateLimited();
-        const response = await this.fetchFn(`${this.baseUrl}${path}`, {
+        const response = await this.fetchWithTimeout(`${this.baseUrl}${path}`, {
           method: 'POST',
           headers: {
             Authorization: `Bearer ${this.requireToken()}`,
@@ -2785,13 +2793,54 @@ export class LichessPlatformAdapter implements PlatformAdapter {
     return next;
   }
 
+  /**
+   * fetch() bounded by `requestTimeoutMs` (until response headers arrive). Used for every finite
+   * request in the serialized queue so a hung request cannot block later moves/resigns forever.
+   * Throws LichessApiError code REQUEST_TIMEOUT. For a move POST the outcome is then unknown;
+   * the board stream's next gameState is authoritative and reconciles either way.
+   */
+  private async fetchWithTimeout(url: string, init: RequestInit): Promise<Response> {
+    if (this.requestTimeoutMs <= 0) return this.fetchFn(url, init);
+    const controller = new AbortController();
+    const outer = init.signal;
+    const onOuterAbort = () => controller.abort(outer?.reason);
+    if (outer) {
+      if (outer.aborted) controller.abort(outer.reason);
+      else outer.addEventListener('abort', onOuterAbort, { once: true });
+    }
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, this.requestTimeoutMs);
+    try {
+      return await this.fetchFn(url, { ...init, signal: controller.signal });
+    } catch (err) {
+      if (timedOut && !outer?.aborted) {
+        const durLabel =
+          this.requestTimeoutMs >= 1000
+            ? `${Math.round(this.requestTimeoutMs / 1000)}s`
+            : `${this.requestTimeoutMs}ms`;
+        throw new LichessApiError(
+          `Lichess request timed out after ${durLabel}`,
+          0,
+          'REQUEST_TIMEOUT'
+        );
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+      outer?.removeEventListener('abort', onOuterAbort);
+    }
+  }
+
   private async authorizedFetch(path: string, init: RequestInit): Promise<Response> {
     this.assertNotRateLimited();
 
     const headers = new Headers(init.headers);
     headers.set('Authorization', `Bearer ${this.requireToken()}`);
 
-    const response = await this.fetchFn(`${this.baseUrl}${path}`, {
+    const response = await this.fetchWithTimeout(`${this.baseUrl}${path}`, {
       ...init,
       headers,
     });

@@ -1,7 +1,7 @@
 # Prior Art, Real-World Failure Modes & Engineering Lessons
 ## Camera-Based Over-the-Board (OTB) Online Chess Systems (2020–2026)
 
-*Research synthesis for `otb-chess-cam` (Browser PWA + Companion Python FastAPI CV Server).*
+*Research synthesis for `otb-chess-cam` (Browser PWA; the optional companion Python FastAPI CV server was removed).*
 
 ---
 
@@ -94,7 +94,7 @@ Six overarching lessons anchor our architecture:
 
 Our repository already implements a strong foundation that directly addresses many historical pitfalls:
 - **Authoritative State & Undo Safety** (`src/core/legalMoveTracker.ts`, `src/core/gameSyncStateMachine.ts`): ~1.0 s outgoing stability debounce, 1.5 s physical undo grace window (pausing on hand re-entry), strict outgoing lock during incoming opponent moves, partial-castle detection, 6 s opponent auto-repeat, 1.5 s mismatch settle + targeted square diagnostics, and `TIME_SCRAMBLE` 2D manual bypass.
-- **Thermal-Safe Pluggable CV** (`src/cv/wakeOnMotion.ts`, `src/cv/homography.ts`, `src/cv/neuralWasmEngine.ts`, `src/cv/classicalDiffEngine.ts`, `server/engines/`): Wake-on-Motion frame skipping, MIT `chesscam-mobilenetv4` CPU WASM + same-origin LiteRT assets, classical CIELAB+Sobel 60% inner-patch diff, IRLS square-center homography + manual 4-corner fallback, and a companion FastAPI WebSocket CV server (`classical_opencv`, `onnx_square_query`, `yolo_stub`).
+- **Thermal-Safe Pluggable CV** (`src/cv/wakeOnMotion.ts`, `src/cv/homography.ts`, `src/cv/neuralWasmEngine.ts`, `src/cv/classicalDiffEngine.ts`): Wake-on-Motion frame skipping, MIT `chesscam-mobilenetv4` CPU WASM + same-origin LiteRT assets, classical CIELAB+Sobel 60% inner-patch diff, IRLS square-center homography + manual 4-corner fallback. (An optional companion FastAPI WebSocket CV server existed previously and has since been removed; all CV is now fully client-side.)
 - **Compliant Platform & Offline Practice** (`src/platform/lichess.ts`, `src/platform/maia3.ts`): Strict official Lichess Board API (`board:play`) with OAuth PKCE + PAT, sequential request queue, 60 s HTTP 429 cooldown, and local in-browser Maia-3 ONNX practice engine.
 - **Hands-Free Audio** (`src/audio/`): Distinct Web Audio chimes, iOS Safari audio/speech unlock, stale utterance cancellation, and guided From→To announcements.
 
@@ -104,7 +104,7 @@ Our repository already implements a strong foundation that directly addresses ma
 1. **Capture-Promotion Safety Guard (`src/core/legalMoveTracker.ts`)**:
    - Directly prevents `Pbatch/ChessCam#145`: when scoring promotion captures (e.g., `b7xa8=*`), discount any non-Queen promotion class that matches the *captured enemy piece's type* unless it holds cleanly across multiple post-hand-clear frames with a high margin (`>= 1.5` log-likelihood over Queen).
 2. **Pre-Game Per-Square Confidence & Glare Calibration Overlay (`src/cv/homography.ts` + Calibration UI)**:
-   - Directly satisfies `Pbatch/ChessCam#228` and `karayaman/lichess#11`: render a toggleable 64-square confidence heatmap (using max softmax prob from `NeuralWasmEngine` / `RemotePythonEngine` plus `analyzeBoardLighting()` glare/contrast warnings) alongside draggable 4-corner handles *before* starting the game.
+   - Directly satisfies `Pbatch/ChessCam#228` and `karayaman/lichess#11`: render a toggleable 64-square confidence heatmap (using max softmax prob from `NeuralWasmEngine` plus `analyzeBoardLighting()` glare/contrast warnings) alongside draggable 4-corner handles *before* starting the game.
 3. **Phonetic TTS Square Hygiene & Spoken Error Readouts (`src/audio/moveAnnouncer.ts`, `src/audio/speechEngine.ts`)**:
    - Directly prevents `KnightVision` square-mangling and `karayaman#27`: insert subtle spacing/pauses (`"b 4"`, `"c 4"`, `"a 1"`) so mobile TTS voices never say *"before"* or *"see for"*; explicitly speak connection drops, HTTP 400/429 errors, and camera-bump warnings aloud.
 4. **Friendly Lichess Board API Error Decoding & Seek Guardrails (`src/platform/lichess.ts`)**:
@@ -117,18 +117,18 @@ Our repository already implements a strong foundation that directly addresses ma
    - Borrowed from `AmethystineAlpaca/camera_chess`: when a pawn promotes and the user clicks **"Keep physical pawn"** (or places an upside-down rook), maintain a `virtualPieceMap: Map<SquareName, PieceClassId>` that remaps expected visual class on that piece's tracked square from `wQ`/`bQ` to `wP`/`bP` (or `wR`/`bR`), moving the alias whenever that promoted piece moves!
 7. **Recognition Speed Presets (`Fast / Balanced / Deliberate`) + Optional "Tap Clock to Send" (`GameSyncConfig`)**:
    - Borrowed from `ChessCoo` + `Chessconnect`: expose 3 one-tap profiles scaling `outgoingStabilityMs` and `undoWindowMs` (`600ms/800ms`, `1000ms/1500ms`, `1400ms/2000ms`), plus a **Tap-to-Send** toggle for habitual piece-sliders.
-8. **Sparse-Endgame Homography Lock & Bump Guard (`src/cv/neuralWasmEngine.ts`, `server/engines/`)**:
+8. **Sparse-Endgame Homography Lock & Bump Guard (`src/cv/neuralWasmEngine.ts`)**:
    - Borrowed from `KnightVision` v2.0: freeze auto-crop corner updates once ≤8 pieces remain on the board (unless global border optical-flow detects an actual tripod bump), preventing late-game coordinate drift.
 9. **Optional "Fast Recapture" 2-Ply Lookahead (`src/core/legalMoveTracker.ts`)**:
    - Borrowed from `open-chess-vision` & `ChessCoo` v1.1: behind an opt-in toggle, if the user is in `WAIT_OPPONENT_PLACEMENT` and immediately executes both the opponent's move and a unique legal recapture on the board, prompt a quick confirmation (or auto-advance) instead of deadlocking in `MISMATCH_RECOVERY`.
 10. **Zero-Recalibration New Game & Kings-in-Center Gesture**:
     - Retain calibrated corners across games; auto-detect starting position restoration for instant rematch, and add an opt-in 2 s kings-in-center gesture to trigger a Resign / Offer Draw confirmation dialog hands-free.
 
-#### Priority 3 — Companion Python Backend & v2 Roadmap
-11. **Temporal Neural Postprocessor in Python Backend (`server/engines/`)**:
-    - Add an optional lightweight temporal GRU/MLP postprocessor (mirroring `Pbatch/ChessCam`'s `PlayTracker` and `AmethystineAlpaca/camera_chess`'s changed-square MLP) on top of `ONNXSquareQueryEngine`, plus a local opt-in **CV Lab Frame Recorder** to capture misread frames for offline replay testing.
+#### Priority 3 — v2 Roadmap
+11. **Temporal Neural Postprocessor (client-side; originally scoped for the removed Python backend)**:
+    - Add an optional lightweight temporal GRU/MLP postprocessor (mirroring `Pbatch/ChessCam`'s `PlayTracker` and `AmethystineAlpaca/camera_chess`'s changed-square MLP) on top of the on-device neural engine, plus a local opt-in **CV Lab Frame Recorder** to capture misread frames for offline replay testing.
 12. **QR-Code WebRTC "Phone-as-Camera" Mode**:
-    - Borrowed from `ChessCoo`: allow a desktop browser running `otb-chess-cam` to pair with a phone camera over local WebRTC (signaled via our FastAPI server) so desktop users get a large monitor + cheap phone-on-stand camera without needing DroidCam/Iriun.
+    - Borrowed from `ChessCoo`: allow a desktop browser running `otb-chess-cam` to pair with a phone camera over local WebRTC (signaled via a small signaling service) so desktop users get a large monitor + cheap phone-on-stand camera without needing DroidCam/Iriun.
 
 ---
 

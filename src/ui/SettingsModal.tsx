@@ -695,28 +695,26 @@ export function SettingsModal({
                       <Cpu size={15} /> Local Move-Tracking Engine
                     </div>
                     <div className="engine-grid">
-                      {VISION_ENGINE_CATALOG.filter((item) => item.id !== 'remote-python').map(
-                        (item) => {
-                          const selected = controller.engineId === item.id;
-                          return (
-                            <button
-                              key={item.id}
-                              type="button"
-                              className={`choice-card ${selected ? 'selected' : ''}`}
-                              onClick={() =>
-                                void controller.selectVisionEngine(item.id as VisionEngineId)
-                              }
-                              disabled={controller.engineLoading}
-                            >
-                              <div className="choice-card-top">
-                                <strong>{item.shortName}</strong>
-                                <span className="pill-sm">{item.downloadLabel}</span>
-                              </div>
-                              <span>{item.description}</span>
-                            </button>
-                          );
-                        }
-                      )}
+                      {VISION_ENGINE_CATALOG.map((item) => {
+                        const selected = controller.engineId === item.id;
+                        return (
+                          <button
+                            key={item.id}
+                            type="button"
+                            className={`choice-card ${selected ? 'selected' : ''}`}
+                            onClick={() =>
+                              void controller.selectVisionEngine(item.id as VisionEngineId)
+                            }
+                            disabled={controller.engineLoading}
+                          >
+                            <div className="choice-card-top">
+                              <strong>{item.shortName}</strong>
+                              <span className="pill-sm">{item.downloadLabel}</span>
+                            </div>
+                            <span>{item.description}</span>
+                          </button>
+                        );
+                      })}
                     </div>
 
                     {controller.engineError && (

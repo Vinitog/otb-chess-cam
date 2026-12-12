@@ -9,21 +9,16 @@ import {
 import {
   CHESSCAM_MODEL_V5_URL,
   ClassicalDiffEngine,
-  DEFAULT_REMOTE_WS_URL,
   HybridVisionEngine,
   NeuralWasmEngine,
-  RemotePythonEngine,
   SimulatedCameraEngine,
   VISION_ENGINE_CATALOG,
   WakeOnMotionGate,
   analyzeBoardLighting,
   applyHomography,
-  checkServerHealth,
   computeHomography,
   computePerspectiveBleedDir,
   createVisionEngine,
-  deriveHttpBaseUrl,
-  deriveWsUrl,
   enforceBoardOrientation,
   estimateBoardCorners,
   fenToSyntheticProbs,
@@ -34,14 +29,11 @@ import {
   isConvexQuad,
   parseFenToClasses,
   parseModelOutputs,
-  parseRemoteObservation,
-  requestAutoCorners,
   resizeRgbaTo320,
   rotateNormalizedPoint,
   warpBoardGrid,
   type ImageDataLike,
   type NeuralInferenceRunner,
-  type WebSocketLike,
 } from '../index.ts';
 import { LiteRtWasmRunner, verifyModelBytes } from '../neuralWasmEngine.ts';
 
@@ -944,228 +936,12 @@ describe('SimulatedCameraEngine', () => {
   });
 });
 
-/* ============================================================================
- * 6. RemotePythonEngine WebSocket & REST Protocol Tests
- * ========================================================================== */
-
-class MockWebSocket implements WebSocketLike {
-  readyState = 0;
-  binaryType = 'arraybuffer';
-  onopen: ((ev: unknown) => void) | null = null;
-  onclose: ((ev: unknown) => void) | null = null;
-  onerror: ((ev: unknown) => void) | null = null;
-  onmessage: ((ev: { data: unknown }) => void) | null = null;
-
-  readonly sent: (string | Uint8Array | ArrayBuffer)[] = [];
-
-  open(): void {
-    this.readyState = 1;
-    this.onopen?.({});
-  }
-
-  emitJson(obj: unknown): void {
-    this.onmessage?.({ data: JSON.stringify(obj) });
-  }
-
-  send(data: string | ArrayBuffer | ArrayBufferView | Blob): void {
-    if (typeof data === 'string') {
-      this.sent.push(data);
-    } else if (data instanceof Uint8Array) {
-      this.sent.push(new Uint8Array(data));
-    } else if (data instanceof ArrayBuffer) {
-      this.sent.push(data);
-    }
-  }
-
-  close(): void {
-    this.readyState = 3;
-    this.onclose?.({});
-  }
-}
-
-describe('RemotePythonEngine', () => {
-  it('derives clean HTTP & WebSocket URLs cleanly', () => {
-    expect(deriveHttpBaseUrl('ws://localhost:8000/ws/cv')).toBe('http://localhost:8000');
-    expect(deriveHttpBaseUrl('wss://cam.example.com/ws/cv/')).toBe('https://cam.example.com');
-    expect(deriveWsUrl('http://192.168.1.10:8000')).toBe('ws://192.168.1.10:8000/ws/cv');
-    expect(deriveWsUrl('https://cam.example.com/')).toBe('wss://cam.example.com/ws/cv');
-  });
-
-  it('serializes config + binary JPEG frames over /ws/cv and parses BoardObservation + overlay', async () => {
-    let mockSocket: MockWebSocket | null = null;
-    const fakeJpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x01, 0x02, 0xff, 0xd9]);
-
-    const engine = new RemotePythonEngine({
-      wsUrl: 'ws://localhost:8000/ws/cv',
-      serverEngine: 'onnx_square_query',
-      includeDebugOverlay: true,
-      orientation: 'white',
-      corners: [
-        [0.1, 0.1],
-        [0.9, 0.1],
-        [0.9, 0.9],
-        [0.1, 0.9],
-      ],
-      webSocketFactory: () => {
-        mockSocket = new MockWebSocket();
-        queueMicrotask(() => mockSocket!.open());
-        return mockSocket;
-      },
-      frameEncoder: async () => fakeJpeg,
-    });
-
-    await engine.init();
-    expect(engine.isReady()).toBe(true);
-    expect(mockSocket).not.toBeNull();
-
-    // First message sent on open must be config matching server/schemas.py WSConfigMessage
-    const initCfg = JSON.parse(mockSocket!.sent[0] as string);
-    expect(initCfg).toMatchObject({
-      type: 'config',
-      engine: 'onnx_square_query',
-      includeDebugOverlay: true,
-      orientation: 'white',
-      resetReference: false,
-    });
-
-    // Server sends config_ack and pong -> must not break frame queue
-    mockSocket!.emitJson({
-      type: 'config_ack',
-      ok: true,
-      engineId: 'onnx_square_query',
-      ready: true,
-      modelLoaded: true,
-    });
-    mockSocket!.emitJson({ type: 'pong', timestamp: 12345 });
-    expect(engine.getLastPongAtMs()).toBe(12345);
-
-    const img = makeSolidImage(64, 64, 128, 128, 128);
-    const obsPromise = engine.processFrameLike(
-      img,
-      makeCtx({ timestamp: 5000, captureReference: true })
-    );
-
-    // Wait a tick for async frameEncoder + ws.send
-    await new Promise((r) => setTimeout(r, 10));
-
-    // Verify updated config with resetReference=true + FEN was sent, followed by binary JPEG
-    const secondCfg = JSON.parse(mockSocket!.sent[1] as string);
-    expect(secondCfg.type).toBe('config');
-    expect(secondCfg.resetReference).toBe(true);
-    expect(secondCfg.fen).toBe(STARTING_FEN);
-    expect(mockSocket!.sent[2]).toBeInstanceOf(Uint8Array);
-    expect((mockSocket!.sent[2] as Uint8Array)[0]).toBe(0xff);
-
-    // Server replies with observation JSON
-    mockSocket!.emitJson({
-      engineId: 'onnx_square_query',
-      timestamp: 5000,
-      latencyMs: 24.5,
-      motionScore: 0.02,
-      isHandPresent: false,
-      diffScores: new Array(64).fill(0),
-      probs: fenToSyntheticProbs(STARTING_FEN, 0.02),
-      detectedCorners: [
-        [0.12, 0.12],
-        [0.88, 0.12],
-        [0.88, 0.88],
-        [0.12, 0.88],
-      ],
-      confidence: 0.94,
-      debugOverlayJpegB64: 'AAAA',
-    });
-
-    const obs = await obsPromise;
-    expect(obs.engineId).toBe('remote-python:onnx_square_query');
-    expect(obs.latencyMs).toBe(24.5);
-    expect(obs.confidence).toBe(0.94);
-    expect(obs.probs).toHaveLength(64);
-    expect(obs.diffScores).toHaveLength(64);
-    expect(obs.debugOverlayDataUrl).toBe('data:image/jpeg;base64,AAAA');
-    expect(obs.detectedCorners![0]).toEqual([0.12, 0.12]);
-
-    engine.dispose();
-  });
-
-  it('parses standalone observation and calls /api/health & /api/cv/auto-corners', async () => {
-    const parsed = parseRemoteObservation({
-      engineId: 'classical_opencv',
-      timestamp: 999,
-      latencyMs: 8,
-      motionScore: 0.05,
-      isHandPresent: false,
-      diffScores: new Array(64).fill(0.1),
-      confidence: 0.88,
-      debugOverlayJpegB64: 'ZmFrZQ==',
-    });
-    expect(parsed.debugOverlayDataUrl).toBe('data:image/jpeg;base64,ZmFrZQ==');
-    expect(parsed.diffScores).toHaveLength(64);
-
-    const mockFetch = vi.fn(async (input: RequestInfo | URL) => {
-      const url = String(input);
-      if (url.endsWith('/api/health')) {
-        return new Response(
-          JSON.stringify({
-            status: 'ok',
-            version: '0.1.0',
-            engines: [
-              {
-                id: 'classical_opencv',
-                name: 'Classical OpenCV',
-                description: 'OpenCV diff',
-                ready: true,
-                modelLoaded: false,
-                requiresWeights: false,
-                runtime: 'opencv',
-                details: {},
-              },
-            ],
-            runtimes: { cv2: { installed: true, version: '5.1.0' } },
-            gpu: { available: false, backends: [], devices: [] },
-          }),
-          { status: 200 }
-        );
-      }
-      if (url.endsWith('/api/cv/auto-corners')) {
-        return new Response(
-          JSON.stringify({
-            detectedCorners: [
-              [0.1, 0.1],
-              [0.9, 0.1],
-              [0.9, 0.9],
-              [0.1, 0.9],
-            ],
-            confidence: 0.91,
-            latencyMs: 14,
-            method: 'chessboard_sb',
-            debugOverlayJpegB64: 'QkJC',
-          }),
-          { status: 200 }
-        );
-      }
-      return new Response('not found', { status: 404 });
-    }) as unknown as typeof fetch;
-
-    const health = await checkServerHealth('ws://localhost:8000/ws/cv', mockFetch);
-    expect(health.status).toBe('ok');
-    expect(health.engines[0].id).toBe('classical_opencv');
-
-    const cornersRes = await requestAutoCorners(
-      'http://localhost:8000',
-      new Uint8Array([0xff, 0xd8, 0xff, 0xd9]),
-      { includeDebugOverlay: true, fetchImpl: mockFetch }
-    );
-    expect(cornersRes.detectedCorners).toHaveLength(4);
-    expect(cornersRes.confidence).toBe(0.91);
-    expect(cornersRes.debugOverlayDataUrl).toBe('data:image/jpeg;base64,QkJC');
-  });
-
-  it('factory instantiates all 5 engines cleanly with hybrid-neural as default catalog entry', () => {
+describe('Vision engine factory & HybridVisionEngine', () => {
+  it('factory instantiates all 4 engines cleanly with hybrid-neural as default catalog entry', () => {
     expect(VISION_ENGINE_CATALOG[0].id).toBe('hybrid-neural');
     expect(createVisionEngine('hybrid-neural').id).toBe('hybrid-neural');
     expect(createVisionEngine('classical-diff').id).toBe('classical-diff');
     expect(createVisionEngine('neural-wasm').id).toBe('neural-wasm');
-    expect(createVisionEngine('remote-python').id).toBe('remote-python');
     expect(createVisionEngine('simulated').id).toBe('simulated');
   });
 
@@ -1350,7 +1126,7 @@ describe('RemotePythonEngine', () => {
  * 7. Adversarial Review Hardening Regression Tests
  * ========================================================================== */
 
-describe('Adversarial Review Hardening (CV, Homography, Neural, Hybrid, Remote)', () => {
+describe('Adversarial Review Hardening (CV, Homography, Neural, Hybrid)', () => {
   it('WakeOnMotionGate keeps isHandPresent=true while a hand hovers motionless across multiple frames (C9)', () => {
     const gate = new WakeOnMotionGate({ settleMs: 400, heartbeatMs: 5000 });
     const clean = renderSyntheticBoardImage({ fen: STARTING_FEN });
@@ -1742,104 +1518,6 @@ describe('Adversarial Review Hardening (CV, Homography, Neural, Hybrid, Remote)'
     expect(clearSpy).toHaveBeenCalledTimes(1);
 
     await hybrid.dispose();
-  });
-
-  it('RemotePythonEngine uses default port 8765, deduplicates connects, persists pendingResetReference, ignores control errors, handles send throws, and enforces reconnect backoff (H8, M21)', async () => {
-    expect(DEFAULT_REMOTE_WS_URL).toBe('ws://localhost:8765/ws/cv');
-
-    const createdSockets: MockWebSocket[] = [];
-    const engine = new RemotePythonEngine({
-      requestTimeoutMs: 80,
-      reconnectBaseDelayMs: 60,
-      webSocketFactory: () => {
-        const ws = new MockWebSocket();
-        createdSockets.push(ws);
-        return ws;
-      },
-      frameEncoder: async () => 'ZmFrZUJhc2U2NA==',
-    });
-
-    // Request resetReference while disconnected -> must persist to onopen config!
-    engine.resetReference();
-
-    // Concurrent init() calls must deduplicate into a SINGLE WebSocket instance
-    const pInit1 = engine.init();
-    const pInit2 = engine.init();
-    expect(createdSockets).toHaveLength(1);
-    createdSockets[0].open();
-    await Promise.all([pInit1, pInit2]);
-
-    const firstCfg = JSON.parse(createdSockets[0].sent[0] as string);
-    expect(firstCfg.type).toBe('config');
-    expect(firstCfg.resetReference).toBe(true);
-
-    // Send a JSON frame, then emit a control-scope error (config) -> must NOT reject the pending frame!
-    const img = makeSolidImage(16, 16, 50, 50, 50);
-    const framePromise = engine.processFrameLike(img, makeCtx({ timestamp: 2000 }));
-    await new Promise((r) => setTimeout(r, 10));
-
-    const frameMsg = JSON.parse(createdSockets[0].sent.at(-1) as string);
-    expect(frameMsg.type).toBe('frame');
-    expect(typeof frameMsg.requestId).toBe('number');
-
-    createdSockets[0].emitJson({
-      type: 'error',
-      scope: 'config',
-      error: 'Invalid config field ignored',
-    });
-    expect(engine.getLastWarning()).toMatch(/Invalid config/i);
-
-    // Reply with matching requestId -> resolves cleanly!
-    createdSockets[0].emitJson({
-      requestId: frameMsg.requestId,
-      engineId: 'classical_opencv',
-      timestamp: 2000,
-      latencyMs: 5,
-      motionScore: 0,
-      isHandPresent: false,
-      diffScores: new Array(64).fill(0),
-      confidence: 0.9,
-    });
-    const obs = await framePromise;
-    expect(obs.confidence).toBe(0.9);
-
-    // Synchronous ws.send throw cleans up pendingQueue & rejects immediately
-    createdSockets[0].send = () => {
-      throw new Error('Socket send failure');
-    };
-    await expect(engine.processFrameLike(img, makeCtx({ timestamp: 2100 }))).rejects.toThrow(
-      /Socket send failure/i
-    );
-
-    // Close socket -> triggers reconnect backoff; immediate processFrame must reject with backoff error (no storm)
-    createdSockets[0].close();
-    await expect(engine.processFrameLike(img, makeCtx({ timestamp: 2200 }))).rejects.toThrow(
-      /backoff/i
-    );
-    expect(createdSockets).toHaveLength(1);
-
-    // After backoff elapses, processFrame reconnects cleanly
-    await new Promise((r) => setTimeout(r, 75));
-    const reconnectFrame = engine.processFrameLike(img, makeCtx({ timestamp: 2300 }));
-    await new Promise((r) => setTimeout(r, 5));
-    expect(createdSockets).toHaveLength(2);
-    createdSockets[1].open();
-    await new Promise((r) => setTimeout(r, 10));
-    const msg2 = JSON.parse(createdSockets[1].sent.at(-1) as string);
-    createdSockets[1].emitJson({
-      requestId: msg2.requestId,
-      engineId: 'classical_opencv',
-      timestamp: 2300,
-      latencyMs: 4,
-      motionScore: 0,
-      isHandPresent: false,
-      diffScores: new Array(64).fill(0),
-      confidence: 0.95,
-    });
-    const obs2 = await reconnectFrame;
-    expect(obs2.confidence).toBe(0.95);
-
-    engine.dispose();
   });
 });
 

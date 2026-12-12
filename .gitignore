@@ -10,15 +10,6 @@ dist/
 public/litert/
 public/ort/
 
-# Optional Python CV server
-server/.venv/
-**/__pycache__/
-*.py[cod]
-.pytest_cache/
-server/models/*.onnx
-server/models/*.tflite
-server/models/*.pt
-
 # Firebase Hosting & Functions CLI
 .firebase/
 functions/lib/

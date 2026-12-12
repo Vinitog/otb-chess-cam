@@ -21,7 +21,6 @@ import {
 import { ClassicalDiffEngine } from '../cv/classicalDiffEngine.ts';
 import { HybridVisionEngine } from '../cv/hybridVisionEngine.ts';
 import { NeuralWasmEngine } from '../cv/neuralWasmEngine.ts';
-import { RemotePythonEngine } from '../cv/remotePythonEngine.ts';
 import { fenToBoardClasses, STARTING_FEN } from '../core/legalMoveTracker.ts';
 
 export interface CameraDeviceOption {
@@ -190,6 +189,51 @@ export function stopMediaStreamTracks(stream: MediaStream | null | undefined): v
       // Ignore already-stopped track errors
     }
   }
+}
+
+/**
+ * Invoke `onEnded` (at most once) when any video track of `stream` ends on its own —
+ * e.g. the OS reclaims the camera on backgrounding / incoming call, or a USB camera is
+ * unplugged. Without this the capture <video> keeps its last frame and the vision loop
+ * silently processes a frozen picture. Returns an unsubscribe function; call it BEFORE
+ * deliberately stopping the tracks (track.stop() does not fire `ended`, but be explicit).
+ */
+export function watchStreamEnded(
+  stream: MediaStream | null | undefined,
+  onEnded: (track: MediaStreamTrack) => void
+): () => void {
+  const tracks = stream?.getVideoTracks?.() ?? [];
+  if (tracks.length === 0) return () => {};
+  let fired = false;
+  let active = true;
+  const cleanups: Array<() => void> = [];
+  const detachListeners = () => {
+    while (cleanups.length > 0) cleanups.pop()!();
+  };
+  const unsubscribe = () => {
+    active = false;
+    detachListeners();
+  };
+  for (const track of tracks) {
+    const handler = () => {
+      if (fired || !active) return;
+      fired = true;
+      detachListeners();
+      onEnded(track);
+    };
+    track.addEventListener('ended', handler);
+    cleanups.push(() => track.removeEventListener('ended', handler));
+  }
+  // A track may already be dead by the time we subscribe (ended fires only once).
+  const alreadyEnded = tracks.find((t) => t.readyState === 'ended');
+  if (alreadyEnded) {
+    fired = true;
+    detachListeners();
+    queueMicrotask(() => {
+      if (active) onEnded(alreadyEnded);
+    });
+  }
+  return unsubscribe;
 }
 
 /**
@@ -1259,9 +1303,6 @@ export function resolveGameStartOrientationAndCorners(params: {
  * Synchronize canonical [a8, h8, h1, a1] corners and board orientation across all
  * pluggable CV engines consistently:
  * - ClassicalDiffEngine: warps `corners` directly assuming canonical [a8, h8, h1, a1].
- * - RemotePythonEngine: server applies an extra 180° `np.rot90` when `orientation === 'black'`,
- *   so because `canonicalCorners` already encode [a8, h8, h1, a1], we always send
- *   `orientation: 'white'` with canonical corners to avoid a double 180° (360°) flip.
  * - NeuralWasmEngine: uses `orientation` to lock rank-8 vertical symmetry disambiguation.
  */
 export function syncEngineOrientationAndCorners(
@@ -1270,12 +1311,6 @@ export function syncEngineOrientationAndCorners(
   boardOrientation: BoardOrientation
 ): void {
   if (!engine) return;
-
-  if (engine instanceof RemotePythonEngine) {
-    engine.setOrientation('white');
-    engine.setCorners(canonicalCorners);
-    return;
-  }
 
   if (
     engine instanceof HybridVisionEngine ||

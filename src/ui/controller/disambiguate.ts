@@ -1,0 +1,506 @@
+import type {
+  BoardObservation,
+  MoveDetail,
+} from '../../types/index.ts';
+import {
+  enumerateLegalMoves,
+  resolveUciMove,
+} from '../../core/legalMoveTracker.ts';
+import {
+  SimulatedCameraEngine,
+  buildShadowLogEntry,
+  computeBoardFingerprint,
+  computeFingerprintDiff,
+  computeObservationSquareChangeScores,
+  encodeBoardComparisonForVlm,
+  extractDisambiguationChangedSquares,
+  inferUprightPanelOrientation,
+  isConvexQuad,
+  requestVisionProxy,
+  resolveOpponentVlmDisambiguation,
+  shouldSpeakDisambiguateMismatch,
+  verifyVlmMoveAgainstLocalDiff,
+  type VlmSyncMatchKind,
+} from '../../cv/index.ts';
+
+import {
+  AI_SHADOW_LOG_STORAGE_KEY,
+  MAX_SHADOW_LOG_ENTRIES,
+} from './persistence.ts';
+
+import type { ControllerCtx } from './context.ts';
+
+/**
+ * VLM disambiguation of an uncertain opponent / player move from a single frame, verified against the local diff before committing.
+ *
+ * Moved verbatim out of useOtbGameController.ts (ADR-001): the body below is the original
+ * useCallback body; only the ctx destructuring header was added. Original deps: [executeSyncActions, isLiveBoardStillMatchingAnalyzedFrame, syncSnapshot].
+ */
+export async function runAiDisambiguateImpl(
+  ctx: ControllerCtx,
+  frameImg: ImageData, obs: BoardObservation
+) {
+  const {
+    stateMachineRef,
+    audioManagerRef,
+    visionEngineRef,
+    streamRef,
+    cameraReqIdRef,
+    captureRefNextFrameRef,
+    engineIdRef,
+    cornersRef,
+    isBoardCalibratedRef,
+    orientationRef,
+    aiVisionSettingsRef,
+    aiVisionBusyRef,
+    lastAiRunAtRef,
+    lastAiFingerprintRef,
+    referenceFrameImageDataRef,
+    referenceFrameFenRef,
+    uncertainSinceMsRef,
+    lastEscalatedAtRef,
+    lastEscalatedFingerprintRef,
+    aiEscalationFailedRef,
+    lastAiSpokenMismatchFpRef,
+    consecutiveUnchangedRef,
+    consecutiveResyncMismatchRef,
+    pendingVlmCommitRef,
+    runAiVisionTaskRef,
+    setAiVisionBusy,
+    setAiVisionError,
+    setAiVisionLastResult,
+    setAiVisionCallCount,
+    setShadowComparisonLog,
+    recordVisionInvocation,
+  } = ctx;
+  const { executeSyncActions, syncSnapshot, isLiveBoardStillMatchingAnalyzedFrame } = ctx.ports;
+
+  if (aiVisionBusyRef.current) return;
+
+  const sm = stateMachineRef.current!;
+  const snap = sm.getSnapshot();
+  const startCameraReqId = cameraReqIdRef.current;
+  const fp = computeBoardFingerprint(
+    frameImg,
+    isBoardCalibratedRef.current ? cornersRef.current : null
+  );
+
+  // Silence repetitive opponent-move reminders and push back repeat timer, but NEVER
+  // chop off an active MISMATCH_WARNING ("Wrong move..." / "Illegal move...") mid-sentence!
+  audioManagerRef.current?.cancelSpeechForTypes(['REPEAT_OPPONENT_MOVE']);
+  sm.deferOpponentRepeat(Date.now());
+
+  aiVisionBusyRef.current = true;
+  lastEscalatedAtRef.current = Date.now();
+  lastEscalatedFingerprintRef.current = fp;
+  setAiVisionBusy('escalate');
+
+  const settings = aiVisionSettingsRef.current;
+  let shouldTriggerFollowUpResync = false;
+  let skipEscalationCooldownUpdate = false;
+  try {
+    const { dataUrl, hasBeforeAfterSplit } = encodeBoardComparisonForVlm(
+      referenceFrameImageDataRef.current,
+      frameImg,
+      cornersRef.current,
+      { showSquareLabels: true }
+    );
+
+    const pendingMove = snap.pendingOpponent?.move ?? null;
+    // Always supply legal moves: during opponent verification this lets Hydrogen detect
+    // fast play where the user executed BOTH the opponent's move and their own reply.
+    const legalMovesList = pendingMove
+      ? enumerateLegalMoves(pendingMove.fenAfter).map((m) => `${m.uci} (${m.san})`)
+      : enumerateLegalMoves(snap.currentFen).map((m) => `${m.uci} (${m.san})`);
+    const effectiveSquareScores = computeObservationSquareChangeScores(obs, snap.currentFen);
+    const changedSquaresHint = extractDisambiguationChangedSquares(effectiveSquareScores);
+    const activeShadowModel =
+      settings.shadowCompareEnabled && settings.shadowModel !== settings.model
+        ? settings.shadowModel
+        : undefined;
+
+    const hasValidCorners = isConvexQuad(cornersRef.current, 0.01);
+    const panelExpectedOrientation = hasValidCorners
+      ? inferUprightPanelOrientation(
+          cornersRef.current,
+          frameImg.width,
+          frameImg.height,
+          orientationRef.current
+        )
+      : orientationRef.current;
+
+    const disambiguateReason = `escalate_${pendingMove ? 'opponent' : 'player'}_${snap.phase.toLowerCase()}${changedSquaresHint.length > 0 ? `(${changedSquaresHint.slice(0, 3).join(',')})` : ''}`;
+    const resp = await requestVisionProxy({
+      mode: 'disambiguate',
+      imageBase64: dataUrl,
+      hasBeforeAfterSplit,
+      hasGridOverlay: hasValidCorners,
+      model: settings.model,
+      shadowModel: activeShadowModel,
+      expectedFen: snap.currentFen,
+      expectedOrientation: panelExpectedOrientation,
+      pendingOpponentMove: pendingMove
+        ? `${pendingMove.uci} (${pendingMove.san})`
+        : undefined,
+      legalMoves: legalMovesList,
+      changedSquaresHint,
+      triggerReason: disambiguateReason,
+    });
+
+    aiEscalationFailedRef.current = false;
+    setAiVisionError(null);
+    setAiVisionCallCount((c) => c + 1);
+    lastAiFingerprintRef.current = fp;
+    recordVisionInvocation({
+      timestamp: Date.now(),
+      source: 'cloud_vlm',
+      mode: 'disambiguate',
+      triggerReason: disambiguateReason,
+      latencyMs: resp.latencyMs,
+      outcome: resp.verdict === 'mismatch' ? 'mismatch' : 'ok',
+      model: resp.model,
+      details: `verdict=${resp.verdict ?? 'none'}${resp.detectedUci ? ` uci=${resp.detectedUci}` : ''}`,
+    });
+
+    const shadowEntry = buildShadowLogEntry(resp);
+    if (shadowEntry) {
+      setShadowComparisonLog((prev) => {
+        const next = [...prev, shadowEntry].slice(-MAX_SHADOW_LOG_ENTRIES);
+        try {
+          window.localStorage?.setItem(AI_SHADOW_LOG_STORAGE_KEY, JSON.stringify(next));
+        } catch {
+          // Ignore storage quota errors
+        }
+        return next;
+      });
+    }
+
+    // Verify camera/engine and game state did not already advance or exit play while waiting for AI
+    if (
+      !streamRef.current ||
+      cameraReqIdRef.current !== startCameraReqId ||
+      engineIdRef.current === 'simulated' ||
+      visionEngineRef.current instanceof SimulatedCameraEngine
+    ) {
+      skipEscalationCooldownUpdate = true;
+      return;
+    }
+
+    const latestSnap = sm.getSnapshot();
+    if (
+      latestSnap.gameId !== snap.gameId ||
+      latestSnap.currentFen !== snap.currentFen ||
+      (latestSnap.pendingOpponent?.move.uci ?? null) !==
+        (snap.pendingOpponent?.move.uci ?? null) ||
+      latestSnap.phase === 'PENDING_SEND' ||
+      latestSnap.phase === 'TIME_SCRAMBLE' ||
+      latestSnap.phase === 'GAME_OVER' ||
+      latestSnap.phase === 'IDLE'
+    ) {
+      skipEscalationCooldownUpdate = true;
+      return;
+    }
+
+    const verdict = resp.verdict ?? null;
+    let syncKind: VlmSyncMatchKind | null = null;
+    let matchedLegalMove: MoveDetail | null = null;
+    let hint = resp.suggestedHint;
+
+    if (
+      (verdict === 'matched_opponent_move' ||
+        verdict === 'matched_opponent_and_player_move') &&
+      resp.confidence >= 0.72 &&
+      latestSnap.pendingOpponent
+    ) {
+      consecutiveUnchangedRef.current = 0;
+      const oppMove = latestSnap.pendingOpponent.move;
+      const decision = resolveOpponentVlmDisambiguation({
+        verdict,
+        confidence: resp.confidence,
+        detectedUci: resp.detectedUci,
+        opponentMove: oppMove,
+        diffScores: effectiveSquareScores,
+        perspectiveBleedDir: obs.perspectiveBleedDir,
+        localMismatchHint: latestSnap.mismatch?.hint,
+        probs: obs.probs,
+      });
+
+      if (decision.action === 'confirm_opponent_and_pending_send' && decision.replyMove) {
+        if (!isLiveBoardStillMatchingAnalyzedFrame(fp)) {
+          // Physical board changed while disambiguate was in-flight (e.g. user took back reply
+          // after an earlier mismatch warning) — discard stale move so we never poison BEFORE!
+          lastEscalatedFingerprintRef.current = null;
+          lastEscalatedAtRef.current = Date.now() - 6000;
+          uncertainSinceMsRef.current = null;
+          skipEscalationCooldownUpdate = true;
+          hint = 'Board changed while verifying — re-checking...';
+        } else {
+          // Route through cancelable PENDING_SEND (spoken readout + 1.5s undo window + Cancel)
+          // rather than silently committing immediately.
+          syncKind = 'matched_opponent_and_player_move';
+          matchedLegalMove = decision.replyMove;
+          const { result, actions } = sm.confirmOpponentAndStartPendingSend(
+            decision.replyMove.uci,
+            Date.now(),
+            'vlm'
+          );
+          if (actions.length > 0) executeSyncActions(actions);
+          syncSnapshot();
+          if (result.ok) {
+            pendingVlmCommitRef.current = {
+              uci: decision.replyMove.uci,
+              fenAfter: decision.replyMove.fenAfter,
+              frameImg,
+              fp,
+            };
+            uncertainSinceMsRef.current = null;
+            lastAiSpokenMismatchFpRef.current = null;
+            consecutiveResyncMismatchRef.current = 0;
+            hint = `AI confirmed opponent's ${oppMove.san} — sending ${decision.replyMove.san}.`;
+          }
+        }
+      } else if (decision.action === 'confirm_opponent') {
+        syncKind = 'matched_opponent_move';
+        matchedLegalMove = oppMove;
+        const actions = sm.confirmOpponentMoveManually(Date.now());
+        executeSyncActions(actions, frameImg);
+        syncSnapshot();
+        uncertainSinceMsRef.current = null;
+        lastEscalatedAtRef.current = 0;
+        lastEscalatedFingerprintRef.current = null;
+        lastAiSpokenMismatchFpRef.current = null;
+        consecutiveResyncMismatchRef.current = 0;
+        skipEscalationCooldownUpdate = true;
+        if (verdict === 'matched_opponent_and_player_move') {
+          hint = `Confirmed opponent's ${oppMove.san} on the board.`;
+        }
+      } else if (decision.action === 'needs_resync') {
+        // Opponent move occurred, but local diff also shows unexplained changes outside the
+        // move footprint (e.g. a fast player reply missed by VLM, or a poisoned BEFORE reference).
+        // Keep the BEFORE reference intact and run a blind single-frame resync directly on `frameImg`.
+        syncKind = null;
+        matchedLegalMove = null;
+        hint = 'Verifying full board state...';
+        sm.deferOpponentRepeat(Date.now());
+        shouldTriggerFollowUpResync = true;
+        skipEscalationCooldownUpdate = true;
+      } else if (decision.action === 'reject_mismatch') {
+        // Local physical diff contradicts VLM's opponent confirmation (e.g. pawn placed on d6
+        // instead of e6, or bishop missing from e7): keep reference frame untouched and warn!
+        syncKind = 'mismatch';
+        matchedLegalMove = null;
+        hint = decision.mismatchHint;
+        sm.deferOpponentRepeat(Date.now());
+        const speakDecision = shouldSpeakDisambiguateMismatch({
+          phase: latestSnap.phase,
+          hint: decision.mismatchHint,
+          frameDiffSinceLastSpoken: computeFingerprintDiff(
+            lastAiSpokenMismatchFpRef.current,
+            fp
+          ),
+        });
+        if (speakDecision.shouldSpeak && speakDecision.text) {
+          lastAiSpokenMismatchFpRef.current = fp;
+          audioManagerRef.current?.playCue({
+            type: 'MISMATCH_WARNING',
+            text: speakDecision.text,
+            priority: 'high',
+            timestamp: Date.now(),
+          });
+        }
+      } else {
+        // Untouched board with glare/noise where VLM falsely claimed opponent moved
+        syncKind = 'matched_current';
+        matchedLegalMove = null;
+        hint = null;
+        uncertainSinceMsRef.current = null;
+        sm.deferOpponentRepeat(Date.now());
+      }
+    } else if (
+      verdict === 'matched_legal_move' &&
+      resp.detectedUci &&
+      latestSnap.phase === 'YOUR_TURN'
+    ) {
+      consecutiveUnchangedRef.current = 0;
+      const resolved = resolveUciMove(latestSnap.currentFen, resp.detectedUci);
+      if (resolved) {
+        const diffCheck = verifyVlmMoveAgainstLocalDiff(
+          resolved,
+          effectiveSquareScores,
+          obs.perspectiveBleedDir,
+          { probs: obs.probs }
+        );
+        if (resp.confidence >= 0.78 && diffCheck.supported) {
+          if (!isLiveBoardStillMatchingAnalyzedFrame(fp)) {
+            lastEscalatedFingerprintRef.current = null;
+            lastEscalatedAtRef.current = Date.now() - 6000;
+            uncertainSinceMsRef.current = null;
+            skipEscalationCooldownUpdate = true;
+            hint = 'Board changed while verifying — re-checking...';
+          } else {
+            syncKind = 'matched_legal_move';
+            matchedLegalMove = resolved;
+            // Route through spoken, cancelable PENDING_SEND ("Sending ..." + 1.5s Cancel window)
+            // instead of silently submitting immediately.
+            const { result, actions } = sm.startPendingSendFromVlm(resolved.uci, Date.now());
+            if (actions.length > 0) executeSyncActions(actions);
+            syncSnapshot();
+            if (result.ok) {
+              pendingVlmCommitRef.current = {
+                uci: resolved.uci,
+                fenAfter: resolved.fenAfter,
+                frameImg,
+                fp,
+              };
+              uncertainSinceMsRef.current = null;
+              lastAiSpokenMismatchFpRef.current = null;
+              consecutiveResyncMismatchRef.current = 0;
+              hint = `AI detected ${resolved.san} (${resolved.from} → ${resolved.to}) — sending...`;
+            }
+          }
+        } else {
+          // Reject unverified hallucination (e.g. single-square flicker where destination had 0 diff or empty neural)
+          syncKind = 'matched_current';
+          matchedLegalMove = null;
+          hint = null;
+          uncertainSinceMsRef.current = null;
+        }
+      }
+    } else if (verdict === 'hand_present' || resp.handPresent) {
+      consecutiveUnchangedRef.current = 0;
+      // Hand was caught mid-move — allow a prompt retry (~2s) once the hand clears
+      // instead of sitting on the full cooldown.
+      lastEscalatedFingerprintRef.current = null;
+      lastEscalatedAtRef.current = Date.now() - 6000;
+      uncertainSinceMsRef.current = null;
+      skipEscalationCooldownUpdate = true;
+      sm.deferOpponentRepeat(Date.now());
+    } else if (
+      verdict === 'unchanged' &&
+      resp.confidence >= 0.72 &&
+      !latestSnap.pendingOpponent &&
+      latestSnap.phase === 'YOUR_TURN'
+    ) {
+      syncKind = 'matched_current';
+      consecutiveUnchangedRef.current += 1;
+      let mildChanged = 0;
+      let peakDiff = 0;
+      if (obs.diffScores) {
+        for (let i = 0; i < obs.diffScores.length; i++) {
+          const v = obs.diffScores[i];
+          if (v > peakDiff) peakDiff = v;
+          if (v >= 0.25) mildChanged++;
+        }
+      }
+      const isGlobalLightingDrift = Boolean(obs.diffScores) && mildChanged >= 12 && peakDiff < 0.55;
+      const isHandClearedFromBefore =
+        resp.confidence >= 0.9 &&
+        !resp.handPresent &&
+        (/\b(hand|arm|finger)\b/i.test(hint || '') ||
+          consecutiveUnchangedRef.current === 2);
+      if (isGlobalLightingDrift || isHandClearedFromBefore) {
+        const eng = visionEngineRef.current;
+        eng?.setReferenceFrame?.(frameImg, latestSnap.currentFen);
+        referenceFrameImageDataRef.current = frameImg;
+        referenceFrameFenRef.current = latestSnap.currentFen;
+        sm.acknowledgeReferenceFrame();
+        captureRefNextFrameRef.current = false;
+        hint =
+          hint ||
+          (isGlobalLightingDrift
+            ? 'Lighting drift healed — refreshed camera reference.'
+            : 'Refreshed clean camera reference.');
+      }
+      uncertainSinceMsRef.current = null;
+      lastAiSpokenMismatchFpRef.current = null;
+    } else if (verdict === 'mismatch') {
+      consecutiveUnchangedRef.current = 0;
+      syncKind = 'mismatch';
+      sm.deferOpponentRepeat(Date.now());
+      const speakDecision = shouldSpeakDisambiguateMismatch({
+        phase: latestSnap.phase,
+        hint,
+        frameDiffSinceLastSpoken: computeFingerprintDiff(
+          lastAiSpokenMismatchFpRef.current,
+          fp
+        ),
+      });
+      if (speakDecision.shouldSpeak && speakDecision.text) {
+        lastAiSpokenMismatchFpRef.current = fp;
+        audioManagerRef.current?.playCue({
+          type: 'MISMATCH_WARNING',
+          text: speakDecision.text,
+          priority: 'high',
+          timestamp: Date.now(),
+        });
+      }
+    } else if (verdict === 'unchanged' && latestSnap.pendingOpponent) {
+      consecutiveUnchangedRef.current += 1;
+      sm.deferOpponentRepeat(Date.now());
+      // Also heal a hand-poisoned BEFORE reference frame while awaiting opponent execution
+      if (
+        resp.confidence >= 0.9 &&
+        !resp.handPresent &&
+        /\b(hand|arm|finger)\b/i.test(hint || '')
+      ) {
+        const eng = visionEngineRef.current;
+        eng?.setReferenceFrame?.(frameImg, latestSnap.currentFen);
+        referenceFrameImageDataRef.current = frameImg;
+        referenceFrameFenRef.current = latestSnap.currentFen;
+        sm.acknowledgeReferenceFrame();
+        captureRefNextFrameRef.current = false;
+      }
+    }
+
+    setAiVisionLastResult({
+      mode: 'disambiguate',
+      trigger: 'periodic',
+      timestamp: Date.now(),
+      latencyMs: resp.latencyMs,
+      model: resp.model,
+      boardVisible: resp.boardVisible,
+      handPresent: resp.handPresent,
+      orientation: resp.orientation,
+      confidence: resp.confidence,
+      cornersUpdated: false,
+      refinedLocally: false,
+      meanRefinementShift: 0,
+      issues: resp.issues,
+      fenPlacement: resp.fenPlacement,
+      syncKind,
+      discrepancies: resp.discrepancies,
+      matchedLegalMove,
+      hint,
+      fallbackUsed: Boolean(resp.fallbackUsed),
+      fallbackFromModel: resp.fallbackFromModel ?? null,
+      shadowComparison: resp.shadowComparison ?? null,
+      fen: snap.currentFen,
+      gameId: snap.gameId,
+    });
+  } catch (err) {
+    // Fallback: if AI escalation fails while in MISMATCH_RECOVERY, unblock local mismatch cue & banner,
+    // and apply cooldown without locking out future retries via same_frame.
+    aiEscalationFailedRef.current = true;
+    lastEscalatedAtRef.current = Date.now();
+    lastEscalatedFingerprintRef.current = null;
+    skipEscalationCooldownUpdate = true;
+    setAiVisionError(err instanceof Error ? err.message : 'AI vision check failed.');
+  } finally {
+    const finishedAt = Date.now();
+    lastAiRunAtRef.current = finishedAt;
+    if (!skipEscalationCooldownUpdate) {
+      lastEscalatedAtRef.current = finishedAt;
+      lastEscalatedFingerprintRef.current = fp;
+    }
+    aiVisionBusyRef.current = false;
+    setAiVisionBusy(null);
+  }
+
+  if (shouldTriggerFollowUpResync && runAiVisionTaskRef.current) {
+    void runAiVisionTaskRef.current('resync', 'periodic', {
+      triggerReason: 'followup_resync_extra_diff',
+      overrideFrame: frameImg,
+      fromAutoEscalation: true,
+    });
+  }
+}

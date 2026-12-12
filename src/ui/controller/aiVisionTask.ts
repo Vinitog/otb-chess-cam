@@ -1,0 +1,644 @@
+import type {
+  MoveDetail,
+} from '../../types/index.ts';
+import {
+  SimulatedCameraEngine,
+  buildShadowLogEntry,
+  compareVlmPlacementWithGame,
+  computeBoardFingerprint,
+  computeFingerprintDiff,
+  computeFrameFingerprint,
+  computeMeanCornerShift,
+  encodeBoardComparisonForVlm,
+  encodeFrameForVlm,
+  hasMeaningfulBoardChange,
+  inferOrientationFromCorners,
+  inferUprightPanelOrientation,
+  isConvexQuad,
+  refineBoardCornersLocally,
+  requestVisionProxy,
+  shouldSpeakDisambiguateMismatch,
+  type VlmDiscrepancy,
+  type VlmMode,
+  type VlmSyncMatchKind,
+} from '../../cv/index.ts';
+import {
+  syncEngineOrientationAndCorners,
+} from '../cameraUtils.ts';
+
+import {
+  AI_SHADOW_LOG_STORAGE_KEY,
+  MAX_SHADOW_LOG_ENTRIES,
+} from './persistence.ts';
+
+import type { ControllerCtx } from './context.ts';
+
+/**
+ * Cloud VLM calibrate / resync / periodic / escalate task: frame capture, proxy call, corner refinement, game-sync matching and auto-commit of verified moves.
+ *
+ * Moved verbatim out of useOtbGameController.ts (ADR-001): the body below is the original
+ * useCallback body; only the ctx destructuring header was added. Original deps: [captureCurrentFrameImageData,
+      executeSyncActions,
+      isLiveBoardStillMatchingAnalyzedFrame,
+      reprojectReferenceFrameIfValid,
+      setBoardSetupCheck,
+      setIsBoardCalibrated,
+      syncSnapshot,].
+ */
+export async function runAiVisionTaskImpl(
+  ctx: ControllerCtx,
+  mode: VlmMode,
+      trigger: 'manual' | 'periodic',
+      opts?: {
+        triggerReason?: string;
+        overrideFrame?: ImageData | null;
+        fromAutoEscalation?: boolean;
+      }
+) {
+  const {
+    stateMachineRef,
+    audioManagerRef,
+    visionEngineRef,
+    streamRef,
+    cameraReqIdRef,
+    captureRefNextFrameRef,
+    cornerEpochRef,
+    engineIdRef,
+    cornersRef,
+    isBoardCalibratedRef,
+    orientationRef,
+    aiVisionSettingsRef,
+    aiVisionBusyRef,
+    lastAiRunAtRef,
+    lastAiFingerprintRef,
+    hasCalibratedWithAiRef,
+    lastObservationRef,
+    referenceFrameImageDataRef,
+    referenceFrameFenRef,
+    uncertainSinceMsRef,
+    lastEscalatedAtRef,
+    lastEscalatedFingerprintRef,
+    aiEscalationFailedRef,
+    lastAiSpokenMismatchFpRef,
+    consecutiveUnchangedRef,
+    consecutiveResyncMismatchRef,
+    resyncVerifiedCurrentPosKeyRef,
+    pendingVlmCommitRef,
+    boardSetupCheckRef,
+    setupMismatchFingerprintRef,
+    setupRecheckChangedSinceMsRef,
+    setCornersState,
+    setBoardOrientation,
+    setAiVisionHealth,
+    setAiVisionBusy,
+    setAiVisionError,
+    setAiVisionLastResult,
+    setAiVisionCallCount,
+    setShadowComparisonLog,
+    setIsBoardCalibrated,
+    setBoardSetupCheck,
+    recordVisionInvocation,
+  } = ctx;
+  const { executeSyncActions, syncSnapshot, reprojectReferenceFrameIfValid, captureCurrentFrameImageData, isLiveBoardStillMatchingAnalyzedFrame } = ctx.ports;
+
+  if (aiVisionBusyRef.current) return;
+
+  const img = opts?.overrideFrame ?? captureCurrentFrameImageData();
+  if (!img) {
+    if (trigger === 'manual') {
+      setAiVisionError('Start the camera first to run AI Vision calibration or sync.');
+    }
+    return;
+  }
+  if (!opts?.overrideFrame && trigger === 'periodic' && lastObservationRef.current?.isHandPresent) {
+    return;
+  }
+
+  aiVisionBusyRef.current = true;
+  setAiVisionBusy(
+    opts?.fromAutoEscalation
+      ? 'escalate'
+      : trigger === 'periodic'
+        ? 'periodic'
+        : mode === 'resync'
+          ? 'resync'
+          : 'calibrate'
+  );
+  if (trigger === 'manual') {
+    setAiVisionError(null);
+  }
+
+  const settings = aiVisionSettingsRef.current;
+  const sm = stateMachineRef.current!;
+  const snap = sm.getSnapshot();
+  const startCameraReqId = cameraReqIdRef.current;
+  const startCornerEpoch = cornerEpochRef.current;
+  const fingerprint = computeFrameFingerprint(
+    img,
+    16,
+    isBoardCalibratedRef.current ? cornersRef.current : null
+  );
+  let boardFp = computeBoardFingerprint(
+    img,
+    isBoardCalibratedRef.current ? cornersRef.current : null
+  );
+  let skipEscalationCooldownUpdate = false;
+
+  const isCameraOrEngineStale = () =>
+    !streamRef.current ||
+    cameraReqIdRef.current !== startCameraReqId ||
+    engineIdRef.current === 'simulated' ||
+    visionEngineRef.current instanceof SimulatedCameraEngine;
+
+  const recordShadow = (r: Awaited<ReturnType<typeof requestVisionProxy>>) => {
+    const shadowEntry = buildShadowLogEntry(r);
+    if (!shadowEntry) return;
+    setShadowComparisonLog((prev) => {
+      const next = [...prev, shadowEntry].slice(-MAX_SHADOW_LOG_ENTRIES);
+      try {
+        window.localStorage?.setItem(AI_SHADOW_LOG_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // Ignore storage quota errors
+      }
+      return next;
+    });
+  };
+
+  try {
+    const activeShadowModel =
+      settings.shadowCompareEnabled && settings.shadowModel !== settings.model
+        ? settings.shadowModel
+        : undefined;
+    const expectedFenForLog = snap.pendingOpponent?.move.fenAfter ?? snap.currentFen;
+
+    let cornersUpdated = false;
+    let refinedLocally = false;
+    let meanRefinementShift = 0;
+    let totalLatencyMs = 0;
+    let activeCorners = cornersRef.current;
+    let resp: Awaited<ReturnType<typeof requestVisionProxy>>;
+
+    // Step 1 (calibrate or calibrate_and_sync): locate outer board corners on the raw full frame
+    if (mode === 'calibrate' || mode === 'calibrate_and_sync') {
+      const rawImageBase64 = encodeFrameForVlm(img, 768, 0.82);
+      const calResp = await requestVisionProxy({
+        mode: 'calibrate',
+        imageBase64: rawImageBase64,
+        model: settings.model,
+        shadowModel: activeShadowModel,
+        expectedOrientation: orientationRef.current,
+        hintCorners: hasCalibratedWithAiRef.current ? cornersRef.current : undefined,
+        triggerReason: `${trigger}_${mode}`,
+      });
+      setAiVisionCallCount((c) => c + 1);
+      totalLatencyMs += calResp.latencyMs;
+      recordShadow(calResp);
+      recordVisionInvocation({
+        timestamp: Date.now(),
+        source: 'cloud_vlm',
+        mode: 'calibrate',
+        triggerReason: `${trigger}_${mode}`,
+        latencyMs: calResp.latencyMs,
+        outcome: calResp.boardVisible && calResp.corners ? 'ok' : 'skipped',
+        model: calResp.model,
+        details: `conf=${calResp.confidence.toFixed(2)}`,
+      });
+      resp = calResp;
+
+      if (isCameraOrEngineStale()) {
+        skipEscalationCooldownUpdate = true;
+        return;
+      }
+
+      const manualCornersEditedInFlight = cornerEpochRef.current !== startCornerEpoch;
+      if (
+        !manualCornersEditedInFlight &&
+        calResp.boardVisible &&
+        !calResp.handPresent &&
+        calResp.corners
+      ) {
+        let finalCorners = calResp.corners;
+        if (settings.autoRefineCorners) {
+          const refined = refineBoardCornersLocally(img, calResp.corners);
+          finalCorners = refined.corners;
+          refinedLocally = refined.improved;
+          meanRefinementShift = refined.meanShift;
+        }
+
+        const resolvedOrientation = inferOrientationFromCorners(
+          finalCorners,
+          calResp.orientation
+        );
+        const shiftFromCurrent = computeMeanCornerShift(cornersRef.current, finalCorners);
+        const orientationChanged = resolvedOrientation !== orientationRef.current;
+        const shouldApplyCorners =
+          (mode === 'calibrate' && trigger === 'manual') ||
+          !hasCalibratedWithAiRef.current ||
+          shiftFromCurrent >= 0.012 ||
+          orientationChanged;
+
+        if (shouldApplyCorners) {
+          orientationRef.current = resolvedOrientation;
+          setBoardOrientation(resolvedOrientation);
+          cornersRef.current = finalCorners;
+          setCornersState(finalCorners);
+          syncEngineOrientationAndCorners(
+            visionEngineRef.current,
+            finalCorners,
+            resolvedOrientation
+          );
+          cornersUpdated = true;
+          hasCalibratedWithAiRef.current = true;
+          setIsBoardCalibrated(true);
+          activeCorners = finalCorners;
+          // Recompute boardFp under the newly calibrated corners so Step 2's live-frame
+          // staleness check & escalation fingerprint compare apples to apples!
+          boardFp = computeBoardFingerprint(img, activeCorners);
+
+          // Only anchor the diff baseline immediately on pure calibrate BEFORE a game starts;
+          // mid-game, avoid baking an unconfirmed opponent/player move into S_prev — re-project
+          // the existing clean pre-move baseline onto the newly corrected corners instead.
+          if (mode === 'calibrate') {
+            const latestCalSnap = sm.getSnapshot();
+            const isPreGame =
+              latestCalSnap.phase === 'IDLE' ||
+              latestCalSnap.phase === 'CALIBRATING' ||
+              latestCalSnap.phase === 'GAME_OVER';
+            if (isPreGame) {
+              const eng = visionEngineRef.current;
+              eng?.setReferenceFrame?.(img, latestCalSnap.currentFen);
+              referenceFrameImageDataRef.current = img;
+              referenceFrameFenRef.current = latestCalSnap.currentFen;
+              sm.acknowledgeReferenceFrame();
+              captureRefNextFrameRef.current = false;
+            } else {
+              reprojectReferenceFrameIfValid(visionEngineRef.current);
+            }
+          } else {
+            // For calibrate_and_sync, preserve clean BEFORE reference under new corners until Step 2 finishes
+            reprojectReferenceFrameIfValid(visionEngineRef.current);
+          }
+        }
+      }
+
+      // Step 2 (calibrate_and_sync): audit pieces on upright cropped cyan-gridded board with square labels
+      if (mode === 'calibrate_and_sync' && calResp.boardVisible && !calResp.handPresent) {
+        const hasValidCorners = isConvexQuad(activeCorners, 0.01);
+        const syncImageBase64 = hasValidCorners
+          ? encodeBoardComparisonForVlm(null, img, activeCorners, {
+              maxPanelDim: 768,
+              quality: 0.87,
+              showSquareLabels: true,
+            }).dataUrl
+          : rawImageBase64;
+        const syncExpectedOrientation = hasValidCorners
+          ? inferUprightPanelOrientation(
+              activeCorners,
+              img.width,
+              img.height,
+              orientationRef.current
+            )
+          : orientationRef.current;
+        const syncResp = await requestVisionProxy({
+          mode: 'resync',
+          imageBase64: syncImageBase64,
+          hasGridOverlay: hasValidCorners,
+          model: settings.model,
+          shadowModel: activeShadowModel,
+          expectedFen: expectedFenForLog,
+          expectedOrientation: syncExpectedOrientation,
+          triggerReason: `${trigger}_calibrate_and_sync_step2`,
+        });
+        setAiVisionCallCount((c) => c + 1);
+        totalLatencyMs += syncResp.latencyMs;
+        recordShadow(syncResp);
+        recordVisionInvocation({
+          timestamp: Date.now(),
+          source: 'cloud_vlm',
+          mode: 'resync',
+          triggerReason: `${trigger}_calibrate_and_sync_step2`,
+          latencyMs: syncResp.latencyMs,
+          outcome: syncResp.boardVisible && syncResp.fenPlacement ? 'ok' : 'skipped',
+          model: syncResp.model,
+          details: `conf=${syncResp.confidence.toFixed(2)}`,
+        });
+        resp = syncResp;
+        if (isCameraOrEngineStale()) {
+          return;
+        }
+      }
+    } else {
+      // Pure resync: send upright cropped cyan-gridded board with per-square labels when calibrated
+      const hasValidCorners = isConvexQuad(activeCorners, 0.01);
+      const syncImageBase64 = hasValidCorners
+        ? encodeBoardComparisonForVlm(null, img, activeCorners, {
+            maxPanelDim: 768,
+            quality: 0.87,
+            showSquareLabels: true,
+          }).dataUrl
+        : encodeFrameForVlm(img, 768, 0.82);
+      const syncExpectedOrientation = hasValidCorners
+        ? inferUprightPanelOrientation(
+            activeCorners,
+            img.width,
+            img.height,
+            orientationRef.current
+          )
+        : orientationRef.current;
+      const resyncReason = opts?.triggerReason ?? `${trigger}_resync`;
+      resp = await requestVisionProxy({
+        mode: 'resync',
+        imageBase64: syncImageBase64,
+        hasGridOverlay: hasValidCorners,
+        model: settings.model,
+        shadowModel: activeShadowModel,
+        expectedFen: expectedFenForLog,
+        expectedOrientation: syncExpectedOrientation,
+        triggerReason: resyncReason,
+      });
+      setAiVisionCallCount((c) => c + 1);
+      totalLatencyMs += resp.latencyMs;
+      recordShadow(resp);
+      recordVisionInvocation({
+        timestamp: Date.now(),
+        source: 'cloud_vlm',
+        mode: 'resync',
+        triggerReason: resyncReason,
+        latencyMs: resp.latencyMs,
+        outcome: resp.boardVisible && resp.fenPlacement ? 'ok' : 'skipped',
+        model: resp.model,
+        details: `conf=${resp.confidence.toFixed(2)}`,
+      });
+      if (isCameraOrEngineStale()) {
+        skipEscalationCooldownUpdate = true;
+        return;
+      }
+    }
+
+    lastAiFingerprintRef.current = fingerprint;
+
+    setAiVisionHealth((prev) => ({
+      ...prev,
+      checked: true,
+      available: true,
+      configured: true,
+      error: undefined,
+    }));
+
+    // Compare blind VLM-read board placement against logical game state deterministically
+    let syncKind: VlmSyncMatchKind | null = null;
+    let discrepancies: VlmDiscrepancy[] = resp.discrepancies;
+    let matchedLegalMove: MoveDetail | null = null;
+    let hint: string | null = resp.suggestedHint;
+    let startedPendingSend = false;
+
+    if (mode !== 'calibrate' && resp.boardVisible && !resp.handPresent && resp.fenPlacement) {
+      const latestSnap = sm.getSnapshot();
+      const stateUnchanged =
+        latestSnap.gameId === snap.gameId &&
+        latestSnap.currentFen === snap.currentFen &&
+        (latestSnap.pendingOpponent?.move.uci ?? null) ===
+          (snap.pendingOpponent?.move.uci ?? null) &&
+        latestSnap.phase !== 'PENDING_SEND' &&
+        latestSnap.phase !== 'TIME_SCRAMBLE' &&
+        latestSnap.phase !== 'GAME_OVER' &&
+        latestSnap.phase !== 'IDLE';
+
+      const cmp = compareVlmPlacementWithGame(
+        resp.fenPlacement,
+        snap.currentFen,
+        snap.pendingOpponent?.move ?? null
+      );
+      syncKind = cmp.kind;
+      discrepancies = cmp.discrepancies;
+      matchedLegalMove = cmp.matchedLegalMove;
+      // Deterministic chess comparison ALWAYS takes priority over any free-form model text
+      hint = cmp.hint || resp.suggestedHint;
+
+      if (stateUnchanged) {
+        const clearStartSetupIfBlocking = () => {
+          if (
+            boardSetupCheckRef.current.status === 'mismatch' &&
+            boardSetupCheckRef.current.gameId === latestSnap.gameId
+          ) {
+            setupMismatchFingerprintRef.current = null;
+            setupRecheckChangedSinceMsRef.current = null;
+            setBoardSetupCheck({
+              status: 'ok',
+              gameId: latestSnap.gameId,
+              hint: null,
+              discrepancies: [],
+              checkedAtMs: Date.now(),
+            });
+          }
+        };
+
+        if (
+          cmp.kind === 'matched_opponent_move' &&
+          resp.confidence >= 0.75 &&
+          latestSnap.pendingOpponent
+        ) {
+          clearStartSetupIfBlocking();
+          const actions = sm.confirmOpponentMoveManually(Date.now());
+          executeSyncActions(actions, img);
+          syncSnapshot();
+          uncertainSinceMsRef.current = null;
+          lastEscalatedAtRef.current = 0;
+          lastEscalatedFingerprintRef.current = null;
+          lastAiSpokenMismatchFpRef.current = null;
+          consecutiveUnchangedRef.current = 0;
+          consecutiveResyncMismatchRef.current = 0;
+          skipEscalationCooldownUpdate = true;
+        } else if (
+          cmp.kind === 'matched_opponent_and_player_move' &&
+          cmp.matchedLegalMove &&
+          resp.confidence >= 0.85 &&
+          latestSnap.pendingOpponent
+        ) {
+          if (!isLiveBoardStillMatchingAnalyzedFrame(boardFp)) {
+            // Physical board changed while resync was in-flight (e.g. user undid reply) — do not commit stale move!
+            lastEscalatedFingerprintRef.current = null;
+            lastEscalatedAtRef.current = Date.now() - 6000;
+            uncertainSinceMsRef.current = null;
+            skipEscalationCooldownUpdate = true;
+            hint = 'Board changed while verifying — re-checking...';
+          } else {
+            clearStartSetupIfBlocking();
+            const oppSan = latestSnap.pendingOpponent.move.san;
+            const { result, actions } = sm.confirmOpponentAndStartPendingSend(
+              cmp.matchedLegalMove.uci,
+              Date.now(),
+              'vlm'
+            );
+            if (actions.length > 0) executeSyncActions(actions);
+            syncSnapshot();
+            if (result.ok) {
+              startedPendingSend = true;
+              pendingVlmCommitRef.current = {
+                uci: cmp.matchedLegalMove.uci,
+                fenAfter: cmp.matchedLegalMove.fenAfter,
+                frameImg: img,
+                fp: boardFp,
+              };
+              uncertainSinceMsRef.current = null;
+              lastAiSpokenMismatchFpRef.current = null;
+              consecutiveUnchangedRef.current = 0;
+              consecutiveResyncMismatchRef.current = 0;
+              hint = `AI confirmed opponent's ${oppSan} — sending ${cmp.matchedLegalMove.san}.`;
+            }
+          }
+        } else if (
+          cmp.kind === 'matched_legal_move' &&
+          cmp.matchedLegalMove &&
+          resp.confidence >= 0.85 &&
+          !latestSnap.pendingOpponent &&
+          latestSnap.phase === 'YOUR_TURN'
+        ) {
+          if (!isLiveBoardStillMatchingAnalyzedFrame(boardFp)) {
+            lastEscalatedFingerprintRef.current = null;
+            lastEscalatedAtRef.current = Date.now() - 6000;
+            uncertainSinceMsRef.current = null;
+            skipEscalationCooldownUpdate = true;
+            hint = 'Board changed while verifying — re-checking...';
+          } else {
+            clearStartSetupIfBlocking();
+            const { result, actions } = sm.startPendingSendFromVlm(
+              cmp.matchedLegalMove.uci,
+              Date.now()
+            );
+            if (actions.length > 0) executeSyncActions(actions);
+            syncSnapshot();
+            if (result.ok) {
+              startedPendingSend = true;
+              pendingVlmCommitRef.current = {
+                uci: cmp.matchedLegalMove.uci,
+                fenAfter: cmp.matchedLegalMove.fenAfter,
+                frameImg: img,
+                fp: boardFp,
+              };
+              uncertainSinceMsRef.current = null;
+              lastAiSpokenMismatchFpRef.current = null;
+              consecutiveUnchangedRef.current = 0;
+              consecutiveResyncMismatchRef.current = 0;
+              hint = `AI detected ${cmp.matchedLegalMove.san} (${cmp.matchedLegalMove.from} → ${cmp.matchedLegalMove.to}) — sending...`;
+            }
+          }
+        } else if (cmp.kind === 'matched_current') {
+          clearStartSetupIfBlocking();
+          const shouldHealPendingBefore =
+            Boolean(latestSnap.pendingOpponent) &&
+            resp.confidence >= 0.85 &&
+            (latestSnap.phase === 'MISMATCH_RECOVERY' ||
+              hasMeaningfulBoardChange(lastObservationRef.current?.diffScores));
+          if (!latestSnap.pendingOpponent || shouldHealPendingBefore) {
+            const eng = visionEngineRef.current;
+            eng?.setReferenceFrame?.(img, latestSnap.currentFen);
+            referenceFrameImageDataRef.current = img;
+            referenceFrameFenRef.current = latestSnap.currentFen;
+            sm.acknowledgeReferenceFrame();
+            captureRefNextFrameRef.current = false;
+          }
+          consecutiveUnchangedRef.current = 0;
+          consecutiveResyncMismatchRef.current = 0;
+          uncertainSinceMsRef.current = null;
+          lastAiSpokenMismatchFpRef.current = null;
+          resyncVerifiedCurrentPosKeyRef.current = `${latestSnap.gameId ?? ''}|${latestSnap.currentFen}|${latestSnap.pendingOpponent?.move.uci ?? ''}`;
+          lastEscalatedAtRef.current = Date.now();
+          lastEscalatedFingerprintRef.current = boardFp;
+        } else if (cmp.kind === 'mismatch') {
+          consecutiveResyncMismatchRef.current += 1;
+          sm.deferOpponentRepeat(Date.now());
+          if (opts?.fromAutoEscalation) {
+            const speakDecision = shouldSpeakDisambiguateMismatch({
+              phase: latestSnap.phase,
+              hint,
+              frameDiffSinceLastSpoken: computeFingerprintDiff(
+                lastAiSpokenMismatchFpRef.current,
+                boardFp
+              ),
+            });
+            if (speakDecision.shouldSpeak && speakDecision.text) {
+              lastAiSpokenMismatchFpRef.current = boardFp;
+              audioManagerRef.current?.playCue({
+                type: 'MISMATCH_WARNING',
+                text: speakDecision.text,
+                priority: 'high',
+                timestamp: Date.now(),
+              });
+            }
+          }
+        }
+      } else {
+        // Game state changed while resync was in-flight: never stamp old boardFp onto new state!
+        skipEscalationCooldownUpdate = true;
+      }
+    } else if (mode !== 'calibrate' && resp.handPresent && opts?.fromAutoEscalation) {
+      lastEscalatedFingerprintRef.current = null;
+      lastEscalatedAtRef.current = Date.now() - 6000;
+      uncertainSinceMsRef.current = null;
+      skipEscalationCooldownUpdate = true;
+      sm.deferOpponentRepeat(Date.now());
+    }
+
+    if (trigger === 'manual') {
+      if (!resp.boardVisible) {
+        const issueMsg = resp.issues[0] ?? 'Chessboard not clearly visible in camera frame.';
+        setAiVisionError(issueMsg);
+      } else if (resp.handPresent) {
+        setAiVisionError('Hand detected over the board — remove hand and try again.');
+      } else if (mode !== 'calibrate' && hint && !startedPendingSend) {
+        audioManagerRef.current?.playCue({
+          type: syncKind === 'mismatch' ? 'MISMATCH_WARNING' : 'GAME_EVENT',
+          text: hint,
+          priority: syncKind === 'mismatch' ? 'high' : 'normal',
+          timestamp: Date.now(),
+        });
+      }
+    }
+
+    setAiVisionLastResult({
+      mode,
+      trigger,
+      timestamp: Date.now(),
+      latencyMs: totalLatencyMs,
+      model: resp.model,
+      boardVisible: resp.boardVisible,
+      handPresent: resp.handPresent,
+      orientation: resp.orientation,
+      confidence: resp.confidence,
+      cornersUpdated,
+      refinedLocally,
+      meanRefinementShift,
+      issues: resp.issues,
+      fenPlacement: resp.fenPlacement,
+      syncKind,
+      discrepancies,
+      matchedLegalMove,
+      hint,
+      fallbackUsed: Boolean(resp.fallbackUsed),
+      fallbackFromModel: resp.fallbackFromModel ?? null,
+      shadowComparison: resp.shadowComparison ?? null,
+      fen: snap.currentFen,
+      gameId: snap.gameId,
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    setAiVisionError(msg);
+    if (opts?.fromAutoEscalation) {
+      aiEscalationFailedRef.current = true;
+      // Apply cooldown on transient error, but NEVER lock out retries via same_frame!
+      lastEscalatedAtRef.current = Date.now();
+      lastEscalatedFingerprintRef.current = null;
+      skipEscalationCooldownUpdate = true;
+    }
+  } finally {
+    const finishedAt = Date.now();
+    lastAiRunAtRef.current = finishedAt;
+    if (opts?.fromAutoEscalation && !skipEscalationCooldownUpdate) {
+      lastEscalatedAtRef.current = finishedAt;
+      lastEscalatedFingerprintRef.current = boardFp;
+    }
+    aiVisionBusyRef.current = false;
+    setAiVisionBusy(null);
+  }
+}
