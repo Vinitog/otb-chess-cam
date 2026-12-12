@@ -26,7 +26,12 @@ import {
   type Maia3WorkerRequest,
   type Maia3WorkerResponse,
 } from '../maia3Codec.ts';
-import { Maia3PlatformAdapter, type Maia3WorkerLike } from '../maia3.ts';
+import {
+  DEFAULT_MAIA3_TEMPERATURE,
+  DEFAULT_MAIA3_TOP_P,
+  Maia3PlatformAdapter,
+  type Maia3WorkerLike,
+} from '../maia3.ts';
 
 const START_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
 
@@ -578,6 +583,7 @@ describe('Maia3PlatformAdapter lifecycle', () => {
     const events: PlatformEvent[] = [];
 
     const adapter = new Maia3PlatformAdapter({
+      temperature: 0,
       thinkingDelayMs: 600,
       workerFactory: () => worker,
     });
@@ -743,6 +749,7 @@ describe('Maia3PlatformAdapter lifecycle', () => {
     vi.useFakeTimers();
     const worker = new MockMaia3Worker();
     const adapter = new Maia3PlatformAdapter({
+      temperature: 0,
       thinkingDelayMs: 600,
       workerFactory: () => worker,
     });
@@ -782,7 +789,11 @@ describe('Maia3PlatformAdapter lifecycle', () => {
     const initMsg = worker.sentMessages.find((m) => m.type === 'init');
     expect(initMsg?.type === 'init' && initMsg.modelTier).toBe('23m');
 
-    const result = await adapter.evaluatePosition(START_FEN, { eloSelf: 2100, eloOppo: 2000 });
+    const result = await adapter.evaluatePosition(START_FEN, {
+      eloSelf: 2100,
+      eloOppo: 2000,
+      temperature: 0,
+    });
     expect(result.move?.uci).toBe('e2e4');
     expect(adapter.getEval()?.whiteWinProb).toBeCloseTo(result.value.whiteWinProb, 6);
     expect(adapter.getTopMoves(5).length).toBe(5);
@@ -790,6 +801,7 @@ describe('Maia3PlatformAdapter lifecycle', () => {
     const predictMsg = worker.sentMessages.find((m) => m.type === 'predict');
     expect(predictMsg?.type === 'predict' && predictMsg.eloSelf).toBe(2100);
     expect(predictMsg?.type === 'predict' && predictMsg.eloOppo).toBe(2000);
+    expect(predictMsg?.type === 'predict' && predictMsg.temperature).toBe(0);
 
     await adapter.disconnect();
   });
@@ -841,11 +853,34 @@ describe('Maia3PlatformAdapter lifecycle', () => {
     await adapter.disconnect();
   });
 
-  it('defaults to Maia-3 23M model tier with heuristic fallback disabled', () => {
-    const adapter = new Maia3PlatformAdapter();
+  it('defaults to Maia-3 23M model tier with heuristic fallback disabled and calibrated sampling (temperature=1.0, topP=0.95)', async () => {
+    const worker = new MockMaia3Worker();
+    const adapter = new Maia3PlatformAdapter({
+      thinkingDelayMs: 0,
+      workerFactory: () => worker,
+    });
     expect(adapter.getLoadProgress().modelTier).toBe('23m');
     expect(adapter.getLoadProgress().totalBytes).toBe(MAIA3_MODELS['23m'].approxBytes);
     expect(adapter.isUsingFallback()).toBe(false);
+
+    await adapter.evaluatePosition(START_FEN);
+    const predictMsg = worker.sentMessages.find((m) => m.type === 'predict');
+    expect(predictMsg?.type).toBe('predict');
+    if (predictMsg?.type === 'predict') {
+      expect(predictMsg.temperature).toBe(DEFAULT_MAIA3_TEMPERATURE);
+      expect(predictMsg.temperature).toBe(1.0);
+      expect(predictMsg.topP).toBe(DEFAULT_MAIA3_TOP_P);
+      expect(predictMsg.topP).toBe(0.95);
+    }
+
+    // Non-finite or invalid sampling overrides fall back safely instead of producing NaN logits
+    adapter.configure({ temperature: Number.NaN, topP: 0 });
+    await adapter.evaluatePosition(START_FEN);
+    const secondPredict = worker.sentMessages.filter((m) => m.type === 'predict').at(-1);
+    expect(secondPredict?.type === 'predict' && secondPredict.temperature).toBe(1.0);
+    expect(secondPredict?.type === 'predict' && secondPredict.topP).toBe(0.95);
+
+    await adapter.disconnect();
   });
 });
 

@@ -33,6 +33,7 @@ import {
   VisionLatencyTracker,
 } from '../platform/clientTelemetry.ts';
 import {
+  DEFAULT_MAIA3_TEMPERATURE,
   Maia3PlatformAdapter,
   type Maia3LoadProgress,
   type Maia3ScoredMove,
@@ -472,6 +473,7 @@ export function useOtbGameController(): OtbGameController {
       maiaElo: 1500,
       playerElo: 1500,
       modelTier: '23m',
+      temperature: DEFAULT_MAIA3_TEMPERATURE,
       allowHeuristicFallback: false,
     });
   }
@@ -528,11 +530,11 @@ export function useOtbGameController(): OtbGameController {
   const [platformError, setPlatformError] = useState<string | null>(null);
   const [isSeeking, setIsSeeking] = useState<boolean>(false);
 
-  // Maia-3 state (locked to 23M ONNX model)
+  // Maia-3 state (locked to 23M ONNX model, calibrated human sampling temperature=1.0)
   const [maiaSettings, setMaiaSettings] = useState<Maia3UiSettings>({
     maiaElo: 1500,
     playerElo: 1500,
-    temperature: 0.0,
+    temperature: DEFAULT_MAIA3_TEMPERATURE,
   });
   const [maiaLoadProgress, setMaiaLoadProgress] = useState<Maia3LoadProgress>(() =>
     maiaAdapterRef.current!.getLoadProgress()

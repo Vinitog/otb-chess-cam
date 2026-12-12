@@ -54,6 +54,18 @@ export {
 const STARTING_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
 const DEFAULT_INIT_TIMEOUT_MS = 120_000;
 const DEFAULT_PREDICT_TIMEOUT_MS = 30_000;
+export const DEFAULT_MAIA3_TEMPERATURE = 1.0;
+export const DEFAULT_MAIA3_TOP_P = 0.95;
+
+function normalizeTemperature(value: number | undefined, fallback: number): number {
+  if (value === undefined || !Number.isFinite(value)) return fallback;
+  return Math.max(0, value);
+}
+
+function normalizeTopP(value: number | undefined, fallback: number): number {
+  if (value === undefined || !Number.isFinite(value) || value <= 0) return fallback;
+  return Math.min(1, value);
+}
 
 /* ============================================================================
  * Public Configuration & Injection Interfaces
@@ -101,8 +113,9 @@ export interface Maia3AdapterConfig {
   modelUrl?: string;
   /**
    * Sampling temperature for Maia-3 move selection:
-   * - `0` (default): deterministic argmax (most human-like top-1 move)
-   * - `> 0` (e.g. `0.8`): stochastic sampling for game variety
+   * - `1.0` (default): calibrated human move-distribution sampling matching target Elo
+   * - `0`: deterministic argmax (consensus top-1 move; plays stronger than target Elo)
+   * - `> 0` (e.g. `0.8`, `1.0`): stochastic sampling for human-like play & variety
    */
   temperature?: number;
   /** Optional nucleus (top-p) threshold in `(0, 1]` when `temperature > 0`. Default: 0.95. */
@@ -219,8 +232,8 @@ export class Maia3PlatformAdapter implements PlatformAdapter {
     this.playerElo = clampMaia3Elo(config.playerElo ?? 1500);
     this.modelTier = config.modelTier ?? '23m';
     this.modelUrl = config.modelUrl;
-    this.temperature = Math.max(0, config.temperature ?? 0.0);
-    this.topP = config.topP ?? 0.95;
+    this.temperature = normalizeTemperature(config.temperature, DEFAULT_MAIA3_TEMPERATURE);
+    this.topP = normalizeTopP(config.topP, DEFAULT_MAIA3_TOP_P);
     this.thinkingDelayMs = config.thinkingDelayMs ?? [600, 1200];
     this.clockTickIntervalMs = Math.max(50, config.clockTickIntervalMs ?? 500);
     this.initTimeoutMs = config.initTimeoutMs ?? DEFAULT_INIT_TIMEOUT_MS;
@@ -256,10 +269,10 @@ export class Maia3PlatformAdapter implements PlatformAdapter {
       this.playerElo = clampMaia3Elo(patch.playerElo);
     }
     if (patch.temperature !== undefined) {
-      this.temperature = Math.max(0, patch.temperature);
+      this.temperature = normalizeTemperature(patch.temperature, this.temperature);
     }
     if (patch.topP !== undefined) {
-      this.topP = patch.topP;
+      this.topP = normalizeTopP(patch.topP, this.topP);
     }
     if (patch.thinkingDelayMs !== undefined) {
       this.thinkingDelayMs = patch.thinkingDelayMs;
@@ -768,8 +781,8 @@ export class Maia3PlatformAdapter implements PlatformAdapter {
   ): Promise<Maia3InferenceResult> {
     const eloSelf = clampMaia3Elo(options?.eloSelf ?? this.maiaElo);
     const eloOppo = clampMaia3Elo(options?.eloOppo ?? this.playerElo);
-    const temperature = Math.max(0, options?.temperature ?? this.temperature);
-    const topP = options?.topP ?? this.topP;
+    const temperature = normalizeTemperature(options?.temperature, this.temperature);
+    const topP = normalizeTopP(options?.topP, this.topP);
 
     const result = await this.runInference({
       fen,
