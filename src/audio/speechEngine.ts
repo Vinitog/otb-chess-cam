@@ -296,6 +296,9 @@ export class AudioFeedbackManager implements AudioCueHandler {
   private readonly onSpeechError?: (info: SpeechErrorInfo) => void;
 
   private selectedVoice: SpeechSynthesisVoiceLike | null = null;
+  private alternateVoice: SpeechSynthesisVoiceLike | null = null;
+  /** 0 = selectedVoice, 1 = OS untouched default (voice=null, lang=''), 2 = alternate English voice */
+  private voiceFallbackStage = 0;
   private avoidExplicitVoice = false;
   private lastSpeechError: string | null = null;
   private lastSpeechErrorAtMs = 0;
@@ -463,15 +466,40 @@ export class AudioFeedbackManager implements AudioCueHandler {
   public refreshVoice(): SpeechSynthesisVoiceLike | null {
     if (!this.synth) {
       this.selectedVoice = null;
+      this.alternateVoice = null;
       return null;
     }
     try {
       const voices = this.synth.getVoices();
       this.selectedVoice = selectBestEnglishVoice(voices);
+      this.alternateVoice = this.pickAlternateEnglishVoice(voices, this.selectedVoice);
     } catch {
       this.selectedVoice = null;
+      this.alternateVoice = null;
     }
     return this.selectedVoice;
+  }
+
+  private pickAlternateEnglishVoice(
+    voices: readonly SpeechSynthesisVoiceLike[],
+    primary: SpeechSynthesisVoiceLike | null
+  ): SpeechSynthesisVoiceLike | null {
+    if (!voices || voices.length === 0) return null;
+    const primaryLang = (primary?.lang || '').toLowerCase();
+    const primaryName = primary?.name || '';
+    const english = voices.filter((v) => {
+      const lang = (v.lang || '').toLowerCase();
+      return (
+        (lang === 'en' || lang.startsWith('en-') || lang.startsWith('en_')) &&
+        v.name !== primaryName &&
+        !PENALIZED_VOICE_PATTERNS.some((p) => p.test(v.name || ''))
+      );
+    });
+    if (english.length === 0) return null;
+    // Prefer a different English locale (e.g. en-GB / en-IN when en-US pack is broken)
+    // or a network Google voice if the local pack failed.
+    const diffLocale = english.find((v) => (v.lang || '').toLowerCase() !== primaryLang);
+    return diffLocale ?? english[0] ?? null;
   }
 
   public getSoundEffects(): SoundEffects {
@@ -838,20 +866,28 @@ export class AudioFeedbackManager implements AudioCueHandler {
       }
     }
 
-    if (!this.selectedVoice && !this.avoidExplicitVoice) {
+    if (!this.selectedVoice && this.voiceFallbackStage === 0) {
       this.refreshVoice();
     }
 
     const utterance = this.utteranceFactory(trimmed);
-    const useExplicitVoice = Boolean(
-      this.selectedVoice && !this.avoidExplicitVoice && !retriedWithDefaultVoice
-    );
-    utterance.lang = (useExplicitVoice ? this.selectedVoice?.lang : null) || 'en-US';
-    utterance.rate = this.settings.speechRate;
+    const activeVoice =
+      this.voiceFallbackStage === 0
+        ? this.selectedVoice
+        : this.voiceFallbackStage === 2
+          ? this.alternateVoice
+          : null;
+    // Stage 1 leaves `lang` empty so Android uses its own system default TTS locale (e.g. en-IN/en-GB)
+    // instead of forcing `en-US` when the en-US voice pack is broken/missing.
+    utterance.lang =
+      this.voiceFallbackStage === 1
+        ? ''
+        : (activeVoice?.lang || 'en-US');
+    utterance.rate = this.voiceFallbackStage === 1 ? 1.0 : this.settings.speechRate;
     utterance.pitch = 1.0;
     utterance.volume = this.settings.volume;
-    if (useExplicitVoice && this.selectedVoice) {
-      utterance.voice = this.selectedVoice;
+    if (activeVoice) {
+      utterance.voice = activeVoice;
     }
 
     // Keep strong reference until finished to prevent mobile WebKit/Chromium GC mid-utterance
@@ -905,23 +941,31 @@ export class AudioFeedbackManager implements AudioCueHandler {
       }
       this.lastSpeechError = errCode ?? 'unknown';
       this.lastSpeechErrorAtMs = Date.now();
-      const willRetryWithDefault = useExplicitVoice && !retriedWithDefaultVoice;
+      // Multi-stage fallback ladder on Android/desktop TTS errors:
+      // Stage 0 (selectedVoice) -> Stage 1 (OS untouched default: voice=null, lang='')
+      // -> Stage 2 (alternate English locale/voice if available).
+      const nextStage =
+        this.voiceFallbackStage === 0
+          ? 1
+          : this.voiceFallbackStage === 1 && this.alternateVoice
+            ? 2
+            : null;
+      const willRetryWithFallback = nextStage !== null && !retriedWithDefaultVoice;
       const diag = this.getSpeechDiagnostics();
       this.onSpeechError?.({
         error: this.lastSpeechError,
         cueType,
-        voiceName: useExplicitVoice ? (this.selectedVoice?.name ?? null) : null,
-        voiceLocal: useExplicitVoice ? (this.selectedVoice?.localService ?? null) : null,
+        voiceName: activeVoice?.name ?? null,
+        voiceLocal: activeVoice?.localService ?? null,
         voiceCount: diag.voiceCount,
-        retriedWithDefault: willRetryWithDefault,
+        retriedWithDefault: willRetryWithFallback,
         speaking: diag.speaking,
         pending: diag.pending,
         paused: diag.paused,
       });
-      // If an explicitly selected voice failed on Android/desktop Chrome (e.g. voice-unavailable,
-      // synthesis-failed, network), fall back to the OS default voice and retry once.
-      if (willRetryWithDefault) {
-        this.avoidExplicitVoice = true;
+      if (willRetryWithFallback && nextStage !== null) {
+        this.voiceFallbackStage = nextStage;
+        this.avoidExplicitVoice = nextStage === 1;
         this.speakInternal(trimmed, { ...options, cancelPending: false }, true);
       }
     };

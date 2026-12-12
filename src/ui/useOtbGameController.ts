@@ -3153,7 +3153,8 @@ export function useOtbGameController(): OtbGameController {
         const evalRes = evaluateStartBoardSetup(
           resp.fenPlacement,
           expectedFen,
-          isPreGame ? null : (latestSnap.pendingOpponent?.move ?? null)
+          isPreGame ? null : (latestSnap.pendingOpponent?.move ?? null),
+          { allowAlreadyMoved: !isPreGame }
         );
 
         if (evalRes.status === 'ok') {

@@ -307,7 +307,9 @@ export function SettingsModal({
                         : controller.ttsTestStatus === 'started'
                           ? `Voice OK · ${controller.ttsDiagnostics.selectedVoiceName ?? 'System default'} (${controller.ttsDiagnostics.voiceCount} voices)`
                           : controller.ttsTestStatus === 'error' && controller.ttsDiagnostics.lastError
-                            ? `TTS error: ${controller.ttsDiagnostics.lastError} (${controller.ttsDiagnostics.voiceCount} voices)`
+                            ? controller.ttsDiagnostics.lastError === 'synthesis-failed'
+                              ? `TTS error: synthesis-failed (${controller.ttsDiagnostics.voiceCount} voices) — open Android Settings → Text-to-speech output and tap Play, or restart Chrome.`
+                              : `TTS error: ${controller.ttsDiagnostics.lastError} (${controller.ttsDiagnostics.voiceCount} voices)`
                             : controller.ttsTestStatus === 'silent_timeout'
                               ? `No speech callback (${controller.ttsDiagnostics.voiceCount} voices) — check device Text-to-Speech settings.`
                               : `Last TTS error: ${controller.ttsDiagnostics.lastError} (${controller.ttsDiagnostics.voiceCount} voices)`}

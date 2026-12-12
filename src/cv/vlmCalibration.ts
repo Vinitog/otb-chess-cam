@@ -2082,8 +2082,10 @@ export interface StartBoardSetupEvaluation {
 export function evaluateStartBoardSetup(
   observedPlacement: string | null | undefined,
   expectedFen: string,
-  pendingOpponentMove?: MoveDetail | null
+  pendingOpponentMove?: MoveDetail | null,
+  options?: { allowAlreadyMoved?: boolean }
 ): StartBoardSetupEvaluation {
+  const allowAlreadyMoved = options?.allowAlreadyMoved ?? true;
   if (!observedPlacement || !isValidFenPlacement(observedPlacement)) {
     return {
       status: 'unreadable',
@@ -2109,35 +2111,40 @@ export function evaluateStartBoardSetup(
     };
   }
 
-  // If playing Black and user already placed White's opening move (or opening + reply), setup is valid
-  if (pendingOpponentMove) {
-    const oppCmp = compareVlmPlacementWithGame(
-      observedPlacement,
-      expectedFen,
-      pendingOpponentMove
-    );
-    if (
-      oppCmp.kind === 'matched_opponent_move' ||
-      oppCmp.kind === 'matched_opponent_and_player_move'
-    ) {
+  // Only accept an already-played opening move AFTER the game has started (`allowAlreadyMoved: true`).
+  // During pre-game verification (IDLE), a board with d2-d4 or e2-e4 already played is a setup mismatch
+  // and must block game/clock launch until reset to the starting position.
+  if (allowAlreadyMoved) {
+    // If playing Black and user already placed White's opening move (or opening + reply), setup is valid
+    if (pendingOpponentMove) {
+      const oppCmp = compareVlmPlacementWithGame(
+        observedPlacement,
+        expectedFen,
+        pendingOpponentMove
+      );
+      if (
+        oppCmp.kind === 'matched_opponent_move' ||
+        oppCmp.kind === 'matched_opponent_and_player_move'
+      ) {
+        return {
+          status: 'ok',
+          hint: null,
+          discrepancies: [],
+          alreadyMoved: true,
+          matchKind: oppCmp.kind,
+          matchedMove: oppCmp.matchedLegalMove,
+        };
+      }
+    } else if (baseCmp.kind === 'matched_legal_move') {
       return {
         status: 'ok',
         hint: null,
         discrepancies: [],
         alreadyMoved: true,
-        matchKind: oppCmp.kind,
-        matchedMove: oppCmp.matchedLegalMove,
+        matchKind: 'matched_legal_move',
+        matchedMove: baseCmp.matchedLegalMove,
       };
     }
-  } else if (baseCmp.kind === 'matched_legal_move') {
-    return {
-      status: 'ok',
-      hint: null,
-      discrepancies: [],
-      alreadyMoved: true,
-      matchKind: 'matched_legal_move',
-      matchedMove: baseCmp.matchedLegalMove,
-    };
   }
 
   return {

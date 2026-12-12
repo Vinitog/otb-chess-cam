@@ -796,6 +796,16 @@ describe('VLM Calibration & Sync Client', () => {
     expect(resStray.hint).toMatch(/Move black pawn from d5 to d7/i);
     expect(resStray.hint).toMatch(/Move black pawn from e6 to e7/i);
 
+    // 2b. Pre-game regression: d2-d4 already on board before game starts MUST be rejected as mismatch
+    const d4Placement = 'rnbqkbnr/pppppppp/8/8/3P4/8/PPP1PPPP/RNBQKBNR';
+    const resPreGameD4 = evaluateStartBoardSetup(d4Placement, STARTING_FEN, null, {
+      allowAlreadyMoved: false,
+    });
+    expect(resPreGameD4.status).toBe('mismatch');
+    expect(resPreGameD4.alreadyMoved).toBe(false);
+    expect(resPreGameD4.discrepancies.length).toBeGreaterThanOrEqual(2);
+    expect(resPreGameD4.hint).toMatch(/d4.*d2|d2.*d4/i);
+
     // 3. Real session test: white pawn on c3 instead of c2 + white f1/g1 bishop & knight swapped
     const swappedAndPawn = 'rnbqkbnr/pppppppp/8/8/8/2P5/PP1PPPPP/RNBQKNBR';
     const resSwap = evaluateStartBoardSetup(swappedAndPawn, STARTING_FEN, null);
