@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  HelpCircle,
   Sliders,
   Volume2,
   VolumeX,
@@ -9,6 +10,11 @@ import { useOtbGameController } from './ui/useOtbGameController.ts';
 import { PlayView } from './ui/PlayView.tsx';
 import { CvLabView } from './ui/CvLabView.tsx';
 import { SettingsModal } from './ui/SettingsModal.tsx';
+import {
+  WelcomeModal,
+  hasSeenWelcomeIntro,
+  markWelcomeIntroSeen,
+} from './ui/WelcomeModal.tsx';
 import type { BoardTheme } from './ui/ChessBoard2D.tsx';
 import { BackNavigationController, type BackLayer } from './ui/backNavigation.ts';
 
@@ -29,9 +35,23 @@ function loadSavedBoardTheme(): BoardTheme {
 
 export function App() {
   const controller = useOtbGameController();
+  const [welcomeOpen, setWelcomeOpen] = useState<boolean>(() => !hasSeenWelcomeIntro());
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
   const [showCvLab, setShowCvLab] = useState<boolean>(false);
   const [boardTheme, setBoardThemeState] = useState<BoardTheme>(() => loadSavedBoardTheme());
+
+  const handleCloseWelcome = useCallback(() => {
+    markWelcomeIntroSeen();
+    setWelcomeOpen(false);
+  }, []);
+
+  const { audioUnlocked, unlockAudio } = controller;
+  const handleWelcomeUserDismiss = useCallback(() => {
+    markWelcomeIntroSeen();
+    if (!audioUnlocked) {
+      void unlockAudio();
+    }
+  }, [audioUnlocked, unlockAudio]);
 
   const handleSelectBoardTheme = useCallback((next: BoardTheme) => {
     setBoardThemeState(next);
@@ -47,8 +67,10 @@ export function App() {
   const playLayersRef = useRef<readonly BackLayer[]>([]);
   const showCvLabRef = useRef<boolean>(showCvLab);
   const settingsOpenRef = useRef<boolean>(settingsOpen);
+  const welcomeOpenRef = useRef<boolean>(welcomeOpen);
   showCvLabRef.current = showCvLab;
   settingsOpenRef.current = settingsOpen;
+  welcomeOpenRef.current = welcomeOpen;
 
   const syncAllBackLayers = useCallback(() => {
     const nav = backNavRef.current;
@@ -60,8 +82,11 @@ export function App() {
     if (settingsOpenRef.current) {
       layers.push({ id: 'settings', onBack: () => setSettingsOpen(false) });
     }
+    if (welcomeOpenRef.current) {
+      layers.push({ id: 'welcome', onBack: handleCloseWelcome });
+    }
     nav.syncLayers(layers);
-  }, []);
+  }, [handleCloseWelcome]);
 
   useEffect(() => {
     if (typeof window === 'undefined' || !window.history) return;
@@ -79,7 +104,7 @@ export function App() {
 
   useEffect(() => {
     syncAllBackLayers();
-  }, [showCvLab, settingsOpen, syncAllBackLayers]);
+  }, [showCvLab, settingsOpen, welcomeOpen, syncAllBackLayers]);
 
   const registerPlayBackLayers = useCallback(
     (layers: readonly BackLayer[]) => {
@@ -122,6 +147,16 @@ export function App() {
         </div>
 
         <div className="top-controls">
+          <button
+            type="button"
+            className="top-pill-btn top-pill-icon"
+            onClick={() => setWelcomeOpen(true)}
+            aria-label="How Overboard works"
+            title="How Overboard works"
+          >
+            <HelpCircle size={16} />
+          </button>
+
           <button
             type="button"
             className={`top-pill-btn ${controller.audioSettings.muted ? 'is-muted' : 'is-on'}`}
@@ -182,6 +217,14 @@ export function App() {
         boardTheme={boardTheme}
         onSelectBoardTheme={handleSelectBoardTheme}
         onOpenCvLab={() => setShowCvLab(true)}
+      />
+
+      {/* ==================== FIRST-OPEN WELCOME GUIDE ==================== */}
+      <WelcomeModal
+        open={welcomeOpen}
+        onClose={handleCloseWelcome}
+        onUserDismiss={handleWelcomeUserDismiss}
+        ctaLabel={isInGame || controller.isBoardCalibrated ? 'Got it' : "Got it — Let's Set Up"}
       />
     </div>
   );

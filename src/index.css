@@ -249,6 +249,10 @@ code {
   background: rgba(244, 63, 94, 0.12);
 }
 
+.top-pill-btn.top-pill-icon {
+  padding: 0.38rem;
+}
+
 .main-container {
   width: 100%;
   max-width: 1200px;
@@ -1941,6 +1945,13 @@ a.btn {
   color: var(--text-muted);
 }
 
+.camera-placeholder .camera-placeholder-hint {
+  font-size: 0.76rem;
+  color: var(--text-muted);
+  opacity: 0.9;
+  line-height: 1.4;
+}
+
 .camera-overlay-canvas {
   position: absolute;
   inset: 0;
@@ -2362,6 +2373,190 @@ a.btn {
   overflow-y: auto;
   padding-right: 0.15rem;
   min-height: 0;
+}
+
+/* ============================================================================
+ * First-Open Welcome Modal (Native <dialog> Top-Layer)
+ * ========================================================================== */
+
+dialog.welcome-dialog {
+  width: min(calc(100% - 1.5rem), 460px);
+  max-width: 460px;
+  max-height: min(90dvh, 660px);
+  margin: auto;
+  padding: 0;
+  color: var(--text-primary);
+  background: var(--bg-surface);
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  border-radius: 18px;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.78), inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  overflow: auto;
+}
+
+dialog.welcome-dialog[open] {
+  display: flex;
+  flex-direction: column;
+  animation: modal-sheet-pop 220ms var(--ease-spring) both;
+}
+
+dialog.welcome-dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog.welcome-dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background: rgba(2, 6, 23, 0.8);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  animation: modal-backdrop-in 180ms ease-out both;
+}
+
+.welcome-dialog-inner {
+  display: flex;
+  flex-direction: column;
+  gap: 0.9rem;
+  padding: 1.1rem 1.05rem calc(1.05rem + env(safe-area-inset-bottom, 0px));
+}
+
+.welcome-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+.welcome-title-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 0.18rem;
+  min-width: 0;
+}
+
+.welcome-title-copy h1 {
+  margin: 0;
+  font-size: 1.08rem;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--text-primary);
+}
+
+.welcome-title-copy p {
+  margin: 0;
+  font-size: 0.8rem;
+  line-height: 1.4;
+  color: var(--text-muted);
+}
+
+.welcome-steps {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+}
+
+.welcome-step-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.68rem;
+  padding: 0.7rem 0.75rem;
+  border-radius: var(--radius-md);
+  background: rgba(5, 7, 12, 0.55);
+  border: 1px solid var(--border-subtle);
+}
+
+.welcome-step-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+  flex-shrink: 0;
+  margin-top: 0.08rem;
+}
+
+.welcome-step-icon.is-cyan {
+  color: var(--cyan);
+  background: var(--cyan-soft);
+  border: 1px solid rgba(56, 189, 248, 0.34);
+}
+
+.welcome-step-icon.is-emerald {
+  color: var(--emerald);
+  background: var(--emerald-soft);
+  border: 1px solid rgba(16, 185, 129, 0.34);
+}
+
+.welcome-step-icon.is-indigo {
+  color: #a5b4fc;
+  background: var(--indigo-soft);
+  border: 1px solid rgba(99, 102, 241, 0.36);
+}
+
+.welcome-step-body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.18rem;
+  min-width: 0;
+  font-size: 0.81rem;
+  line-height: 1.42;
+  color: var(--text-secondary);
+}
+
+.welcome-step-body strong {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.welcome-callout {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.65rem;
+  padding: 0.72rem 0.78rem;
+  border-radius: var(--radius-md);
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.36);
+}
+
+.welcome-callout-icon {
+  color: var(--amber);
+  flex-shrink: 0;
+  margin-top: 0.14rem;
+}
+
+.welcome-callout-body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.16rem;
+  font-size: 0.8rem;
+  line-height: 1.42;
+  color: #fef3c7;
+}
+
+.welcome-callout-body strong {
+  color: #fde68a;
+  font-weight: 600;
+}
+
+.welcome-footer {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  margin-top: 0.1rem;
+}
+
+.welcome-footnote {
+  margin: 0;
+  text-align: center;
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+
+.welcome-footnote strong {
+  color: var(--text-secondary);
 }
 
 .voice-style-grid {
@@ -3235,6 +3430,8 @@ a.btn {
 
   .modal-backdrop,
   .modal-sheet,
+  dialog.welcome-dialog[open],
+  dialog.welcome-dialog::backdrop,
   .state-banner.banner-enter,
   .state-banner.banner-victory::after,
   .piece-gliding,

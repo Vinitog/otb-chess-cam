@@ -35,6 +35,11 @@ import { SimulatedCameraEngine } from '../../cv/simulatedEngine.ts';
 import { AudioFeedbackManager } from '../../audio/index.ts';
 import { LegalMoveTracker, STARTING_FEN, resolveUciMove } from '../../core/legalMoveTracker.ts';
 import type { BoardCorners, BoardObservation } from '../../types/index.ts';
+import {
+  WELCOME_INTRO_STORAGE_KEY,
+  hasSeenWelcomeIntro,
+  markWelcomeIntroSeen,
+} from '../WelcomeModal.tsx';
 
 describe('UI & Camera Utilities', () => {
   it('stops all existing MediaStreamTracks cleanly before lens switches (ChessCam#159 fix)', () => {
@@ -931,5 +936,42 @@ describe('UI & Camera Utilities', () => {
     unsub();
     await Promise.resolve();
     expect(onCanceled).not.toHaveBeenCalled();
+  });
+
+  it('persists first-open welcome intro state safely across storage implementations', () => {
+    const map = new Map<string, string>();
+    const fakeStorage = {
+      getItem: (key: string) => map.get(key) ?? null,
+      setItem: (key: string, val: string) => {
+        map.set(key, val);
+      },
+    };
+
+    expect(hasSeenWelcomeIntro(fakeStorage)).toBe(false);
+    markWelcomeIntroSeen(fakeStorage);
+    expect(map.get(WELCOME_INTRO_STORAGE_KEY)).toBe('1');
+    expect(hasSeenWelcomeIntro(fakeStorage)).toBe(true);
+
+    const throwingStorage = {
+      getItem: () => {
+        throw new Error('blocked');
+      },
+      setItem: () => {
+        throw new Error('quota');
+      },
+    };
+    expect(hasSeenWelcomeIntro(throwingStorage)).toBe(false);
+    expect(() => markWelcomeIntroSeen(throwingStorage)).not.toThrow();
+  });
+
+  it('defaults CameraAlignCard to manual camera start and keeps welcome guidance intact', () => {
+    const cameraSrc = readFileSync(resolve(process.cwd(), 'src/ui/CameraAlignCard.tsx'), 'utf8');
+    expect(cameraSrc).toContain('autoStartIfPermitted = false');
+
+    const welcomeSrc = readFileSync(resolve(process.cwd(), 'src/ui/WelcomeModal.tsx'), 'utf8');
+    expect(welcomeSrc).toContain('<dialog');
+    expect(welcomeSrc).toContain('showModal');
+    expect(welcomeSrc).toContain('confirmation chime');
+    expect(welcomeSrc).toContain('recalibrate');
   });
 });

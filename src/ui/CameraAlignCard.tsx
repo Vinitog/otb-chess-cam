@@ -53,7 +53,7 @@ export interface CameraAlignCardProps {
   pendingAutoStartLabel?: string | null;
   /** Optional cancel handler for a pending auto-start flow. */
   onCancelPendingAutoStart?: () => void;
-  /** Auto-start the camera on mount when camera permission is already granted. Default: true. */
+  /** Auto-start the camera on mount when camera permission is already granted. Default: false. */
   autoStartIfPermitted?: boolean;
 }
 
@@ -97,7 +97,7 @@ export function CameraAlignCard({
   onAutoLocked,
   pendingAutoStartLabel = null,
   onCancelPendingAutoStart,
-  autoStartIfPermitted = true,
+  autoStartIfPermitted = false,
 }: CameraAlignCardProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -755,6 +755,9 @@ export function CameraAlignCard({
   const handleStartCamera = () => {
     userStoppedCameraInSession = false;
     resetAutoScanTracking(true);
+    if (!controller.audioUnlocked) {
+      void controller.unlockAudio();
+    }
     void controller.startCamera();
   };
 
@@ -966,6 +969,9 @@ export function CameraAlignCard({
             >
               <Camera size={17} /> Turn On Camera
             </button>
+            <span className="camera-placeholder-hint">
+              Keep phone &amp; board still once locked — recalibrate if either moves.
+            </span>
           </div>
         )}
 
