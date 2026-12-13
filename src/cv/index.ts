@@ -155,13 +155,11 @@ import type { BoardVisionEngine, VisionEngineMode } from '../types/index.ts';
 import { ClassicalDiffEngine, type ClassicalDiffEngineOptions } from './classicalDiffEngine.ts';
 import { HybridVisionEngine, type HybridVisionEngineOptions } from './hybridVisionEngine.ts';
 import { NeuralWasmEngine, type NeuralWasmEngineOptions } from './neuralWasmEngine.ts';
-import { SimulatedCameraEngine, type SimulatedEngineOptions } from './simulatedEngine.ts';
 
 export type VisionEngineId =
   | 'hybrid-neural'
   | 'classical-diff'
-  | 'neural-wasm'
-  | 'simulated';
+  | 'neural-wasm';
 
 export interface VisionEngineDescriptor {
   id: VisionEngineId;
@@ -204,23 +202,12 @@ export const VISION_ENGINE_CATALOG: readonly VisionEngineDescriptor[] = [
     downloadLabel: '0 MB (Instant)',
     requiresCamera: true,
   },
-  {
-    id: 'simulated',
-    name: 'Simulated Camera (Dry-Run)',
-    shortName: 'Simulator',
-    description:
-      'Camera-less synthetic board engine for testing moves, mistakes, castling, and hand occlusion.',
-    mode: 'hybrid',
-    downloadLabel: '0 MB (Dry-Run)',
-    requiresCamera: false,
-  },
 ] as const;
 
 export interface CreateVisionEngineOptionsMap {
   'hybrid-neural'?: HybridVisionEngineOptions;
   'classical-diff'?: ClassicalDiffEngineOptions;
   'neural-wasm'?: NeuralWasmEngineOptions;
-  simulated?: SimulatedEngineOptions;
 }
 
 /**
@@ -237,7 +224,5 @@ export function createVisionEngine<K extends VisionEngineId>(
       return new ClassicalDiffEngine(options as ClassicalDiffEngineOptions | undefined);
     case 'neural-wasm':
       return new NeuralWasmEngine(options as NeuralWasmEngineOptions | undefined);
-    case 'simulated':
-      return new SimulatedCameraEngine(options as SimulatedEngineOptions | undefined);
   }
 }

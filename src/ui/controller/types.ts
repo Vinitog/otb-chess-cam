@@ -153,6 +153,7 @@ export interface OtbGameController {
   lichessAccount: LichessAccountInfo | null;
   lichessOngoingGames: LichessOngoingGame[];
   lichessChallenges: LichessChallengeInfo[];
+  lichessOutgoingChallenges: LichessChallengeInfo[];
   lichessRateLimitSec: number;
   lichessTokenInput: string;
   setLichessTokenInput: (val: string) => void;
@@ -161,6 +162,7 @@ export interface OtbGameController {
   lichessLogout: () => Promise<void>;
   lichessReconnectOngoing: (gameId?: string) => Promise<void>;
   lichessCancelSeek: () => void;
+  lichessCancelChallenge: (challengeId?: string) => Promise<void>;
   lichessAcceptChallenge: (challengeId: string) => Promise<void>;
   lichessDeclineChallenge: (challengeId: string) => Promise<void>;
 
@@ -258,15 +260,4 @@ export interface OtbGameController {
   dismissBoardSetupCheck: () => void;
   visionInvocationLog: VisionInvocationLogEntry[];
   clearVisionInvocationLog: () => void;
-
-  // Simulated Camera Dry-Run Dock controls
-  simPhysicalFen: string;
-  simHandPresent: boolean;
-  simInjectPlayerMove: (uci: string) => { ok: boolean; error?: string };
-  simPlaceOpponentCorrectly: () => void;
-  simPlaceOpponentWrongSquare: () => void;
-  simHalfCompleteCastling: () => void;
-  simToggleHand: (present: boolean) => void;
-  simUndoToReference: () => void;
-  simSyncPhysicalToLogical: () => void;
 }

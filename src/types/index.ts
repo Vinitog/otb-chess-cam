@@ -162,7 +162,7 @@ export type VisionEngineMode = 'probabilistic' | 'diff' | 'hybrid';
 
 /**
  * Pluggable Computer Vision engine interface.
- * Implementations: ClassicalDiffEngine, NeuralWasmEngine, HybridVisionEngine, SimulatedCameraEngine.
+ * Implementations: ClassicalDiffEngine, NeuralWasmEngine, HybridVisionEngine.
  */
 export interface BoardVisionEngine {
   readonly id: string;

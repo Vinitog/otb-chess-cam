@@ -1,4 +1,3 @@
-import { Chess } from 'chess.js';
 import type {
   PlatformEvent,
 } from '../../types/index.ts';
@@ -9,7 +8,6 @@ import {
   ClassicalDiffEngine,
   HybridVisionEngine,
   NeuralWasmEngine,
-  SimulatedCameraEngine,
 } from '../../cv/index.ts';
 import {
   resolveGameStartOrientationAndCorners,
@@ -61,11 +59,10 @@ export function handlePlatformEvent(ctx: ControllerCtx, scope: { maia: Maia3Plat
     setMaiaUsingFallback,
     setLichessOngoingGames,
     setLichessChallenges,
+    setLichessOutgoingChallenges,
     setCornersState,
     setBoardOrientation,
     setAiVisionLastResult,
-    setSimPhysicalFen,
-    setSimHandPresent,
     setBoardSetupCheck,
   } = ctx;
   const { executeSyncActions, syncSnapshot, speakSystemError } = ctx.ports;
@@ -131,80 +128,59 @@ export function handlePlatformEvent(ctx: ControllerCtx, scope: { maia: Maia3Plat
     }
 
     const eng = visionEngineRef.current;
-    if (eng instanceof SimulatedCameraEngine) {
-      // Initialize simulated board to current position of started game
-      const startFen =
-        event.initialFen && event.initialFen !== 'startpos' ? event.initialFen : STARTING_FEN;
-      const chess = new Chess(startFen);
-      for (const uci of event.moves) {
-        chess.move({
-          from: uci.slice(0, 2),
-          to: uci.slice(2, 4),
-          promotion: uci.length >= 5 ? (uci[4] as 'q' | 'r' | 'b' | 'n') : undefined,
-        });
-      }
-      eng.reset(chess.fen());
-      setSimPhysicalFen(chess.fen());
-      setSimHandPresent(false);
+    if (isBoardCalibratedRef.current) {
+      syncEngineOrientationAndCorners(eng, nextCorners, nextOrientation);
+    } else if (
+      eng instanceof HybridVisionEngine ||
+      eng instanceof ClassicalDiffEngine ||
+      eng instanceof NeuralWasmEngine
+    ) {
+      eng.setOrientation(nextOrientation);
+    }
+    setupMismatchFingerprintRef.current = null;
+    setupRecheckChangedSinceMsRef.current = null;
+    const isStandardStart =
+      event.moves.length === 0 &&
+      (!event.initialFen || event.initialFen === 'startpos' || event.initialFen === STARTING_FEN);
+    const alreadyVerifiedPreGame =
+      isStandardStart &&
+      Boolean(verifiedSetupFingerprintRef.current) &&
+      boardSetupCheckRef.current.status === 'ok';
+    if (alreadyVerifiedPreGame) {
       pendingStartSetupCheckGameIdRef.current = null;
-      setupMismatchFingerprintRef.current = null;
-      setupRecheckChangedSinceMsRef.current = null;
-      setBoardSetupCheck(DEFAULT_BOARD_SETUP_CHECK);
-    } else {
-      if (isBoardCalibratedRef.current) {
-        syncEngineOrientationAndCorners(eng, nextCorners, nextOrientation);
-      } else if (
-        eng instanceof HybridVisionEngine ||
-        eng instanceof ClassicalDiffEngine ||
-        eng instanceof NeuralWasmEngine
-      ) {
-        eng.setOrientation(nextOrientation);
-      }
-      setupMismatchFingerprintRef.current = null;
-      setupRecheckChangedSinceMsRef.current = null;
-      const isStandardStart =
-        event.moves.length === 0 &&
-        (!event.initialFen || event.initialFen === 'startpos' || event.initialFen === STARTING_FEN);
-      const alreadyVerifiedPreGame =
-        isStandardStart &&
-        Boolean(verifiedSetupFingerprintRef.current) &&
-        boardSetupCheckRef.current.status === 'ok';
-      if (alreadyVerifiedPreGame) {
-        pendingStartSetupCheckGameIdRef.current = null;
-        if (verifiedSetupFrameRef.current) {
-          if (eng && 'setReferenceFrame' in eng && typeof eng.setReferenceFrame === 'function') {
-            eng.setReferenceFrame(verifiedSetupFrameRef.current, STARTING_FEN);
-          }
-          referenceFrameImageDataRef.current = verifiedSetupFrameRef.current;
-          referenceFrameFenRef.current = STARTING_FEN;
-          captureRefNextFrameRef.current = false;
+      if (verifiedSetupFrameRef.current) {
+        if (eng && 'setReferenceFrame' in eng && typeof eng.setReferenceFrame === 'function') {
+          eng.setReferenceFrame(verifiedSetupFrameRef.current, STARTING_FEN);
         }
-        setBoardSetupCheck({
-          status: 'ok',
-          gameId: event.gameId,
-          hint: boardSetupCheckRef.current.hint ?? 'Board setup verified.',
-          discrepancies: [],
-          checkedAtMs: boardSetupCheckRef.current.checkedAtMs || Date.now(),
-          source: boardSetupCheckRef.current.source ?? 'cached_precheck',
-        });
-      } else if (
-        isBoardCalibratedRef.current &&
-        aiVisionSettingsRef.current.autoEscalateOnUncertain &&
-        !alreadyVerifiedPreGame
-      ) {
-        pendingStartSetupCheckGameIdRef.current = event.gameId;
-        setBoardSetupCheck({
-          status: 'checking',
-          gameId: event.gameId,
-          hint: null,
-          discrepancies: [],
-          checkedAtMs: 0,
-          source: null,
-        });
-      } else {
-        pendingStartSetupCheckGameIdRef.current = null;
-        setBoardSetupCheck(DEFAULT_BOARD_SETUP_CHECK);
+        referenceFrameImageDataRef.current = verifiedSetupFrameRef.current;
+        referenceFrameFenRef.current = STARTING_FEN;
+        captureRefNextFrameRef.current = false;
       }
+      setBoardSetupCheck({
+        status: 'ok',
+        gameId: event.gameId,
+        hint: boardSetupCheckRef.current.hint ?? 'Board setup verified.',
+        discrepancies: [],
+        checkedAtMs: boardSetupCheckRef.current.checkedAtMs || Date.now(),
+        source: boardSetupCheckRef.current.source ?? 'cached_precheck',
+      });
+    } else if (
+      isBoardCalibratedRef.current &&
+      aiVisionSettingsRef.current.autoEscalateOnUncertain &&
+      !alreadyVerifiedPreGame
+    ) {
+      pendingStartSetupCheckGameIdRef.current = event.gameId;
+      setBoardSetupCheck({
+        status: 'checking',
+        gameId: event.gameId,
+        hint: null,
+        discrepancies: [],
+        checkedAtMs: 0,
+        source: null,
+      });
+    } else {
+      pendingStartSetupCheckGameIdRef.current = null;
+      setBoardSetupCheck(DEFAULT_BOARD_SETUP_CHECK);
     }
   }
 
@@ -215,6 +191,7 @@ export function handlePlatformEvent(ctx: ControllerCtx, scope: { maia: Maia3Plat
   } else {
     setLichessOngoingGames(lichess.getOngoingGames());
     setLichessChallenges(lichess.getIncomingChallenges());
+    setLichessOutgoingChallenges(lichess.getOutgoingChallenges());
   }
 
   const actions = sm.onPlatformEvent(event, Date.now());

@@ -2,10 +2,10 @@
  * Pure spoken-English chess move and cue formatter for hands-free TTS callouts.
  *
  * Supports two verbosity presets:
- * - `guided` (default): Explicit origin + destination for effortless physical piece placement
+ * - `concise` (default): Standard spoken SAN (e.g. "Knight f 6", "Bishop takes f 7, check", "e 4").
+ * - `guided`: Explicit origin + destination for effortless physical piece placement
  *   (e.g. "Knight g 8 to f 6", "Bishop c 4 takes f 7, check", "White castles kingside",
  *   "Pawn e 7 to e 8, promotes to Queen", "e 5 takes d 6, en passant").
- * - `concise`: Standard spoken SAN (e.g. "Knight f 6", "Bishop takes f 7, check", "e 4").
  *
  * Separates algebraic file letters and rank digits ("g 8" instead of "g8") so mobile TTS
  * engines (iOS Safari, Android Chrome) pronounce squares clearly instead of slurring them.
@@ -259,7 +259,7 @@ function formatNormalizedMove(
  */
 export function formatMoveAnnouncement(
   move: MoveDetail,
-  verbosity: AnnouncementVerbosity = 'guided'
+  verbosity: AnnouncementVerbosity = 'concise'
 ): string {
   return formatNormalizedMove(normalizeMoveDetail(move), verbosity);
 }
@@ -317,13 +317,13 @@ function formatCheckSquaresHint(squares: readonly SquareName[]): string {
 
 /**
  * Format any `AudioCue` emitted by `GameSyncStateMachine` into natural spoken English
- * honoring the configured verbosity preset (`guided` default vs `concise`).
+ * honoring the configured verbosity preset (`concise` default vs `guided`).
  */
 export function formatCueAnnouncement(
   cue: AudioCue,
   options: FormatCueOptions = {}
 ): string {
-  const verbosity: AnnouncementVerbosity = options.verbosity ?? 'guided';
+  const verbosity: AnnouncementVerbosity = options.verbosity ?? 'concise';
   const move = options.moveDetail
     ? normalizeMoveDetail(options.moveDetail)
     : inferMoveFromCue(cue);

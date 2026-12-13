@@ -1113,12 +1113,11 @@ describe('SimulatedCameraEngine', () => {
 });
 
 describe('Vision engine factory & HybridVisionEngine', () => {
-  it('factory instantiates all 4 engines cleanly with hybrid-neural as default catalog entry', () => {
+  it('factory instantiates all 3 camera engines cleanly with hybrid-neural as default catalog entry', () => {
     expect(VISION_ENGINE_CATALOG[0].id).toBe('hybrid-neural');
     expect(createVisionEngine('hybrid-neural').id).toBe('hybrid-neural');
     expect(createVisionEngine('classical-diff').id).toBe('classical-diff');
     expect(createVisionEngine('neural-wasm').id).toBe('neural-wasm');
-    expect(createVisionEngine('simulated').id).toBe('simulated');
   });
 
   it('HybridVisionEngine runs Classical Diff immediately, fuses MobileNetV4 once loaded, and degrades cleanly on neural init failure', async () => {

@@ -66,7 +66,7 @@ export interface AudioFeedbackSettings {
   chimesEnabled: boolean;
   /** Enable spoken Web Speech API callouts. Default: true. */
   speechEnabled: boolean;
-  /** Move announcement verbosity preset ('guided' default vs 'concise'). */
+  /** Move announcement verbosity preset ('concise' default vs 'guided'). */
   verbosity: AnnouncementVerbosity;
   /** Speech synthesis playback rate, clamped to [0.8, 1.4]. Default: 1.05. */
   speechRate: number;
@@ -150,7 +150,7 @@ export const DEFAULT_AUDIO_SETTINGS: AudioFeedbackSettings = {
   muted: false,
   chimesEnabled: true,
   speechEnabled: true,
-  verbosity: 'guided',
+  verbosity: 'concise',
   speechRate: 1.05,
   volume: 0.9,
 };

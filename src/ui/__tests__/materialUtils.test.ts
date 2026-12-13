@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { computeGlideOffsets } from '../ChessBoard2D.tsx';
 import {
+  computeMaterialDifference,
   computeMaterialState,
   findCheckedKingSquare,
   formatGameStatus,
+  formatMoveNumberPrefix,
 } from '../materialUtils.ts';
 
 const START_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
@@ -200,5 +202,75 @@ describe('formatGameStatus', () => {
     expect(formatGameStatus(undefined)).toBe('Finished');
     expect(formatGameStatus(null)).toBe('Finished');
     expect(formatGameStatus('unknownFinish')).toBe('Finished');
+  });
+});
+
+describe('computeMaterialDifference', () => {
+  it('cancels equal piece counts and returns empty lists at start position', () => {
+    expect(computeMaterialDifference(START_FEN)).toEqual({
+      whitePieces: [],
+      blackPieces: [],
+      whiteAdvantage: 0,
+    });
+  });
+
+  it('shows net piece difference for both colors like Chess.com (e.g. White N+P vs Black B)', () => {
+    // White has Q, 2R, 1B, 2N, 8P; Black has Q, 2R, 2B, 1N, 7P
+    // Same-type cancellation: White has +1 N, +1 P; Black has +1 B -> net whiteAdvantage = +1
+    const balancedFen = 'rnbqkb1r/ppppppp1/8/8/8/8/PPPPPPPP/RN1QKBNR w KQkq - 0 1';
+    expect(computeMaterialDifference(balancedFen)).toEqual({
+      whitePieces: ['n', 'p'],
+      blackPieces: ['b'],
+      whiteAdvantage: 1,
+    });
+    // Also verify when White has extra queen as well (Black missing d8 queen and g8 knight)
+    const queenPlusFen = 'rnb1kb1r/ppppppp1/8/8/8/8/PPPPPPPP/RN1QKBNR w KQkq - 0 1';
+    expect(computeMaterialDifference(queenPlusFen).whitePieces).toEqual(['q', 'n', 'p']);
+    expect(computeMaterialDifference(queenPlusFen).blackPieces).toEqual(['b']);
+    expect(computeMaterialDifference(queenPlusFen).whiteAdvantage).toBe(10);
+  });
+
+  it('handles promotions and invalid FENs cleanly', () => {
+    // White promoted pawn -> 2Q, 7P; Black has 1Q, 8P -> White +Q, Black +P, +8
+    const promoFen = 'rnbqkbnr/pppppppp/8/8/8/3Q4/PPPPPPP1/RNBQKBNR b KQkq - 0 20';
+    expect(computeMaterialDifference(promoFen)).toEqual({
+      whitePieces: ['q'],
+      blackPieces: ['p'],
+      whiteAdvantage: 8,
+    });
+    expect(computeMaterialDifference('invalid')).toEqual({
+      whitePieces: [],
+      blackPieces: [],
+      whiteAdvantage: 0,
+    });
+  });
+});
+
+describe('formatMoveNumberPrefix', () => {
+  it('formats White and Black move numbers from fenBefore fullmove field', () => {
+    expect(
+      formatMoveNumberPrefix({
+        color: 'w',
+        fenBefore: 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1',
+      })
+    ).toBe('1.');
+    expect(
+      formatMoveNumberPrefix({
+        color: 'b',
+        fenBefore: 'r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 1 2',
+      })
+    ).toBe('2...');
+    expect(
+      formatMoveNumberPrefix({
+        color: 'w',
+        fenBefore: 'r1bqkb1r/pppp1ppp/2n2n2/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3',
+      })
+    ).toBe('3.');
+  });
+
+  it('falls back to ply index when fenBefore is absent or malformed', () => {
+    expect(formatMoveNumberPrefix({ color: 'w' }, 0)).toBe('1.');
+    expect(formatMoveNumberPrefix({ color: 'b' }, 1)).toBe('1...');
+    expect(formatMoveNumberPrefix({ color: 'b', fenBefore: 'bad' }, 3)).toBe('2...');
   });
 });

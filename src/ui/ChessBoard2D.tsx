@@ -9,7 +9,7 @@ import {
 import { fenToBoardClasses, indexToSquare, squareToIndex } from '../core/legalMoveTracker.ts';
 import { findCheckedKingSquare } from './materialUtils.ts';
 
-export type BoardTheme = 'green' | 'walnut' | 'slate';
+export type BoardTheme = 'green' | 'walnut' | 'slate' | 'brass';
 
 export interface BoardArrow {
   from: SquareName;
@@ -17,12 +17,17 @@ export interface BoardArrow {
   color: 'amber' | 'cyan' | 'emerald' | 'rose';
 }
 
+export interface BoardGhostMove {
+  to: SquareName;
+  pieceId: PieceClassId;
+}
+
 export interface ChessBoard2DProps {
   fen: string;
   orientation: BoardOrientation;
   /** Visual color palette for the 2D board squares. Defaults to 'green'. */
   boardTheme?: BoardTheme;
-  /** Enables tap-to-move (used in TIME_SCRAMBLE or Simulated dry-run mode). */
+  /** Enables tap-to-move (used in Continue on Device / TIME_SCRAMBLE mode). */
   interactive?: boolean;
   /** Legal moves available for tap-to-move highlighting & validation. */
   legalMoves?: readonly MoveDetail[];
@@ -30,12 +35,16 @@ export interface ChessBoard2DProps {
   onMoveUci?: (uci: string) => void;
   /** Optional primary arrow (e.g. pending opponent move g8 -> f6). */
   arrow?: BoardArrow | null;
+  /** Optional bobbing ghost piece preview at the opponent's destination square. */
+  ghostMove?: BoardGhostMove | null;
   /** Optional last move squares to highlight subtly. */
   lastMove?: { from: SquareName; to: SquareName } | null;
   /** Optional pending outgoing move squares to highlight in cyan/amber. */
   pendingMove?: { from: SquareName; to: SquareName } | null;
   /** Optional mismatch squares highlighted in pulsing rose/red. */
   mismatchSquares?: readonly SquareName[];
+  /** When true and mismatchSquares is non-empty, dims non-mismatch squares for instant recovery focus. */
+  spotlightMismatch?: boolean;
   /** Optional 64-element heatmap (a8..h1) overlay. */
   heatmap?: { values: number[]; mode: 'confidence' | 'diff' } | null;
   /** Optional subtle caption shown if interactive mode is active. */
@@ -329,9 +338,11 @@ export function ChessBoard2D({
   legalMoves = [],
   onMoveUci,
   arrow,
+  ghostMove,
   lastMove,
   pendingMove,
   mismatchSquares = [],
+  spotlightMismatch = false,
   heatmap,
   interactionHint,
 }: ChessBoard2DProps) {
@@ -457,21 +468,33 @@ export function ChessBoard2D({
       const len = Math.hypot(dx, dy);
       if (len < 0.1) return null;
 
-      const ux = dx / len;
-      const uy = dy / len;
+      // Subtle quadratic arc curvature so trajectories feel fluid and never obscure intermediate squares
+      const arcSign = dx >= 0 ? -1 : 1;
+      const curveOffset = Math.min(8.5, Math.max(2.6, len * 0.16)) * arcSign;
+      const mx = (from.x + to.x) / 2;
+      const my = (from.y + to.y) / 2;
+      const nx = -dy / len;
+      const ny = dx / len;
+      const cx = mx + nx * curveOffset;
+      const cy = my + ny * curveOffset;
+
+      // Tangent at the endpoint of quadratic Bézier Q(from, ctrl, to) points along (to - ctrl)
+      const tdx = to.x - cx;
+      const tdy = to.y - cy;
+      const tLen = Math.hypot(tdx, tdy) || 1;
+      const ux = tdx / tLen;
+      const uy = tdy / tLen;
       const px = -uy;
       const py = ux;
 
-      // Render a crisp separate triangle arrowhead so it fades in as the shaft reaches it
       const headLength = 5.4;
-      const headHalfWidth = 3.1;
-      const tipX = to.x + ux * 1.2;
-      const tipY = to.y + uy * 1.2;
+      const headHalfWidth = 3.2;
+      const tipX = to.x + ux * 1.1;
+      const tipY = to.y + uy * 1.1;
       const baseX = tipX - ux * headLength;
       const baseY = tipY - uy * headLength;
-      // Overlap shaft slightly into head base to avoid any hairline gap
-      const endX = baseX + ux * 0.65;
-      const endY = baseY + uy * 0.65;
+      const endX = baseX + ux * 0.7;
+      const endY = baseY + uy * 0.7;
 
       const leftX = baseX + px * headHalfWidth;
       const leftY = baseY + py * headHalfWidth;
@@ -479,10 +502,9 @@ export function ChessBoard2D({
       const rightY = baseY - py * headHalfWidth;
 
       return {
-        x1: from.x,
-        y1: from.y,
-        x2: endX,
-        y2: endY,
+        fromX: from.x,
+        fromY: from.y,
+        pathD: `M ${from.x.toFixed(2)} ${from.y.toFixed(2)} Q ${cx.toFixed(2)} ${cy.toFixed(2)} ${endX.toFixed(2)} ${endY.toFixed(2)}`,
         headPoints: `${tipX.toFixed(2)},${tipY.toFixed(2)} ${leftX.toFixed(2)},${leftY.toFixed(2)} ${rightX.toFixed(2)},${rightY.toFixed(2)}`,
         color: ARROW_COLOR_MAP[arrow.color],
       };
@@ -491,12 +513,15 @@ export function ChessBoard2D({
     }
   }, [arrow, orientation]);
 
+  const spotlightActive = spotlightMismatch && mismatchSet.size > 0;
   const themeClass = `board-theme-${boardTheme}`;
 
   return (
     <div className={`chessboard-shell ${themeClass}`}>
       <div
-        className={`chessboard-grid ${themeClass} ${interactive ? 'is-interactive' : ''}`}
+        className={`chessboard-grid ${themeClass} ${interactive ? 'is-interactive' : ''} ${
+          spotlightActive ? 'is-spotlight' : ''
+        }`}
         role="group"
         aria-label="Chessboard"
       >
@@ -508,6 +533,9 @@ export function ChessBoard2D({
           const isPending =
             pendingMove && (pendingMove.from === square || pendingMove.to === square);
           const isMismatch = mismatchSet.has(square);
+          const isSpotlightDimmed =
+            spotlightActive && !isMismatch && !(arrow && (arrow.from === square || arrow.to === square));
+          const isGhostTarget = Boolean(ghostMove && ghostMove.to === square);
           const isMovable = interactive && movableFromSet.has(square);
           const isInCheck = checkedKingSquare === square;
           const glide = glideState.glides[square];
@@ -544,6 +572,8 @@ export function ChessBoard2D({
                 isPending ? 'sq-pending' : '',
                 isSelected ? 'sq-selected' : '',
                 isMismatch ? 'sq-mismatch' : '',
+                isSpotlightDimmed ? 'sq-spotlight-dim' : '',
+                isGhostTarget ? 'sq-ghost-target' : '',
                 isMovable ? 'sq-movable' : '',
                 isInCheck ? 'sq-in-check' : '',
                 glide ? 'sq-gliding' : '',
@@ -578,6 +608,12 @@ export function ChessBoard2D({
                 </span>
               )}
 
+              {isGhostTarget && ghostMove && (
+                <span className="board-ghost-piece" aria-hidden="true">
+                  <PieceSvg pieceId={ghostMove.pieceId} />
+                </span>
+              )}
+
               {isTarget && (
                 <span
                   className={
@@ -599,23 +635,29 @@ export function ChessBoard2D({
             preserveAspectRatio="none"
             aria-hidden="true"
           >
-            <line
+            <circle
+              className="chessboard-arrow-origin"
+              cx={arrowGeom.fromX}
+              cy={arrowGeom.fromY}
+              r="2.4"
+              fill={arrowGeom.color}
+              fillOpacity="0.82"
+            />
+            <path
               className="chessboard-arrow-line"
               pathLength={100}
-              x1={arrowGeom.x1}
-              y1={arrowGeom.y1}
-              x2={arrowGeom.x2}
-              y2={arrowGeom.y2}
+              d={arrowGeom.pathD}
+              fill="none"
               stroke={arrowGeom.color}
-              strokeWidth="2.35"
+              strokeWidth="2.45"
               strokeLinecap="round"
-              strokeOpacity="0.88"
+              strokeOpacity="0.9"
             />
             <polygon
               className="chessboard-arrow-head"
               points={arrowGeom.headPoints}
               fill={arrowGeom.color}
-              fillOpacity="0.92"
+              fillOpacity="0.94"
             />
           </svg>
         )}

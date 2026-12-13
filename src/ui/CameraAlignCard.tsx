@@ -201,7 +201,6 @@ export function CameraAlignCard({
     }
   }, []);
 
-  const isSimulated = controller.engineId === 'simulated';
   const showCollapsedReadyBar =
     !alwaysExpanded &&
     collapsed &&
@@ -229,7 +228,6 @@ export function CameraAlignCard({
   useEffect(() => {
     if (
       !autoStartIfPermitted ||
-      isSimulated ||
       controller.cameraActive ||
       userStoppedCameraInSession ||
       autoStartAttemptedRef.current
@@ -252,7 +250,7 @@ export function CameraAlignCard({
     return () => {
       cancelled = true;
     };
-  }, [autoStartIfPermitted, isSimulated, controller.cameraActive]);
+  }, [autoStartIfPermitted, controller.cameraActive]);
 
   // Attach controller's live MediaStream to the visible <video> element & track intrinsic video dimensions
   useEffect(() => {
@@ -365,7 +363,7 @@ export function CameraAlignCard({
 
   // Automatic unobtrusive lighting diagnostics: run once ~1.5s after camera starts, then every 6s while expanded
   useEffect(() => {
-    if (!controller.cameraActive || showCollapsedReadyBar || isSimulated) return;
+    if (!controller.cameraActive || showCollapsedReadyBar) return;
 
     const initialTimer = window.setTimeout(() => {
       controllerRef.current.runLightingDiagnostics();
@@ -379,14 +377,13 @@ export function CameraAlignCard({
       window.clearTimeout(initialTimer);
       window.clearInterval(interval);
     };
-  }, [controller.cameraActive, showCollapsedReadyBar, isSimulated]);
+  }, [controller.cameraActive, showCollapsedReadyBar]);
 
   // Automatic stillness-triggered board scan when uncalibrated & camera active
   // (keeps polling even while autoScanPaused so repositioning the camera automatically re-arms)
   useEffect(() => {
     const canAutoScan =
       !showCollapsedReadyBar &&
-      !isSimulated &&
       controller.cameraActive &&
       !controller.isBoardCalibrated &&
       !manualAdjust &&
@@ -507,7 +504,6 @@ export function CameraAlignCard({
     controller.aiVisionBusy,
     controller.cameraActive,
     controller.isBoardCalibrated,
-    isSimulated,
     lockStage,
     manualAdjust,
     showCollapsedReadyBar,
@@ -698,38 +694,30 @@ export function CameraAlignCard({
     controller.setCorners(next);
   };
 
-  // Simulator mode slim bar
-  if (isSimulated && !alwaysExpanded) {
-    return (
-      <div className="flow-ready-bar is-sim">
-        <div className="flow-ready-left">
-          <Sparkles size={16} className="text-cyan" />
-          <div>
-            <strong>Simulator Mode</strong>
-            <span className="muted-sm">Testing without a physical camera</span>
-          </div>
-        </div>
-        <button
-          type="button"
-          className="btn btn-secondary btn-sm"
-          onClick={() => void controller.selectVisionEngine('hybrid-neural')}
-        >
-          Use Camera
-        </button>
-      </div>
-    );
-  }
-
-  // Collapsed green "Board Locked" bar once Step 1 is done
+  // Collapsed green "Board Locked" ready bar once Step 1 is done
   if (showCollapsedReadyBar) {
     return (
       <div className="flow-ready-bar is-ready">
         <div className="flow-ready-left">
-          <CheckCircle2 size={18} className="text-emerald" />
+          <div className="ready-board-badge" aria-hidden="true">
+            <span className="ready-board-mini-grid">
+              {Array.from({ length: 16 }).map((_, idx) => (
+                <span
+                  key={idx}
+                  className={
+                    (Math.floor(idx / 4) + (idx % 4)) % 2 === 0
+                      ? 'mini-sq-light'
+                      : 'mini-sq-dark'
+                  }
+                />
+              ))}
+            </span>
+            <span className="ready-board-dot" />
+          </div>
           <div>
             <strong>Board Locked</strong>
             <span className="muted-sm">
-              {controller.boardOrientation === 'white' ? 'White' : 'Black'} at bottom
+              {controller.boardOrientation === 'white' ? 'White' : 'Black'} facing you
             </span>
           </div>
         </div>
@@ -739,7 +727,7 @@ export function CameraAlignCard({
             className="btn btn-ghost btn-sm"
             onClick={() => setCollapsed(false)}
           >
-            Preview / Adjust
+            Adjust
           </button>
         </div>
       </div>
@@ -978,15 +966,6 @@ export function CameraAlignCard({
             >
               <Camera size={17} /> Turn On Camera
             </button>
-            {!alwaysExpanded && (
-              <button
-                type="button"
-                className="text-link-btn"
-                onClick={() => void controller.selectVisionEngine('simulated')}
-              >
-                No board handy? Try Simulator instead
-              </button>
-            )}
           </div>
         )}
 
@@ -1092,6 +1071,19 @@ export function CameraAlignCard({
           </div>
         )}
 
+        {/* 1-tap side compass pill in top-right corner when camera is active */}
+        {controller.cameraActive && !manualAdjust && !isLocking && (
+          <button
+            type="button"
+            className="camera-compass-pill"
+            onClick={controller.flipBoardOrientation}
+            title="Switch which side of the board is nearest to you"
+          >
+            <RotateCw size={12} />{' '}
+            {controller.boardOrientation === 'white' ? 'White Near' : 'Black Near'}
+          </button>
+        )}
+
         {/* Draggable corner handles ONLY shown when user taps "Adjust" */}
         {controller.cameraActive &&
           manualAdjust &&
@@ -1174,7 +1166,7 @@ export function CameraAlignCard({
                   }}
                 >
                   <SwitchCamera size={14} />{' '}
-                  {controller.cameraFacingMode === 'environment' ? 'Rear Lens' : 'Front Lens'}
+                  {controller.cameraFacingMode === 'environment' ? 'Rear Camera' : 'Front Camera'}
                 </button>
                 <button
                   type="button"

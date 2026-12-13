@@ -18,7 +18,7 @@ function loadSavedBoardTheme(): BoardTheme {
   if (typeof window === 'undefined') return 'green';
   try {
     const raw = window.localStorage?.getItem(BOARD_THEME_STORAGE_KEY);
-    if (raw === 'green' || raw === 'walnut' || raw === 'slate') {
+    if (raw === 'green' || raw === 'walnut' || raw === 'slate' || raw === 'brass') {
       return raw;
     }
   } catch {
@@ -101,13 +101,11 @@ export function App() {
     ? controller.snapshot.opponentName
       ? `vs ${controller.snapshot.opponentName}`
       : 'Live Match'
-    : controller.engineId === 'simulated'
-      ? 'Simulator Mode'
-      : controller.isBoardCalibrated
-        ? 'Board Locked'
-        : controller.cameraActive
-          ? 'Camera Ready'
-          : 'Over-the-Board Chess';
+    : controller.isBoardCalibrated
+      ? 'Board Locked'
+      : controller.cameraActive
+        ? 'Camera Ready'
+        : 'Over-the-Board Chess';
 
   return (
     <div className={`app-shell app-shell-clean theme-${boardTheme}`}>

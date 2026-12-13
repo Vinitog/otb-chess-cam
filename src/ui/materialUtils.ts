@@ -35,24 +35,28 @@ const PIECE_VALUES: Readonly<Record<CapturedPieceType, number>> = {
 
 export const LICHESS_PASTE_URL = 'https://lichess.org/paste';
 
-/**
- * Computes captured pieces for both sides and standard material advantage from a FEN string.
- * Handles promotions safely by clamping missing counts per piece type to >= 0 while
- * calculating material balance from the actual pieces remaining on the board.
- */
-export function computeMaterialState(fen: string): MaterialState {
-  const empty: MaterialState = {
-    capturedByWhite: [],
-    capturedByBlack: [],
-    whiteAdvantage: 0,
-  };
+export interface MaterialDifference {
+  /** Extra pieces White has compared to Black (same-type pieces cancel out), ordered Q, R, B, N, P. */
+  whitePieces: CapturedPieceType[];
+  /** Extra pieces Black has compared to White (same-type pieces cancel out), ordered Q, R, B, N, P. */
+  blackPieces: CapturedPieceType[];
+  /**
+   * Standard material balance from White's perspective (Q=9, R=5, B=3, N=3, P=1).
+   * Positive when White is ahead, negative when Black is ahead, 0 when equal.
+   */
+  whiteAdvantage: number;
+}
 
-  if (typeof fen !== 'string') return empty;
+function countBoardPieces(fen: string): {
+  whiteCounts: Record<CapturedPieceType, number>;
+  blackCounts: Record<CapturedPieceType, number>;
+} | null {
+  if (typeof fen !== 'string') return null;
   const placement = fen.trim().split(/\s+/)[0];
-  if (!placement) return empty;
+  if (!placement) return null;
 
   const ranks = placement.split('/');
-  if (ranks.length !== 8) return empty;
+  if (ranks.length !== 8) return null;
 
   const whiteCounts: Record<CapturedPieceType, number> = { q: 0, r: 0, b: 0, n: 0, p: 0 };
   const blackCounts: Record<CapturedPieceType, number> = { q: 0, r: 0, b: 0, n: 0, p: 0 };
@@ -101,11 +105,30 @@ export function computeMaterialState(fen: string): MaterialState {
         case 'k':
           break;
         default:
-          return empty;
+          return null;
       }
     }
-    if (files !== 8) return empty;
+    if (files !== 8) return null;
   }
+
+  return { whiteCounts, blackCounts };
+}
+
+/**
+ * Computes captured pieces for both sides and standard material advantage from a FEN string.
+ * Handles promotions safely by clamping missing counts per piece type to >= 0 while
+ * calculating material balance from the actual pieces remaining on the board.
+ */
+export function computeMaterialState(fen: string): MaterialState {
+  const empty: MaterialState = {
+    capturedByWhite: [],
+    capturedByBlack: [],
+    whiteAdvantage: 0,
+  };
+
+  const counts = countBoardPieces(fen);
+  if (!counts) return empty;
+  const { whiteCounts, blackCounts } = counts;
 
   const capturedByWhite: CapturedPieceType[] = [];
   const capturedByBlack: CapturedPieceType[] = [];
@@ -132,6 +155,67 @@ export function computeMaterialState(fen: string): MaterialState {
     capturedByBlack,
     whiteAdvantage: whiteMaterial - blackMaterial,
   };
+}
+
+/**
+ * Computes Chess.com-style net piece difference for both colors from a FEN string.
+ * Equal counts of the same piece type cancel out: if White has 2 knights and Black has 1,
+ * White shows 1 knight; if Black also has 2 bishops vs White's 1, Black shows 1 bishop.
+ */
+export function computeMaterialDifference(fen: string): MaterialDifference {
+  const empty: MaterialDifference = {
+    whitePieces: [],
+    blackPieces: [],
+    whiteAdvantage: 0,
+  };
+
+  const counts = countBoardPieces(fen);
+  if (!counts) return empty;
+  const { whiteCounts, blackCounts } = counts;
+
+  const whitePieces: CapturedPieceType[] = [];
+  const blackPieces: CapturedPieceType[] = [];
+  let whiteMaterial = 0;
+  let blackMaterial = 0;
+
+  for (const type of PIECE_ORDER) {
+    const diff = whiteCounts[type] - blackCounts[type];
+    if (diff > 0) {
+      for (let i = 0; i < diff; i++) whitePieces.push(type);
+    } else if (diff < 0) {
+      for (let i = 0; i < -diff; i++) blackPieces.push(type);
+    }
+
+    whiteMaterial += whiteCounts[type] * PIECE_VALUES[type];
+    blackMaterial += blackCounts[type] * PIECE_VALUES[type];
+  }
+
+  return {
+    whitePieces,
+    blackPieces,
+    whiteAdvantage: whiteMaterial - blackMaterial,
+  };
+}
+
+/**
+ * Formats a standard algebraic move-number prefix for a move callout:
+ * - White move 3 -> "3."
+ * - Black move 2 -> "2..."
+ * Reads the fullmove counter from `fenBefore` when valid, falling back to `fallbackPlyIndex`.
+ */
+export function formatMoveNumberPrefix(
+  move: { color: 'w' | 'b'; fenBefore?: string },
+  fallbackPlyIndex = 0
+): string {
+  let fullmove = Math.floor(Math.max(0, fallbackPlyIndex) / 2) + 1;
+  if (typeof move.fenBefore === 'string') {
+    const fields = move.fenBefore.trim().split(/\s+/);
+    const parsed = Number.parseInt(fields[5] ?? '', 10);
+    if (Number.isFinite(parsed) && parsed >= 1) {
+      fullmove = parsed;
+    }
+  }
+  return move.color === 'w' ? `${fullmove}.` : `${fullmove}...`;
 }
 
 /**

@@ -9,9 +9,6 @@ import type {
 } from '../../types/index.ts';
 import { GameSyncStateMachine } from '../../core/gameSyncStateMachine.ts';
 import {
-  STARTING_FEN,
-} from '../../core/legalMoveTracker.ts';
-import {
   AudioFeedbackManager,
   DEFAULT_AUDIO_SETTINGS,
   type AudioEventLogEntry,
@@ -113,8 +110,8 @@ export function useControllerStore() {
   const maiaAdapterRef = useRef<Maia3PlatformAdapter | null>(null);
   if (!maiaAdapterRef.current) {
     maiaAdapterRef.current = new Maia3PlatformAdapter({
-      maiaElo: 1500,
-      playerElo: 1500,
+      maiaElo: 1000,
+      playerElo: 1000,
       modelTier: '23m',
       temperature: DEFAULT_MAIA3_TEMPERATURE,
       allowHeuristicFallback: false,
@@ -123,7 +120,9 @@ export function useControllerStore() {
 
   const lichessAdapterRef = useRef<LichessPlatformAdapter | null>(null);
   if (!lichessAdapterRef.current) {
-    lichessAdapterRef.current = new LichessPlatformAdapter();
+    lichessAdapterRef.current = new LichessPlatformAdapter({
+      autoAttachOngoingGames: false,
+    });
   }
 
   // Vision engine ref (defaults to 'hybrid-neural': Classical Diff ready instantly + MobileNetV4 v5 auto-cached in background)
@@ -181,8 +180,8 @@ export function useControllerStore() {
 
   // Maia-3 state (locked to 23M ONNX model, calibrated human sampling temperature=1.0)
   const [maiaSettings, setMaiaSettings] = useState<Maia3UiSettings>({
-    maiaElo: 1500,
-    playerElo: 1500,
+    maiaElo: 1000,
+    playerElo: 1000,
     temperature: DEFAULT_MAIA3_TEMPERATURE,
   });
   const [maiaLoadProgress, setMaiaLoadProgress] = useState<Maia3LoadProgress>(() =>
@@ -199,6 +198,7 @@ export function useControllerStore() {
   const [lichessAccount, setLichessAccount] = useState<LichessAccountInfo | null>(null);
   const [lichessOngoingGames, setLichessOngoingGames] = useState<LichessOngoingGame[]>([]);
   const [lichessChallenges, setLichessChallenges] = useState<LichessChallengeInfo[]>([]);
+  const [lichessOutgoingChallenges, setLichessOutgoingChallenges] = useState<LichessChallengeInfo[]>([]);
   const [lichessRateLimitSec, setLichessRateLimitSec] = useState<number>(0);
   const [lichessTokenInput, setLichessTokenInput] = useState<string>('');
 
@@ -436,10 +436,6 @@ export function useControllerStore() {
     }
   }, []);
 
-  // Simulator state
-  const [simPhysicalFen, setSimPhysicalFen] = useState<string>(STARTING_FEN);
-  const [simHandPresent, setSimHandPresent] = useState<boolean>(false);
-
   return {
     refs: {
       stateMachineRef,
@@ -527,6 +523,7 @@ export function useControllerStore() {
       lichessAccount,
       lichessOngoingGames,
       lichessChallenges,
+      lichessOutgoingChallenges,
       lichessRateLimitSec,
       lichessTokenInput,
       audioUnlocked,
@@ -566,8 +563,6 @@ export function useControllerStore() {
       boardSetupCheck,
       pendingStartGameConfig,
       visionInvocationLog,
-      simPhysicalFen,
-      simHandPresent,
       wakeLockSupported,
     },
     setters: {
@@ -589,6 +584,7 @@ export function useControllerStore() {
       setLichessAccount,
       setLichessOngoingGames,
       setLichessChallenges,
+      setLichessOutgoingChallenges,
       setLichessRateLimitSec,
       setLichessTokenInput,
       setAudioUnlocked,
@@ -625,8 +621,6 @@ export function useControllerStore() {
       setAiVisionCallCount,
       setShadowComparisonLog,
       setVisionInvocationLog,
-      setSimPhysicalFen,
-      setSimHandPresent,
       createAudioManager,
       setIsBoardCalibrated,
       setBoardSetupCheck,

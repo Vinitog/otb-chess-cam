@@ -108,9 +108,9 @@ export type Maia3PredictorFn = (params: Maia3PredictParams) => Promise<Maia3Infe
 export type Maia3LoadProgressCallback = (progress: Maia3LoadProgress) => void;
 
 export interface Maia3AdapterConfig {
-  /** Target Maia-3 Elo rating (600..2600). Default: 1500. */
+  /** Target Maia-3 Elo rating (600..2600). Default: 1000. */
   maiaElo?: number;
-  /** Assumed human opponent Elo for conditioning (600..2600). Default: 1500. */
+  /** Assumed human opponent Elo for conditioning (600..2600). Default: 1000. */
   playerElo?: number;
   /** Model tier: '23m' (45.8 MB high-accuracy, default) or '5m' (10.8 MB). Default: '23m'. */
   modelTier?: Maia3ModelTier;
@@ -233,8 +233,8 @@ export class Maia3PlatformAdapter implements PlatformAdapter {
   private lastLatencyMs: number | null = null;
 
   constructor(config: Maia3AdapterConfig = {}) {
-    this.maiaElo = clampMaia3Elo(config.maiaElo ?? 1500);
-    this.playerElo = clampMaia3Elo(config.playerElo ?? 1500);
+    this.maiaElo = clampMaia3Elo(config.maiaElo ?? 1000);
+    this.playerElo = clampMaia3Elo(config.playerElo ?? 1000);
     this.modelTier = config.modelTier ?? '23m';
     this.modelUrl = config.modelUrl;
     this.temperature = normalizeTemperature(config.temperature, DEFAULT_MAIA3_TEMPERATURE);

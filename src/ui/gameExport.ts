@@ -102,6 +102,57 @@ export function buildShareText(gameId: string | null, pgn: string): string {
   return gameId ? `Overboard game ID: ${gameId}\n\n${pgn}` : pgn;
 }
 
+export interface FriendInviteParams {
+  username: string;
+  tc?: string;
+  color?: 'white' | 'black' | 'random';
+  rated?: boolean;
+}
+
+/**
+ * Build a shareable Overboard invite URL that opens the app directly into the
+ * Lichess Friend Challenge screen pre-filled with the host's Lichess username.
+ */
+export function buildFriendInviteUrl(baseUrl: string, params: FriendInviteParams): string {
+  const url = new URL(baseUrl);
+  url.search = '';
+  url.searchParams.set('playFriend', params.username.trim());
+  if (params.tc) {
+    url.searchParams.set('tc', params.tc);
+  }
+  if (params.color && params.color !== 'random') {
+    // Flip preferred color for the recipient so if host wants White, invitee plays Black
+    const recipientColor = params.color === 'white' ? 'black' : 'white';
+    url.searchParams.set('color', recipientColor);
+  }
+  if (params.rated) {
+    url.searchParams.set('rated', '1');
+  }
+  return url.toString();
+}
+
+/**
+ * Parse a `?playFriend=...` invite query string into structured friend-challenge defaults.
+ */
+export function parseFriendInviteUrl(search: string): FriendInviteParams | null {
+  try {
+    const params = new URLSearchParams(search);
+    const username = params.get('playFriend')?.trim();
+    if (!username) return null;
+    const tc = params.get('tc')?.trim() || undefined;
+    const rawColor = params.get('color');
+    const color: 'white' | 'black' | 'random' | undefined =
+      rawColor === 'white' || rawColor === 'black' || rawColor === 'random'
+        ? rawColor
+        : undefined;
+    const ratedParam = params.get('rated');
+    const rated = ratedParam === '1' || ratedParam === 'true' ? true : undefined;
+    return { username, tc, color, rated };
+  } catch {
+    return null;
+  }
+}
+
 // ---------------------------------------------------------------------------------------
 // DOM helpers (browser only)
 // ---------------------------------------------------------------------------------------

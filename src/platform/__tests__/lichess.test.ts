@@ -1827,5 +1827,176 @@ describe('LichessPlatformAdapter hardening & edge cases', () => {
     expect(gameStream.isCanceled()).toBe(true);
     expect(events.filter((e) => e.type === 'disconnected').length).toBe(disconnectEventsBefore + 1);
   });
+
+  it('separates outgoing and incoming friend challenges and clears outgoing state on cancelChallenge', async () => {
+    const eventStream = createControlledStream();
+    let cancelHits = 0;
+
+    const fetchFn: typeof fetch = async (input) => {
+      const url = new URL(typeof input === 'string' ? input : input.toString());
+      if (url.pathname === '/api/account') {
+        return jsonResponse({ id: 'alice', username: 'Alice' });
+      }
+      if (url.pathname === '/api/stream/event') {
+        return streamResponse(eventStream.stream);
+      }
+      if (url.pathname === '/api/challenge/Bob') {
+        return jsonResponse({
+          challenge: {
+            id: 'outChal99',
+            direction: 'out',
+            challenger: { id: 'alice', name: 'Alice' },
+            destUser: { id: 'bob', name: 'Bob' },
+            rated: false,
+            timeControl: { type: 'clock', limit: 900, increment: 10, show: '15+10' },
+          },
+        });
+      }
+      if (url.pathname === '/api/challenge/outChal99/cancel') {
+        cancelHits += 1;
+        return jsonResponse({ ok: true });
+      }
+      return jsonResponse({}, 404);
+    };
+
+    const adapter = new LichessPlatformAdapter({ fetchFn, storage: new MemoryStorage() });
+    await adapter.connect({ token: 'tok_alice' });
+
+    const startPromise = adapter.startGame({
+      mode: 'challenge',
+      opponentUsername: 'Bob',
+      color: 'random',
+      timeControl: { initialSeconds: 900, incrementSeconds: 10, rated: false },
+    });
+    const startRejection = startPromise.catch((err: unknown) => err);
+    await flushAsync();
+
+    // Outgoing challenge is tracked in getOutgoingChallenges(), NOT getIncomingChallenges()
+    expect(adapter.getOutgoingChallenges().map((c) => c.id)).toEqual(['outChal99']);
+    expect(adapter.getIncomingChallenges()).toEqual([]);
+
+    // Echo of Alice's own challenge on /api/stream/event stays in outgoingChallenges
+    eventStream.pushJsonLine({
+      type: 'challenge',
+      challenge: {
+        id: 'outChal99',
+        challenger: { id: 'alice', name: 'Alice' },
+        destUser: { id: 'bob', name: 'Bob' },
+      },
+    });
+    // Genuine incoming challenge from Carol appears in incomingChallenges
+    eventStream.pushJsonLine({
+      type: 'challenge',
+      challenge: {
+        id: 'inChal42',
+        direction: 'in',
+        challenger: { id: 'carol', name: 'Carol', rating: 1420 },
+        destUser: { id: 'alice', name: 'Alice' },
+      },
+    });
+    await flushAsync();
+
+    expect(adapter.getOutgoingChallenges().map((c) => c.id)).toEqual(['outChal99']);
+    expect(adapter.getIncomingChallenges().map((c) => c.id)).toEqual(['inChal42']);
+
+    // Canceling outgoing challenge removes it cleanly and rejects pending startGame with CHALLENGE_CANCELED
+    await adapter.cancelChallenge('outChal99');
+    expect(cancelHits).toBe(1);
+    expect(adapter.getOutgoingChallenges()).toEqual([]);
+    const err = (await startRejection) as LichessApiError;
+    expect(err.code).toBe('CHALLENGE_CANCELED');
+
+    await adapter.disconnect();
+  });
+
+  it('attaches game stream on acceptChallenge even when autoAttachOngoingGames is false', async () => {
+    const eventStream = createControlledStream();
+    const gameStream = createControlledStream();
+    let gameStreamOpens = 0;
+
+    const fetchFn: typeof fetch = async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/api/account') return jsonResponse({ id: 'alice', username: 'Alice' });
+      if (url.pathname === '/api/stream/event') return streamResponse(eventStream.stream);
+      if (url.pathname === '/api/challenge/friendGame77/accept') return jsonResponse({ ok: true });
+      if (url.pathname === '/api/board/game/stream/friendGame77') {
+        gameStreamOpens += 1;
+        return streamResponse(gameStream.stream);
+      }
+      return jsonResponse({}, 404);
+    };
+
+    const adapter = new LichessPlatformAdapter({
+      fetchFn,
+      storage: new MemoryStorage(),
+      autoAttachOngoingGames: false,
+    });
+    await adapter.connect({ token: 'tok_alice' });
+
+    // Background ongoing game should NOT stealth-open while autoAttachOngoingGames is false
+    eventStream.pushJsonLine({
+      type: 'gameStart',
+      game: { gameId: 'oldGame1', compat: { board: true } },
+    });
+    eventStream.pushJsonLine({
+      type: 'challenge',
+      challenge: {
+        id: 'friendGame77',
+        direction: 'in',
+        challenger: { id: 'bob', name: 'Bob' },
+      },
+    });
+    await flushAsync();
+    expect(gameStreamOpens).toBe(0);
+
+    // Explicitly accepting friend's challenge MUST attach when gameStart arrives
+    await adapter.acceptChallenge('friendGame77');
+    eventStream.pushJsonLine({
+      type: 'gameStart',
+      game: { gameId: 'friendGame77', compat: { board: true } },
+    });
+    await flushAsync();
+    expect(gameStreamOpens).toBe(1);
+    expect(adapter.getIncomingChallenges()).toEqual([]);
+
+    await adapter.disconnect();
+  });
+
+  it('cleans up local outgoing challenge state when cancelChallenge returns HTTP 404 (expired)', async () => {
+    const eventStream = createControlledStream();
+    const fetchFn: typeof fetch = async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/api/account') return jsonResponse({ id: 'alice', username: 'Alice' });
+      if (url.pathname === '/api/stream/event') return streamResponse(eventStream.stream);
+      if (url.pathname === '/api/challenge/Bob') {
+        return jsonResponse({
+          challenge: { id: 'expired404', direction: 'out', destUser: { name: 'Bob' } },
+        });
+      }
+      if (url.pathname === '/api/challenge/expired404/cancel') {
+        return jsonResponse({ error: 'Not found' }, 404);
+      }
+      return jsonResponse({}, 404);
+    };
+
+    const adapter = new LichessPlatformAdapter({ fetchFn, storage: new MemoryStorage() });
+    await adapter.connect({ token: 'tok_alice' });
+
+    const startPromise = adapter.startGame({
+      mode: 'challenge',
+      opponentUsername: 'Bob',
+      color: 'white',
+    });
+    const startRejection = startPromise.catch((err: unknown) => err);
+    await flushAsync();
+    expect(adapter.getOutgoingChallenges().map((c) => c.id)).toEqual(['expired404']);
+
+    await expect(adapter.cancelChallenge('expired404')).resolves.toBeUndefined();
+    expect(adapter.getOutgoingChallenges()).toEqual([]);
+    const err = (await startRejection) as LichessApiError;
+    expect(err.code).toBe('CHALLENGE_CANCELED');
+
+    await adapter.disconnect();
+  });
 });
 

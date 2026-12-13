@@ -1154,6 +1154,28 @@ describe('Maia3PlatformAdapter hardening & recovery', () => {
     expect(events.some((e) => e.type === 'error' && e.code === 'MAIA3_ILLEGAL_OUTPUT')).toBe(true);
     await adapter.disconnect();
   });
+
+  it('defaults maiaElo and playerElo to 1000 when unspecified', async () => {
+    const observedParams: Array<{ eloSelf: number; eloOppo: number }> = [];
+    const adapter = new Maia3PlatformAdapter({
+      thinkingDelayMs: 0,
+      predictor: async (params) => {
+        observedParams.push({ eloSelf: params.eloSelf, eloOppo: params.eloOppo });
+        return selectHeuristicFallbackMove(params.fen, params.eloSelf, { rng: () => 0.5 });
+      },
+    });
+    const events: PlatformEvent[] = [];
+    adapter.onEvent((e) => events.push(e));
+
+    await adapter.startGame({ mode: 'local', color: 'white' });
+    const startEv = events.find((e) => e.type === 'gameStart');
+    expect(startEv?.type === 'gameStart' ? startEv.opponentRating : null).toBe(1000);
+
+    await adapter.submitMove('e2e4');
+    await flushMicrotasks(10);
+    expect(observedParams[0]).toEqual({ eloSelf: 1000, eloOppo: 1000 });
+    await adapter.disconnect();
+  });
 });
 
 

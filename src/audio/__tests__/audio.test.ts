@@ -678,7 +678,7 @@ describe('AudioFeedbackManager — TTS hygiene, voice ranking, settings & captio
       uci: 'g8f6',
       san: 'Nf6',
     });
-    expect(speechMock.spokenUtterances.map((u) => u.text)).toEqual(['Knight g 8 to f 6']);
+    expect(speechMock.spokenUtterances.map((u) => u.text)).toEqual(['Knight f 6']);
     expect(speechMock.getCancelCount()).toBe(0);
 
     // 2. While high-priority announcement is still speaking, a normal-priority repeat should NOT interrupt/pile up
@@ -702,7 +702,7 @@ describe('AudioFeedbackManager — TTS hygiene, voice ranking, settings & captio
     });
     expect(speechMock.getCancelCount()).toBe(1);
     expect(speechMock.spokenUtterances.map((u) => u.text)).toEqual([
-      'Knight g 8 to f 6',
+      'Knight f 6',
       'Check f 6',
     ]);
 
@@ -783,6 +783,19 @@ describe('AudioFeedbackManager — TTS hygiene, voice ranking, settings & captio
     expect(speechMock.spokenUtterances[0].rate).toBe(0.8);
     expect(speechMock.spokenUtterances[0].volume).toBe(0.75);
 
+    // Switching runtime verbosity to 'guided' announces full origin -> destination
+    manager.updateSettings({ verbosity: 'guided' });
+    manager.playCue({
+      type: 'ANNOUNCE_OPPONENT_MOVE',
+      text: 'Knight from g8 to f6',
+      priority: 'high',
+      timestamp: 1500,
+      uci: 'g8f6',
+      san: 'Nf6',
+    });
+    expect(speechMock.spokenUtterances.length).toBe(2);
+    expect(speechMock.spokenUtterances[1].text).toBe('Knight g 8 to f 6');
+
     // Chimes on, speech off -> chime played, no speech
     manager.setChimesEnabled(true);
     manager.setSpeechEnabled(false);
@@ -795,7 +808,7 @@ describe('AudioFeedbackManager — TTS hygiene, voice ranking, settings & captio
       san: 'Bxf7+',
     });
     expect(audioMock.oscillators.length).toBeGreaterThan(0);
-    expect(speechMock.spokenUtterances.length).toBe(1);
+    expect(speechMock.spokenUtterances.length).toBe(2);
 
     // Muted -> silences both chimes & speech immediately AND still logs captions!
     const oscBeforeMute = audioMock.oscillators.length;
@@ -816,7 +829,7 @@ describe('AudioFeedbackManager — TTS hygiene, voice ranking, settings & captio
     });
 
     expect(audioMock.oscillators.length).toBe(oscBeforeMute);
-    expect(speechMock.spokenUtterances.length).toBe(1);
+    expect(speechMock.spokenUtterances.length).toBe(2);
     expect(logUpdates).toHaveLength(1);
     expect(logUpdates[0]).toMatchObject({
       cueType: 'MISMATCH_WARNING',
@@ -870,7 +883,7 @@ describe('AudioFeedbackManager — TTS hygiene, voice ranking, settings & captio
       'CONFIRM_OPPONENT_PLACED',
     ]);
     expect(entries[0].text).toBe('e 4 sent');
-    expect(entries[1].text).toBe('Pawn e 7 to e 5');
+    expect(entries[1].text).toBe('e 5');
     expect(entries[2].text).toBe('Confirmed e 5');
 
     // Verify playerColor was automatically captured from gameStart for victory/loss chime detection
@@ -967,7 +980,7 @@ describe('AudioFeedbackManager — TTS hygiene, voice ranking, settings & captio
     expect(speechMock.getCancelCount()).toBe(cancelsAfterPending);
     expect(speechMock.spokenUtterances.map((u) => u.text)).toEqual([
       'Sending Knight f 3',
-      'Knight b 8 to c 6',
+      'Knight c 6',
     ]);
 
     // 4. Once "Sending Knight f 3" ends (even if browser skipped onstart for queued u2),
@@ -1032,7 +1045,7 @@ describe('AudioFeedbackManager — TTS hygiene, voice ranking, settings & captio
     // Neither cue cancels because synth was idle for the first and GAME_EVENT preserves active ANNOUNCE_OPPONENT_MOVE.
     expect(speechMock.getCancelCount()).toBe(cancelsBefore);
     expect(speechMock.spokenUtterances.map((u) => u.text)).toEqual([
-      'Queen d 8 to h 4, checkmate',
+      'Queen h 4, checkmate',
       'Checkmate. Black wins.',
     ]);
 

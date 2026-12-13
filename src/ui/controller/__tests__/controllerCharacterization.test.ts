@@ -26,7 +26,6 @@ import type {
   PlatformEvent,
 } from '../../../types/index.ts';
 import { STARTING_FEN } from '../../../core/legalMoveTracker.ts';
-import { SimulatedCameraEngine } from '../../../cv/index.ts';
 import { useControllerStore } from '../useControllerStore.ts';
 import { createControllerCtx, type ControllerCtx } from '../context.ts';
 import { applySyncActions } from '../syncActions.ts';
@@ -245,17 +244,6 @@ describe('applySyncActions (executeSyncActions)', () => {
     expect(f.sm.acknowledgeReferenceFrame).not.toHaveBeenCalled();
     expect(f.ctx.captureRefNextFrameRef.current).toBe(true);
   });
-
-  it('REQUEST_REFERENCE_FRAME: the simulated engine gets the FEN and is acknowledged at once', () => {
-    const f = makeCtx();
-    const sim = new SimulatedCameraEngine();
-    const spy = vi.spyOn(sim, 'setReferenceFen');
-    f.ctx.visionEngineRef.current = sim;
-    applySyncActions(f.ctx, [{ type: 'REQUEST_REFERENCE_FRAME', fen: FEN_AFTER_E4 }]);
-    expect(spy).toHaveBeenCalledWith(FEN_AFTER_E4);
-    expect(f.sm.acknowledgeReferenceFrame).toHaveBeenCalledTimes(1);
-    expect(f.ctx.captureRefNextFrameRef.current).toBe(false);
-  });
 });
 
 describe('runSyncTick', () => {
@@ -416,17 +404,6 @@ describe('handlePlatformEvent', () => {
     expect(f.ctx.pendingStartSetupCheckGameIdRef.current).toBe('g2');
     expect(f.ctx.boardSetupCheckRef.current.status).toBe('checking');
     expect(f.engine.setReferenceFrame).not.toHaveBeenCalled();
-  });
-
-  it('gameStart on the simulated engine resets the simulated board to the game position', () => {
-    const f = makeCtx(snapshot({ phase: 'IDLE', gameId: null }));
-    const sim = new SimulatedCameraEngine();
-    const reset = vi.spyOn(sim, 'reset');
-    f.ctx.visionEngineRef.current = sim;
-    handlePlatformEvent(f.ctx, scope(f), 'maia3', gameStart({ moves: ['e2e4'] }));
-    expect(reset).toHaveBeenCalledWith(FEN_AFTER_E4);
-    expect(f.ctx.setSimPhysicalFen).toHaveBeenCalledWith(FEN_AFTER_E4);
-    expect(f.ctx.boardSetupCheckRef.current.status).toBe('idle');
   });
 
   it('gameStart as Black on an uncalibrated board flips the orientation', () => {

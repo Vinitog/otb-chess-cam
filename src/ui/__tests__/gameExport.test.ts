@@ -2,10 +2,12 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { resolveUciMove, STARTING_FEN } from '../../core/legalMoveTracker.ts';
 import type { MoveDetail } from '../../types/index.ts';
 import {
+  buildFriendInviteUrl,
   buildGamePgn,
   buildLichessOpenUrl,
   buildPgnFileName,
   buildShareText,
+  parseFriendInviteUrl,
   pgnResult,
 } from '../gameExport.ts';
 import { buildGameSummaryData, chunkTokens, MAX_MOVE_CHUNKS } from '../controller/gameSummary.ts';
@@ -114,6 +116,48 @@ describe('file name and share text', () => {
   it('prefixes the game id in share text', () => {
     expect(buildShareText('g1', 'PGN')).toBe('Overboard game ID: g1\n\nPGN');
     expect(buildShareText(null, 'PGN')).toBe('PGN');
+  });
+});
+
+describe('friend invite link', () => {
+  it('builds and parses an Overboard Lichess friend invite URL with flipped recipient color', () => {
+    const url = buildFriendInviteUrl('https://otb-chess-cam.web.app/', {
+      username: 'AliceOTB',
+      tc: '15+10',
+      color: 'white',
+      rated: true,
+    });
+    const parsedUrl = new URL(url);
+    expect(parsedUrl.searchParams.get('playFriend')).toBe('AliceOTB');
+    expect(parsedUrl.searchParams.get('tc')).toBe('15+10');
+    expect(parsedUrl.searchParams.get('color')).toBe('black');
+    expect(parsedUrl.searchParams.get('rated')).toBe('1');
+
+    expect(parseFriendInviteUrl(parsedUrl.search)).toEqual({
+      username: 'AliceOTB',
+      tc: '15+10',
+      color: 'black',
+      rated: true,
+    });
+  });
+
+  it('omits color and rated params when random/casual and returns null without playFriend', () => {
+    const url = buildFriendInviteUrl('https://otb-chess-cam.web.app/', {
+      username: 'BobOTB',
+      tc: '20+10',
+      color: 'random',
+      rated: false,
+    });
+    const parsedUrl = new URL(url);
+    expect(parsedUrl.searchParams.has('color')).toBe(false);
+    expect(parsedUrl.searchParams.has('rated')).toBe(false);
+    expect(parseFriendInviteUrl(parsedUrl.search)).toEqual({
+      username: 'BobOTB',
+      tc: '20+10',
+      color: undefined,
+      rated: undefined,
+    });
+    expect(parseFriendInviteUrl('?foo=bar')).toBeNull();
   });
 });
 

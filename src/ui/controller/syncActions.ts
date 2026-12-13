@@ -6,7 +6,6 @@ import {
   clientTelemetry,
 } from '../../platform/clientTelemetry.ts';
 import {
-  SimulatedCameraEngine,
   hasObservationBoardChange,
 } from '../../cv/index.ts';
 
@@ -60,9 +59,7 @@ export function applySyncActions(
       case 'AUDIO_CUE': {
         const obs = lastObservationRef.current;
         const obsHasBoardChange = hasObservationBoardChange(obs, snap.currentFen);
-        const aiEscalationActive =
-          aiVisionSettingsRef.current.autoEscalateOnUncertain &&
-          !(visionEngineRef.current instanceof SimulatedCameraEngine);
+        const aiEscalationActive = aiVisionSettingsRef.current.autoEscalateOnUncertain;
 
         // Never nag the user with opponent move repeats while they are moving, while the board
         // has already changed / is settling for verification, or while AI is checking.
@@ -188,11 +185,7 @@ export function applySyncActions(
 
       case 'REQUEST_REFERENCE_FRAME': {
         const engine = visionEngineRef.current;
-        if (engine instanceof SimulatedCameraEngine) {
-          engine.setReferenceFen(action.fen);
-          sm.acknowledgeReferenceFrame();
-          captureRefNextFrameRef.current = false;
-        } else if (verifiedFrame) {
+        if (verifiedFrame) {
           // Anchor the verified hand-free frame IMMEDIATELY so fast back-to-back moves
           // are never swallowed into a delayed future reference capture (and Hydrogen's
           // BEFORE panel stays fresh for both Hybrid and pure Neural engines).

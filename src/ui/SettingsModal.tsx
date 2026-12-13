@@ -43,6 +43,7 @@ const BOARD_THEME_OPTIONS: ReadonlyArray<{
   { id: 'green', label: 'Tournament Green', swatchClass: 'swatch-green' },
   { id: 'walnut', label: 'Warm Walnut', swatchClass: 'swatch-walnut' },
   { id: 'slate', label: 'Midnight Slate', swatchClass: 'swatch-slate' },
+  { id: 'brass', label: 'Obsidian Brass', swatchClass: 'swatch-brass' },
 ];
 
 const REMINDER_OPTIONS: ReadonlyArray<{ label: string; ms: number }> = [
@@ -189,17 +190,6 @@ export function SettingsModal({
               <div className="voice-style-grid" role="group" aria-label="Voice style">
                 <button
                   type="button"
-                  aria-pressed={controller.audioSettings.verbosity === 'guided'}
-                  className={`voice-style-chip ${
-                    controller.audioSettings.verbosity === 'guided' ? 'active' : ''
-                  }`}
-                  onClick={() => controller.updateAudioSettings({ verbosity: 'guided' })}
-                >
-                  <strong>Guided</strong>
-                  <small>&ldquo;Knight g8 to f6&rdquo;</small>
-                </button>
-                <button
-                  type="button"
                   aria-pressed={controller.audioSettings.verbosity === 'concise'}
                   className={`voice-style-chip ${
                     controller.audioSettings.verbosity === 'concise' ? 'active' : ''
@@ -208,6 +198,17 @@ export function SettingsModal({
                 >
                   <strong>Short</strong>
                   <small>&ldquo;Knight f6&rdquo;</small>
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={controller.audioSettings.verbosity === 'guided'}
+                  className={`voice-style-chip ${
+                    controller.audioSettings.verbosity === 'guided' ? 'active' : ''
+                  }`}
+                  onClick={() => controller.updateAudioSettings({ verbosity: 'guided' })}
+                >
+                  <strong>Guided</strong>
+                  <small>&ldquo;Knight g8 to f6&rdquo;</small>
                 </button>
               </div>
             </div>

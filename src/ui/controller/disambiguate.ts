@@ -7,7 +7,6 @@ import {
   resolveUciMove,
 } from '../../core/legalMoveTracker.ts';
 import {
-  SimulatedCameraEngine,
   buildShadowLogEntry,
   computeBoardFingerprint,
   computeFingerprintDiff,
@@ -50,7 +49,6 @@ export async function runAiDisambiguateImpl(
     streamRef,
     cameraReqIdRef,
     captureRefNextFrameRef,
-    engineIdRef,
     cornersRef,
     isBoardCalibratedRef,
     orientationRef,
@@ -185,9 +183,7 @@ export async function runAiDisambiguateImpl(
     // Verify camera/engine and game state did not already advance or exit play while waiting for AI
     if (
       !streamRef.current ||
-      cameraReqIdRef.current !== startCameraReqId ||
-      engineIdRef.current === 'simulated' ||
-      visionEngineRef.current instanceof SimulatedCameraEngine
+      cameraReqIdRef.current !== startCameraReqId
     ) {
       skipEscalationCooldownUpdate = true;
       return;

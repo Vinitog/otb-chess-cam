@@ -7,7 +7,6 @@ import type {
   BoardVisionEngine,
   GameSyncOutputAction,
   PlatformEvent,
-  PlayerColor,
   StartGameConfig,
 } from '../types/index.ts';
 import {
@@ -29,7 +28,6 @@ import {
   DEFAULT_VLM_MODEL,
   HybridVisionEngine,
   NeuralWasmEngine,
-  SimulatedCameraEngine,
   analyzeBoardLighting,
   checkVisionProxyHealth,
   chooseVlmEscalationMode,
@@ -52,7 +50,6 @@ import {
   DEFAULT_CAMERA_ZOOM,
   applyTrackZoom,
   enumerateVideoDevices,
-  extractSquareHeatmap,
   readTrackZoomCapabilities,
   requestCameraStream,
   stopMediaStreamTracks,
@@ -201,6 +198,7 @@ export function useOtbGameController(): OtbGameController {
     lichessAccount,
     lichessOngoingGames,
     lichessChallenges,
+    lichessOutgoingChallenges,
     lichessRateLimitSec,
     lichessTokenInput,
     audioUnlocked,
@@ -240,8 +238,6 @@ export function useOtbGameController(): OtbGameController {
     boardSetupCheck,
     pendingStartGameConfig,
     visionInvocationLog,
-    simPhysicalFen,
-    simHandPresent,
     wakeLockSupported,
   } = store.values;
   const {
@@ -263,6 +259,7 @@ export function useOtbGameController(): OtbGameController {
     setLichessAccount,
     setLichessOngoingGames,
     setLichessChallenges,
+    setLichessOutgoingChallenges,
     setLichessRateLimitSec,
     setLichessTokenInput,
     setAudioUnlocked,
@@ -289,15 +286,12 @@ export function useOtbGameController(): OtbGameController {
     setAutoDetectingCorners,
     setLightingDiagnostics,
     setLastObservation,
-    setLastHeatmap,
     setAiVisionSettings,
     setAiVisionHealth,
     setAiVisionHealthLoading,
     setAiVisionError,
     setAiVisionLastResult,
     setShadowComparisonLog,
-    setSimPhysicalFen,
-    setSimHandPresent,
     createAudioManager,
     setIsBoardCalibrated,
     setBoardSetupCheck,
@@ -337,7 +331,7 @@ export function useOtbGameController(): OtbGameController {
   }, []);
 
   const reprojectReferenceFrameIfValid = useCallback((eng: BoardVisionEngine | null) => {
-    if (!eng || eng instanceof SimulatedCameraEngine) return;
+    if (!eng) return;
     const refImg = referenceFrameImageDataRef.current;
     const refFen = referenceFrameFenRef.current;
     const snap = stateMachineRef.current?.getSnapshot();
@@ -375,12 +369,7 @@ export function useOtbGameController(): OtbGameController {
       visionEngineDisposedRef.current = false;
       const calibratedCorners = isBoardCalibratedRef.current ? cornersRef.current : null;
       const curId = engineIdRef.current;
-      if (curId === 'simulated') {
-        visionEngineRef.current = new SimulatedCameraEngine({
-          initialFen: stateMachineRef.current!.getSnapshot().currentFen,
-          outputMode: 'hybrid',
-        });
-      } else if (curId === 'classical-diff') {
+      if (curId === 'classical-diff') {
         visionEngineRef.current = new ClassicalDiffEngine({
           corners: cornersRef.current,
           orientation: orientationRef.current,
@@ -530,13 +519,41 @@ export function useOtbGameController(): OtbGameController {
       setMaiaUsingFallback(maia.isUsingFallback());
     });
     const unsubLichess = lichess.onEvent((e) => handlePlatformEvent('lichess', e));
+    const announcedChallengeIds = new Set<string>();
     const unsubLichessRich = lichess.onLichessEvent((ev) => {
+      const incoming = lichess.getIncomingChallenges();
+      const outgoing = lichess.getOutgoingChallenges();
       setLichessOngoingGames(lichess.getOngoingGames());
-      setLichessChallenges(lichess.getIncomingChallenges());
+      setLichessChallenges(incoming);
+      setLichessOutgoingChallenges(outgoing);
       if (ev.type === 'rateLimited') {
         setLichessRateLimitSec(Math.ceil(ev.retryAfterMs / 1000));
-      } else if (ev.type === 'status' && platformIdRef.current === 'lichess') {
-        setPlatformStatusText(ev.message);
+      } else if (ev.type === 'status') {
+        if (ev.status === 'disconnected') {
+          announcedChallengeIds.clear();
+        }
+        if (platformIdRef.current === 'lichess') {
+          setPlatformStatusText(ev.message);
+        }
+      } else if (
+        ev.type === 'challengeCanceled' ||
+        ev.type === 'challengeDeclined'
+      ) {
+        announcedChallengeIds.delete(ev.challenge.id);
+      } else if (
+        ev.type === 'challenge' &&
+        incoming.some((c) => c.id === ev.challenge.id) &&
+        !announcedChallengeIds.has(ev.challenge.id) &&
+        stateMachineRef.current?.getSnapshot().phase === 'IDLE'
+      ) {
+        announcedChallengeIds.add(ev.challenge.id);
+        const challenger = ev.challenge.challenger?.name ?? 'a friend';
+        audioManagerRef.current?.playCue({
+          type: 'GAME_EVENT',
+          text: `Challenge from ${challenger}.`,
+          priority: 'high',
+          timestamp: Date.now(),
+        });
       }
     });
 
@@ -548,11 +565,37 @@ export function useOtbGameController(): OtbGameController {
     };
   }, [ctx]);
 
-  // Handle Lichess OAuth 2.0 PKCE callback URL (?code=...&state=...) on startup
+  // Handle Lichess OAuth 2.0 PKCE callback URL (?code=...&state=...) OR auto-connect saved session
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const params = new URLSearchParams(window.location.search);
-    if (!params.has('code') && !params.has('error')) return;
+    const lichess = lichessAdapterRef.current!;
+
+    if (!params.has('code') && !params.has('error')) {
+      // Returning user with a saved Lichess token: auto-connect silently so incoming friend
+      // challenges and ongoing games appear immediately without another sign-in tap.
+      if (lichess.isAuthenticated() && !lichess.isConnected()) {
+        void lichess
+          .connect()
+          .then(async () => {
+            if (!lichess.isConnected() || !lichess.isAuthenticated()) return;
+            const acct = await lichess.getAccountInfo();
+            if (!lichess.isConnected() || !lichess.isAuthenticated()) return;
+            setLichessAccount(acct);
+            setLichessOngoingGames(lichess.getOngoingGames());
+            setLichessChallenges(lichess.getIncomingChallenges());
+            setLichessOutgoingChallenges(lichess.getOutgoingChallenges());
+            if (platformIdRef.current === 'lichess') {
+              setPlatformConnected(true);
+              setPlatformStatusText(`Connected as ${acct.username}`);
+            }
+          })
+          .catch(() => {
+            // Silent auto-connect failure (e.g. offline or revoked token); user can still re-auth manually
+          });
+      }
+      return;
+    }
 
     const callbackUrl = window.location.href;
     const cleanUrl = `${window.location.origin}${window.location.pathname}${window.location.hash}`;
@@ -562,7 +605,6 @@ export function useOtbGameController(): OtbGameController {
       // Ignore history errors in sandboxed iframes
     }
 
-    const lichess = lichessAdapterRef.current!;
     platformIdRef.current = 'lichess';
     setPlatformIdState('lichess');
     setPlatformStatusText('Completing Lichess OAuth sign-in...');
@@ -575,6 +617,8 @@ export function useOtbGameController(): OtbGameController {
         const acct = await lichess.getAccountInfo();
         setLichessAccount(acct);
         setLichessOngoingGames(lichess.getOngoingGames());
+        setLichessChallenges(lichess.getIncomingChallenges());
+        setLichessOutgoingChallenges(lichess.getOutgoingChallenges());
         setPlatformConnected(true);
         setPlatformStatusText(`Signed in to Lichess as ${acct.username}`);
         audioManagerRef.current!.playCue({
@@ -704,10 +748,10 @@ export function useOtbGameController(): OtbGameController {
     return canvasCtx.getImageData(0, 0, w, h);
   }, []);
 
-  // Vision processing loop: ~12 FPS (~85ms) for camera engines, ~150ms for Simulated dry-run
+  // Vision processing loop: ~12 FPS (~85ms) for camera engines
   useEffect(() => {
     let cancelled = false;
-    const intervalMs = engineId === 'simulated' ? 150 : 85;
+    const intervalMs = 85;
 
     const timer = window.setInterval(() => {
       if (cancelled || inFlightFrameRef.current) return;
@@ -727,22 +771,6 @@ export function useOtbGameController(): OtbGameController {
         corners: isBoardCalibratedRef.current ? cornersRef.current : null,
         captureReference: shouldCaptureRef,
       };
-
-      if (engine instanceof SimulatedCameraEngine) {
-        const obs = engine.generateObservation(frameCtx);
-        if (shouldCaptureRef) {
-          captureRefNextFrameRef.current = false;
-          sm.acknowledgeReferenceFrame();
-        }
-        setLastObservation(obs);
-        setLastHeatmap(extractSquareHeatmap(obs));
-        const actions = sm.onObservation(obs);
-        if (actions.length > 0) {
-          executeSyncActions(actions);
-        }
-        setSnapshot(sm.getSnapshot());
-        return;
-      }
 
       if (!cameraActive || !streamRef.current) return;
       const imageData = captureCurrentFrameImageData();
@@ -1020,20 +1048,7 @@ export function useOtbGameController(): OtbGameController {
       let candidateEngine: BoardVisionEngine | null = null;
 
       try {
-        if (nextId === 'simulated') {
-          const sim = new SimulatedCameraEngine({
-            initialFen: stateMachineRef.current!.getSnapshot().currentFen,
-            outputMode: 'hybrid',
-          });
-          candidateEngine = sim;
-          await sim.init();
-          if (reqId !== engineSwitchReqIdRef.current) {
-            void Promise.resolve(sim.dispose()).catch(() => {});
-            return;
-          }
-          setSimPhysicalFen(sim.getPhysicalFen());
-          setSimHandPresent(false);
-        } else if (nextId === 'hybrid-neural') {
+        if (nextId === 'hybrid-neural') {
           const hybrid = new HybridVisionEngine({
             orientation: orientationRef.current,
             corners: calibratedCorners,
@@ -1098,7 +1113,7 @@ export function useOtbGameController(): OtbGameController {
         }
         // Never leave the player with no vision (a mid-game switch would otherwise strand
         // them): fall back to the zero-download classical engine, which cannot fail to load.
-        if (nextId !== 'classical-diff' && nextId !== 'simulated') {
+        if (nextId !== 'classical-diff') {
           try {
             const fallback = new ClassicalDiffEngine({
               corners: cornersRef.current,
@@ -1259,12 +1274,6 @@ export function useOtbGameController(): OtbGameController {
     const sm = stateMachineRef.current!;
     const fen = sm.getSnapshot().currentFen;
     const eng = visionEngineRef.current;
-
-    if (eng instanceof SimulatedCameraEngine) {
-      eng.setReferenceFen(fen);
-      sm.acknowledgeReferenceFrame();
-      return;
-    }
 
     const img = captureCurrentFrameImageData();
     if (img) {
@@ -1561,11 +1570,38 @@ export function useOtbGameController(): OtbGameController {
     } else {
       const lichess = lichessAdapterRef.current!;
       setPlatformConnected(lichess.isConnected());
-      setPlatformStatusText(
-        lichess.isConnected() ? 'Connected to Lichess' : 'Sign in to Lichess to play online'
-      );
+      if (lichess.isConnected()) {
+        const cachedUser = lichessAccount?.username;
+        setPlatformStatusText(cachedUser ? `Connected as ${cachedUser}` : 'Connected to Lichess');
+      } else if (lichess.isAuthenticated()) {
+        setPlatformStatusText('Connecting to Lichess...');
+        void lichess
+          .connect()
+          .then(async () => {
+            if (!lichess.isConnected() || !lichess.isAuthenticated()) return;
+            const acct = await lichess.getAccountInfo();
+            if (!lichess.isConnected() || !lichess.isAuthenticated()) return;
+            setLichessAccount(acct);
+            setLichessOngoingGames(lichess.getOngoingGames());
+            setLichessChallenges(lichess.getIncomingChallenges());
+            setLichessOutgoingChallenges(lichess.getOutgoingChallenges());
+            if (platformIdRef.current === 'lichess') {
+              setPlatformConnected(true);
+              setPlatformStatusText(`Connected as ${acct.username}`);
+            }
+          })
+          .catch((err) => {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (platformIdRef.current === 'lichess') {
+              setPlatformConnected(false);
+              setPlatformError(msg);
+            }
+          });
+      } else {
+        setPlatformStatusText('Sign in to Lichess to play online');
+      }
     }
-  }, []);
+  }, [lichessAccount]);
 
   const updateMaiaSettings = useCallback((patch: Partial<Maia3UiSettings>) => {
     setMaiaSettings((prev) => {
@@ -1609,6 +1645,7 @@ export function useOtbGameController(): OtbGameController {
         setLichessAccount(acct);
         setLichessOngoingGames(lichess.getOngoingGames());
         setLichessChallenges(lichess.getIncomingChallenges());
+        setLichessOutgoingChallenges(lichess.getOutgoingChallenges());
         setPlatformConnected(true);
         setPlatformStatusText(`Connected as ${acct.username}`);
         setLichessTokenInput('');
@@ -1648,6 +1685,7 @@ export function useOtbGameController(): OtbGameController {
     setLichessAccount(null);
     setLichessOngoingGames([]);
     setLichessChallenges([]);
+    setLichessOutgoingChallenges([]);
     setPlatformConnected(false);
     setPlatformStatusText('Signed out of Lichess');
   }, []);
@@ -1672,6 +1710,19 @@ export function useOtbGameController(): OtbGameController {
     setPlatformStatusText('Seek canceled');
   }, []);
 
+  const lichessCancelChallenge = useCallback(async (challengeId?: string) => {
+    setPlatformError(null);
+    try {
+      await lichessAdapterRef.current!.cancelChallenge(challengeId);
+      setLichessOutgoingChallenges(lichessAdapterRef.current!.getOutgoingChallenges());
+      setPlatformStatusText('Challenge canceled');
+    } catch (err) {
+      setLichessOutgoingChallenges(lichessAdapterRef.current!.getOutgoingChallenges());
+      const msg = err instanceof Error ? err.message : String(err);
+      setPlatformError(msg);
+    }
+  }, []);
+
   const lichessAcceptChallenge = useCallback(
     async (challengeId: string) => {
       setPlatformError(null);
@@ -1681,6 +1732,8 @@ export function useOtbGameController(): OtbGameController {
         const msg = err instanceof Error ? err.message : String(err);
         setPlatformError(msg);
         speakSystemError(msg, 'high');
+      } finally {
+        setLichessChallenges(lichessAdapterRef.current!.getIncomingChallenges());
       }
     },
     [speakSystemError]
@@ -1689,9 +1742,10 @@ export function useOtbGameController(): OtbGameController {
   const lichessDeclineChallenge = useCallback(async (challengeId: string) => {
     try {
       await lichessAdapterRef.current!.declineChallenge(challengeId);
-      setLichessChallenges(lichessAdapterRef.current!.getIncomingChallenges());
     } catch {
       // Ignore
+    } finally {
+      setLichessChallenges(lichessAdapterRef.current!.getIncomingChallenges());
     }
   }, []);
 
@@ -1727,12 +1781,18 @@ export function useOtbGameController(): OtbGameController {
 
         await adapter.startGame(config);
       } catch (err) {
-        setIsSeeking(false);
+        if (config.mode === 'seek') {
+          setIsSeeking(false);
+        }
         const errCode =
           typeof err === 'object' && err !== null && 'code' in err
             ? String((err as { code?: unknown }).code ?? '')
             : '';
-        if (errCode === 'SEEK_CANCELED') {
+        if (
+          errCode === 'SEEK_CANCELED' ||
+          errCode === 'CHALLENGE_CANCELED' ||
+          errCode === 'SUPERSEDED'
+        ) {
           return;
         }
         const msg = err instanceof Error ? err.message : String(err);
@@ -1751,13 +1811,11 @@ export function useOtbGameController(): OtbGameController {
       void unlockAudio();
       setPlatformError(null);
 
-      const eng = visionEngineRef.current;
       const isStandardStart =
         !config.initialFen ||
         config.initialFen === 'startpos' ||
         config.initialFen === STARTING_FEN;
       const shouldVerifyPreGame =
-        !(eng instanceof SimulatedCameraEngine) &&
         isBoardCalibratedRef.current &&
         aiVisionSettingsRef.current.autoEscalateOnUncertain &&
         isStandardStart &&
@@ -1951,12 +2009,6 @@ export function useOtbGameController(): OtbGameController {
     setBoardSetupCheck(DEFAULT_BOARD_SETUP_CHECK);
     setAiVisionError(null);
     setAiVisionLastResult((prev) => (prev?.mode === 'calibrate' ? prev : null));
-    const eng = visionEngineRef.current;
-    if (eng instanceof SimulatedCameraEngine) {
-      eng.reset(STARTING_FEN);
-      setSimPhysicalFen(STARTING_FEN);
-      setSimHandPresent(false);
-    }
   }, [executeSyncActions, setBoardSetupCheck, setPendingStartGameConfig, syncSnapshot]);
 
   // Manual sync & voice controls
@@ -1981,14 +2033,6 @@ export function useOtbGameController(): OtbGameController {
   const confirmOpponentPlacedManually = useCallback(() => {
     void unlockAudio();
     const sm = stateMachineRef.current!;
-    const snapBefore = sm.getSnapshot();
-    const targetFen = snapBefore.pendingOpponent?.move.fenAfter;
-    const eng = visionEngineRef.current;
-    if (eng instanceof SimulatedCameraEngine && targetFen) {
-      eng.setPhysicalFen(targetFen);
-      eng.setReferenceFen(targetFen);
-      setSimPhysicalFen(targetFen);
-    }
     const cleanNow = !lastObservationRef.current?.isHandPresent
       ? captureCurrentFrameImageData()
       : null;
@@ -2001,11 +2045,6 @@ export function useOtbGameController(): OtbGameController {
     void unlockAudio();
     pendingVlmCommitRef.current = null;
     const sm = stateMachineRef.current!;
-    const eng = visionEngineRef.current;
-    if (eng instanceof SimulatedCameraEngine) {
-      eng.injectUndoToReference();
-      setSimPhysicalFen(eng.getPhysicalFen());
-    }
     const nowImg = captureCurrentFrameImageData();
     if (nowImg) {
       lastEscalatedFingerprintRef.current = computeBoardFingerprint(
@@ -2032,12 +2071,7 @@ export function useOtbGameController(): OtbGameController {
     const sm = stateMachineRef.current!;
     const actions = sm.exitTimeScramble();
     executeSyncActions(actions);
-    const snap = syncSnapshot();
-    const eng = visionEngineRef.current;
-    if (eng instanceof SimulatedCameraEngine) {
-      eng.reset(snap.currentFen);
-      setSimPhysicalFen(snap.currentFen);
-    }
+    syncSnapshot();
   }, [executeSyncActions, syncSnapshot]);
 
   const submitManualBoardMove = useCallback(
@@ -2048,12 +2082,7 @@ export function useOtbGameController(): OtbGameController {
       if (actions.length > 0) {
         executeSyncActions(actions);
       }
-      const snap = syncSnapshot();
-      const eng = visionEngineRef.current;
-      if (result.ok && eng instanceof SimulatedCameraEngine) {
-        eng.reset(snap.currentFen);
-        setSimPhysicalFen(snap.currentFen);
-      }
+      syncSnapshot();
       return { ok: result.ok, error: result.error };
     },
     [executeSyncActions, syncSnapshot, unlockAudio]
@@ -2149,105 +2178,6 @@ export function useOtbGameController(): OtbGameController {
       await releaseWakeLock();
     }
   }, [wakeLockEnabled, acquireWakeLock, releaseWakeLock]);
-
-  // Simulated Camera Dry-Run controls
-  const simInjectPlayerMove = useCallback(
-    (uci: string): { ok: boolean; error?: string } => {
-      void unlockAudio();
-      const eng = visionEngineRef.current;
-      if (!(eng instanceof SimulatedCameraEngine)) {
-        return { ok: false, error: 'Switch CV Engine to Simulated to inject physical moves.' };
-      }
-      const snap = stateMachineRef.current!.getSnapshot();
-      const res = eng.injectMove(uci, snap.currentFen);
-      setSimPhysicalFen(eng.getPhysicalFen());
-      return { ok: res.ok, error: res.error };
-    },
-    [unlockAudio]
-  );
-
-  const simPlaceOpponentCorrectly = useCallback(() => {
-    void unlockAudio();
-    const eng = visionEngineRef.current;
-    const snap = stateMachineRef.current!.getSnapshot();
-    if (!(eng instanceof SimulatedCameraEngine) || !snap.pendingOpponent) return;
-    eng.setPhysicalFen(snap.pendingOpponent.move.fenAfter);
-    setSimPhysicalFen(eng.getPhysicalFen());
-  }, [unlockAudio]);
-
-  const simPlaceOpponentWrongSquare = useCallback(() => {
-    void unlockAudio();
-    const eng = visionEngineRef.current;
-    const snap = stateMachineRef.current!.getSnapshot();
-    if (!(eng instanceof SimulatedCameraEngine) || !snap.pendingOpponent) return;
-    const move = snap.pendingOpponent.move;
-    // Start from currentFen so the wrong move is unmistakably wrong (shifted by 1 file or rank)
-    eng.setPhysicalFen(snap.currentFen);
-    const toFile = move.to.charCodeAt(0) - 97;
-    const toRank = Number(move.to[1]);
-    const altFile = toFile < 7 ? toFile + 1 : toFile - 1;
-    const altRank = toRank > 1 && altFile === toFile ? toRank - 1 : toRank;
-    const wrongTo = `${String.fromCharCode(97 + altFile)}${altRank}`;
-    const finalWrongTo = wrongTo === move.from ? `${String.fromCharCode(97 + altFile)}${toRank === 8 ? 7 : toRank + 1}` : wrongTo;
-    eng.injectWrongMove(move.from, finalWrongTo);
-    setSimPhysicalFen(eng.getPhysicalFen());
-  }, [unlockAudio]);
-
-  const simHalfCompleteCastling = useCallback(() => {
-    void unlockAudio();
-    const eng = visionEngineRef.current;
-    const snap = stateMachineRef.current!.getSnapshot();
-    if (!(eng instanceof SimulatedCameraEngine)) return;
-
-    if (snap.pendingOpponent) {
-      const m = snap.pendingOpponent.move;
-      eng.setPhysicalFen(snap.currentFen);
-      if (m.flags.includes('k') || m.flags.includes('q')) {
-        const side = m.flags.includes('k') ? 'k' : 'q';
-        eng.injectPartialCastle(side, m.color, 'king');
-        setSimPhysicalFen(eng.getPhysicalFen());
-        return;
-      }
-      // Even if opponent didn't castle, demonstrate partial-castle state cleanly if king is on e1/e8
-      const color: PlayerColor = m.color;
-      const res = eng.injectPartialCastle('k', color, 'king');
-      if (!res.ok) {
-        eng.injectWrongMove(m.from, m.to === 'e4' ? 'e3' : 'd5');
-      }
-      setSimPhysicalFen(eng.getPhysicalFen());
-      return;
-    }
-
-    // During player turn: move player's king e1->g1 (or e8->g8) without moving rook
-    eng.setPhysicalFen(snap.currentFen);
-    const res = eng.injectPartialCastle('k', snap.playerColor, 'king');
-    if (res.ok) {
-      setSimPhysicalFen(eng.getPhysicalFen());
-    }
-  }, [unlockAudio]);
-
-  const simToggleHand = useCallback((present: boolean) => {
-    const eng = visionEngineRef.current;
-    if (!(eng instanceof SimulatedCameraEngine)) return;
-    eng.setHandPresent(present);
-    setSimHandPresent(present);
-  }, []);
-
-  const simUndoToReference = useCallback(() => {
-    const eng = visionEngineRef.current;
-    if (!(eng instanceof SimulatedCameraEngine)) return;
-    eng.injectUndoToReference();
-    setSimPhysicalFen(eng.getPhysicalFen());
-  }, []);
-
-  const simSyncPhysicalToLogical = useCallback(() => {
-    const eng = visionEngineRef.current;
-    if (!(eng instanceof SimulatedCameraEngine)) return;
-    const fen = stateMachineRef.current!.getSnapshot().currentFen;
-    eng.reset(fen);
-    setSimPhysicalFen(fen);
-    setSimHandPresent(false);
-  }, []);
 
   const clearShadowComparisonLog = useCallback(() => {
     setShadowComparisonLog([]);
@@ -2372,6 +2302,7 @@ export function useOtbGameController(): OtbGameController {
     lichessAccount,
     lichessOngoingGames,
     lichessChallenges,
+    lichessOutgoingChallenges,
     lichessRateLimitSec,
     lichessTokenInput,
     setLichessTokenInput,
@@ -2380,6 +2311,7 @@ export function useOtbGameController(): OtbGameController {
     lichessLogout,
     lichessReconnectOngoing,
     lichessCancelSeek,
+    lichessCancelChallenge,
     lichessAcceptChallenge,
     lichessDeclineChallenge,
 
@@ -2471,15 +2403,5 @@ export function useOtbGameController(): OtbGameController {
     dismissBoardSetupCheck,
     visionInvocationLog,
     clearVisionInvocationLog,
-
-    simPhysicalFen,
-    simHandPresent,
-    simInjectPlayerMove,
-    simPlaceOpponentCorrectly,
-    simPlaceOpponentWrongSquare,
-    simHalfCompleteCastling,
-    simToggleHand,
-    simUndoToReference,
-    simSyncPhysicalToLogical,
   };
 }

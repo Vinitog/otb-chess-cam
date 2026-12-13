@@ -267,13 +267,15 @@ export type Maia3WorkerResponse =
  * Elo Clamping & Square Indexing (a1 = 0 .. h8 = 63)
  * ========================================================================== */
 
+export const DEFAULT_MAIA3_ELO = 1000;
+
 export function clampMaia3Elo(elo: number): number {
-  if (!Number.isFinite(elo)) return 1500;
+  if (!Number.isFinite(elo)) return DEFAULT_MAIA3_ELO;
   return Math.max(MAIA3_ELO_MIN, Math.min(MAIA3_ELO_MAX, Math.round(elo)));
 }
 
 export function clampModelElo(elo: number): number {
-  if (!Number.isFinite(elo)) return 1500;
+  if (!Number.isFinite(elo)) return DEFAULT_MAIA3_ELO;
   return Math.max(MAIA3_MODEL_ELO_MIN, Math.min(MAIA3_MODEL_ELO_MAX, elo));
 }
 
@@ -834,7 +836,7 @@ const EXTENDED_CENTER = new Set(['c3', 'd3', 'e3', 'f3', 'c4', 'f4', 'c5', 'f5',
  */
 export function selectHeuristicFallbackMove(
   fen: string,
-  elo = 1500,
+  elo = DEFAULT_MAIA3_ELO,
   options: Maia3SamplingOptions = {}
 ): Maia3InferenceResult {
   const pos = prepareMaia3Position(fen);

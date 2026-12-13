@@ -2,7 +2,6 @@ import type {
   MoveDetail,
 } from '../../types/index.ts';
 import {
-  SimulatedCameraEngine,
   buildShadowLogEntry,
   compareVlmPlacementWithGame,
   computeBoardFingerprint,
@@ -65,7 +64,6 @@ export async function runAiVisionTaskImpl(
     cameraReqIdRef,
     captureRefNextFrameRef,
     cornerEpochRef,
-    engineIdRef,
     cornersRef,
     isBoardCalibratedRef,
     orientationRef,
@@ -126,9 +124,7 @@ export async function runAiVisionTaskImpl(
 
   const isCameraOrEngineStale = () =>
     !streamRef.current ||
-    cameraReqIdRef.current !== startCameraReqId ||
-    engineIdRef.current === 'simulated' ||
-    visionEngineRef.current instanceof SimulatedCameraEngine;
+    cameraReqIdRef.current !== startCameraReqId;
 
   const recordShadow = (r: Awaited<ReturnType<typeof requestVisionProxy>>) => {
     const shadowEntry = buildShadowLogEntry(r);

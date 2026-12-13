@@ -210,6 +210,7 @@ export interface LichessChallengeInfo {
   color?: 'white' | 'black' | 'random';
   finalColor?: 'white' | 'black';
   perf?: { icon?: string; name?: string };
+  direction?: 'in' | 'out';
 }
 
 export interface LichessGameFullMessage {
@@ -845,6 +846,8 @@ export class LichessPlatformAdapter implements PlatformAdapter {
 
   private ongoingGames = new Map<string, LichessOngoingGame>();
   private incomingChallenges = new Map<string, LichessChallengeInfo>();
+  private outgoingChallenges = new Map<string, LichessChallengeInfo>();
+  private acceptedChallengeIds = new Set<string>();
   private detachedGameIds = new Set<string>();
 
   private rateLimitedUntilMs = 0;
@@ -1170,6 +1173,7 @@ export class LichessPlatformAdapter implements PlatformAdapter {
     this.setPersonalToken(null);
     this.ongoingGames.clear();
     this.incomingChallenges.clear();
+    this.outgoingChallenges.clear();
     this.clearTransientOAuthStorage();
   }
 
@@ -1226,6 +1230,10 @@ export class LichessPlatformAdapter implements PlatformAdapter {
 
   public getIncomingChallenges(): LichessChallengeInfo[] {
     return Array.from(this.incomingChallenges.values());
+  }
+
+  public getOutgoingChallenges(): LichessChallengeInfo[] {
+    return Array.from(this.outgoingChallenges.values());
   }
 
   public getActiveGameId(): string | null {
@@ -1332,6 +1340,8 @@ export class LichessPlatformAdapter implements PlatformAdapter {
     this.activeChallengeId = null;
     this.ongoingGames.clear();
     this.incomingChallenges.clear();
+    this.outgoingChallenges.clear();
+    this.acceptedChallengeIds.clear();
     this.detachedGameIds.clear();
 
     if (wasConnected) {
@@ -1556,6 +1566,26 @@ export class LichessPlatformAdapter implements PlatformAdapter {
     return openPromise;
   }
 
+  private isOutgoingChallenge(challenge: LichessChallengeInfo): boolean {
+    if (challenge.direction === 'out') return true;
+    if (challenge.direction === 'in') return false;
+    if (this.outgoingChallenges.has(challenge.id)) return true;
+    if (this.activeChallengeId && challenge.id === this.activeChallengeId) return true;
+    const myId = this.accountInfo?.id?.toLowerCase();
+    const challengerId = challenge.challenger?.id?.toLowerCase();
+    if (myId && challengerId && challengerId === myId) return true;
+    const myUsername = this.accountInfo?.username?.toLowerCase();
+    const challengerName = challenge.challenger?.name?.toLowerCase();
+    if (myUsername && challengerName && challengerName === myUsername) return true;
+    return false;
+  }
+
+  private syncActiveChallengeIdAfterRemove(removedId: string): void {
+    if (this.activeChallengeId === removedId) {
+      this.activeChallengeId = this.outgoingChallenges.keys().next().value ?? null;
+    }
+  }
+
   private handleEventStreamMessage(msg: LichessEventStreamMessage): void {
     switch (msg.type) {
       case 'gameStart': {
@@ -1564,11 +1594,17 @@ export class LichessPlatformAdapter implements PlatformAdapter {
         const gameId = rawGame.gameId ?? rawGame.id;
         if (!gameId) return;
 
+        // A started game resolves any pending incoming or outgoing challenge with the same id
+        this.incomingChallenges.delete(gameId);
+        this.outgoingChallenges.delete(gameId);
+        this.syncActiveChallengeIdAfterRemove(gameId);
+
         const normalized: LichessOngoingGame = { ...rawGame, gameId };
         this.ongoingGames.set(gameId, normalized);
 
         // Board API compatibility check
         if (normalized.compat && normalized.compat.board === false) {
+          this.acceptedChallengeIds.delete(gameId);
           this.emit({
             type: 'error',
             message: `Ongoing game ${gameId} is not compatible with Lichess Board API (e.g. Bullet/Blitz tournament).`,
@@ -1579,13 +1615,14 @@ export class LichessPlatformAdapter implements PlatformAdapter {
 
         // Reject / skip auto-attach for unsupported chess variants (e.g. Chess960, Crazyhouse, Antichess)
         if (!isSupportedVariant(normalized.variant)) {
+          this.acceptedChallengeIds.delete(gameId);
           if (
             this.pendingStartWaiter &&
             this.pendingStartWaiter.expectedChallengeId === gameId
           ) {
             const waiter = this.pendingStartWaiter;
             this.pendingStartWaiter = null;
-            this.activeChallengeId = null;
+            this.syncActiveChallengeIdAfterRemove(gameId);
             const err = new LichessApiError(
               `Game ${gameId} uses unsupported variant "${normalized.variant?.name ?? normalized.variant?.key}". Only Standard and From Position are supported.`,
               400,
@@ -1594,6 +1631,13 @@ export class LichessPlatformAdapter implements PlatformAdapter {
             this.emit({ type: 'error', message: err.message, code: err.code });
             waiter.reject(err);
           }
+          return;
+        }
+
+        // If the user explicitly accepted this challenge, attach immediately even when
+        // autoAttachOngoingGames is false or another game was previously active.
+        if (this.acceptedChallengeIds.delete(gameId)) {
+          this.openGameStream(gameId, { force: true });
           return;
         }
 
@@ -1606,9 +1650,9 @@ export class LichessPlatformAdapter implements PlatformAdapter {
               : !waiter.ignoredGameIds?.has(gameId);
           if (matchesWaiter) {
             this.pendingStartWaiter = null;
-            this.activeChallengeId = null;
+            this.syncActiveChallengeIdAfterRemove(gameId);
             this.abortActiveSeekStream();
-            this.openGameStream(gameId);
+            this.openGameStream(gameId, { force: true });
             waiter.resolve(gameId);
             return;
           }
@@ -1631,6 +1675,7 @@ export class LichessPlatformAdapter implements PlatformAdapter {
         if (gameId) {
           this.ongoingGames.delete(gameId);
           this.detachedGameIds.delete(gameId);
+          this.acceptedChallengeIds.delete(gameId);
           if (
             this.activeGame &&
             this.activeGame.gameId === gameId &&
@@ -1683,7 +1728,22 @@ export class LichessPlatformAdapter implements PlatformAdapter {
 
       case 'challenge': {
         if (msg.challenge?.id) {
-          this.incomingChallenges.set(msg.challenge.id, msg.challenge);
+          if (this.isOutgoingChallenge(msg.challenge)) {
+            this.incomingChallenges.delete(msg.challenge.id);
+            this.outgoingChallenges.set(msg.challenge.id, {
+              ...msg.challenge,
+              direction: 'out',
+            });
+            if (!this.activeChallengeId) {
+              this.activeChallengeId = msg.challenge.id;
+            }
+          } else {
+            this.outgoingChallenges.delete(msg.challenge.id);
+            this.incomingChallenges.set(msg.challenge.id, {
+              ...msg.challenge,
+              direction: 'in',
+            });
+          }
           this.emitRich({ type: 'challenge', challenge: msg.challenge });
         }
         break;
@@ -1692,6 +1752,9 @@ export class LichessPlatformAdapter implements PlatformAdapter {
       case 'challengeCanceled': {
         if (msg.challenge?.id) {
           this.incomingChallenges.delete(msg.challenge.id);
+          this.outgoingChallenges.delete(msg.challenge.id);
+          this.acceptedChallengeIds.delete(msg.challenge.id);
+          this.syncActiveChallengeIdAfterRemove(msg.challenge.id);
           this.emitRich({ type: 'challengeCanceled', challenge: msg.challenge });
           if (
             this.pendingStartWaiter &&
@@ -1699,7 +1762,7 @@ export class LichessPlatformAdapter implements PlatformAdapter {
           ) {
             const waiter = this.pendingStartWaiter;
             this.pendingStartWaiter = null;
-            this.activeChallengeId = null;
+            this.syncActiveChallengeIdAfterRemove(msg.challenge.id);
             waiter.reject(
               new LichessApiError('Challenge was canceled.', 0, 'CHALLENGE_CANCELED')
             );
@@ -1710,18 +1773,29 @@ export class LichessPlatformAdapter implements PlatformAdapter {
 
       case 'challengeDeclined': {
         if (msg.challenge?.id) {
+          const prior =
+            this.outgoingChallenges.get(msg.challenge.id) ??
+            this.incomingChallenges.get(msg.challenge.id);
           this.incomingChallenges.delete(msg.challenge.id);
+          this.outgoingChallenges.delete(msg.challenge.id);
+          this.acceptedChallengeIds.delete(msg.challenge.id);
+          this.syncActiveChallengeIdAfterRemove(msg.challenge.id);
           this.emitRich({ type: 'challengeDeclined', challenge: msg.challenge });
-          const reason = `Challenge ${msg.challenge.id} was declined.`;
-          this.emit({ type: 'error', message: reason, code: 'CHALLENGE_DECLINED' });
-          if (
+          const targetName = prior?.destUser?.name ?? msg.challenge.destUser?.name;
+          const reason = targetName
+            ? `Challenge to ${targetName} was declined.`
+            : 'Challenge was declined.';
+          const hasMatchingWaiter = Boolean(
             this.pendingStartWaiter &&
-            this.pendingStartWaiter.expectedChallengeId === msg.challenge.id
-          ) {
-            const waiter = this.pendingStartWaiter;
+              this.pendingStartWaiter.expectedChallengeId === msg.challenge.id
+          );
+          if (hasMatchingWaiter) {
+            const waiter = this.pendingStartWaiter!;
             this.pendingStartWaiter = null;
-            this.activeChallengeId = null;
+            this.syncActiveChallengeIdAfterRemove(msg.challenge.id);
             waiter.reject(new LichessApiError(reason, 0, 'CHALLENGE_DECLINED'));
+          } else {
+            this.emit({ type: 'error', message: reason, code: 'CHALLENGE_DECLINED' });
           }
         }
         break;
@@ -1768,7 +1842,7 @@ export class LichessPlatformAdapter implements PlatformAdapter {
       }
     }
 
-    this.openGameStream(targetId);
+    this.openGameStream(targetId, { force: true });
     return { gameId: targetId };
   }
 
@@ -1791,11 +1865,12 @@ export class LichessPlatformAdapter implements PlatformAdapter {
 
   /**
    * Open the NDJSON stream for a specific Board API game.
-   * Safe to call multiple times for the same gameId (deduped).
+   * Safe to call multiple times for the same gameId (deduped unless `force: true`).
    */
-  public openGameStream(gameId: string): void {
+  public openGameStream(gameId: string, options?: { force?: boolean }): void {
     this.detachedGameIds.delete(gameId);
     if (
+      !options?.force &&
       this.activeGameId === gameId &&
       this.gameStreamController &&
       !this.gameStreamController.signal.aborted
@@ -2497,7 +2572,10 @@ export class LichessPlatformAdapter implements PlatformAdapter {
           body: params.toString(),
         }
       );
-      return (await res.json()) as { id?: string; challenge?: { id?: string } };
+      return (await res.json()) as {
+        id?: string;
+        challenge?: LichessChallengeInfo;
+      };
     });
 
     const challengeId = data.challenge?.id ?? data.id;
@@ -2509,19 +2587,49 @@ export class LichessPlatformAdapter implements PlatformAdapter {
       );
     }
 
+    const outgoingInfo: LichessChallengeInfo = {
+      ...(data.challenge ?? {}),
+      id: challengeId,
+      direction: 'out',
+      destUser: data.challenge?.destUser ?? { name: username },
+      challenger:
+        data.challenge?.challenger ??
+        (this.accountInfo
+          ? { id: this.accountInfo.id, name: this.accountInfo.username }
+          : undefined),
+      rated: data.challenge?.rated ?? Boolean(config.timeControl?.rated),
+      color: data.challenge?.color ?? config.color ?? 'random',
+      timeControl:
+        data.challenge?.timeControl ??
+        (config.timeControl
+          ? {
+              type: 'clock',
+              limit: Math.round(config.timeControl.initialSeconds),
+              increment: Math.round(config.timeControl.incrementSeconds),
+              show: `${Math.round(config.timeControl.initialSeconds / 60)}+${Math.round(config.timeControl.incrementSeconds)}`,
+            }
+          : { type: 'unlimited' }),
+    };
+
+    // If the game already appeared on /api/stream/event before this line ran, attach immediately
+    // without inserting a stale outgoing challenge or emitting challenge_sent.
+    if (this.ongoingGames.has(challengeId)) {
+      this.incomingChallenges.delete(challengeId);
+      this.outgoingChallenges.delete(challengeId);
+      this.syncActiveChallengeIdAfterRemove(challengeId);
+      this.openGameStream(challengeId, { force: true });
+      return { gameId: challengeId };
+    }
+
     this.activeChallengeId = challengeId;
+    this.incomingChallenges.delete(challengeId);
+    this.outgoingChallenges.set(challengeId, outgoingInfo);
     this.emitRich({
       type: 'status',
       status: 'challenge_sent',
       challengeId,
       message: `Challenge sent to ${username}. Waiting for acceptance...`,
     });
-
-    // If the game already appeared on /api/stream/event before this line ran
-    if (this.ongoingGames.has(challengeId)) {
-      this.openGameStream(challengeId);
-      return { gameId: challengeId };
-    }
 
     const gameId = await new Promise<string>((resolve, reject) => {
       if (this.pendingStartWaiter) {
@@ -2543,40 +2651,95 @@ export class LichessPlatformAdapter implements PlatformAdapter {
     const targetId = challengeId ?? this.activeChallengeId;
     if (!targetId) return;
 
-    await this.enqueueRequest(async () => {
-      await this.authorizedFetch(`/api/challenge/${encodeURIComponent(targetId)}/cancel`, {
-        method: 'POST',
-      });
-    });
+    const cleanupLocal = () => {
+      const canceledChallenge =
+        this.outgoingChallenges.get(targetId) ??
+        this.incomingChallenges.get(targetId) ??
+        { id: targetId };
+      this.outgoingChallenges.delete(targetId);
+      this.incomingChallenges.delete(targetId);
+      this.acceptedChallengeIds.delete(targetId);
+      this.syncActiveChallengeIdAfterRemove(targetId);
+      if (this.pendingStartWaiter?.expectedChallengeId === targetId) {
+        const waiter = this.pendingStartWaiter;
+        this.pendingStartWaiter = null;
+        waiter.reject(new LichessApiError('Challenge canceled by user.', 0, 'CHALLENGE_CANCELED'));
+      }
+      this.emitRich({ type: 'challengeCanceled', challenge: canceledChallenge });
+    };
 
-    if (this.activeChallengeId === targetId) {
-      this.activeChallengeId = null;
+    try {
+      await this.enqueueRequest(async () => {
+        await this.authorizedFetch(`/api/challenge/${encodeURIComponent(targetId)}/cancel`, {
+          method: 'POST',
+        });
+      });
+    } catch (err) {
+      // If the challenge already expired or was closed remotely (404/400), clean up local UI state
+      // so the user is never permanently locked out of sending a new friend challenge.
+      if (err instanceof LichessApiError && (err.status === 404 || err.status === 400)) {
+        cleanupLocal();
+        return;
+      }
+      throw err;
     }
-    if (this.pendingStartWaiter?.expectedChallengeId === targetId) {
-      const waiter = this.pendingStartWaiter;
-      this.pendingStartWaiter = null;
-      waiter.reject(new LichessApiError('Challenge canceled by user.', 0, 'CHALLENGE_CANCELED'));
-    }
+
+    cleanupLocal();
   }
 
   public async acceptChallenge(challengeId: string): Promise<void> {
-    await this.enqueueRequest(async () => {
-      await this.authorizedFetch(`/api/challenge/${encodeURIComponent(challengeId)}/accept`, {
-        method: 'POST',
+    // Supersede any dangling outgoing-challenge waiter so accepting a friend's invite
+    // never triggers a spurious "Could not start game" error later if the old invite is declined.
+    if (this.pendingStartWaiter) {
+      const waiter = this.pendingStartWaiter;
+      this.pendingStartWaiter = null;
+      waiter.reject(new LichessApiError('Superseded by accepting a challenge.', 0, 'SUPERSEDED'));
+    }
+
+    this.acceptedChallengeIds.add(challengeId);
+    try {
+      await this.enqueueRequest(async () => {
+        await this.authorizedFetch(`/api/challenge/${encodeURIComponent(challengeId)}/accept`, {
+          method: 'POST',
+        });
       });
-    });
+    } catch (err) {
+      this.acceptedChallengeIds.delete(challengeId);
+      if (err instanceof LichessApiError && (err.status === 404 || err.status === 400)) {
+        const stale = this.incomingChallenges.get(challengeId) ?? { id: challengeId };
+        this.incomingChallenges.delete(challengeId);
+        this.emitRich({ type: 'challengeCanceled', challenge: stale });
+      }
+      throw err;
+    }
+
     this.incomingChallenges.delete(challengeId);
+    // If gameStart already arrived on /api/stream/event before POST /accept resolved, attach now
+    if (this.ongoingGames.has(challengeId)) {
+      this.acceptedChallengeIds.delete(challengeId);
+      this.openGameStream(challengeId, { force: true });
+    }
   }
 
   public async declineChallenge(challengeId: string, reason?: string): Promise<void> {
     const body = reason ? new URLSearchParams({ reason }).toString() : undefined;
-    await this.enqueueRequest(async () => {
-      await this.authorizedFetch(`/api/challenge/${encodeURIComponent(challengeId)}/decline`, {
-        method: 'POST',
-        headers: body ? { 'Content-Type': 'application/x-www-form-urlencoded' } : undefined,
-        body,
+    try {
+      await this.enqueueRequest(async () => {
+        await this.authorizedFetch(`/api/challenge/${encodeURIComponent(challengeId)}/decline`, {
+          method: 'POST',
+          headers: body ? { 'Content-Type': 'application/x-www-form-urlencoded' } : undefined,
+          body,
+        });
       });
-    });
+    } catch (err) {
+      if (err instanceof LichessApiError && (err.status === 404 || err.status === 400)) {
+        const stale = this.incomingChallenges.get(challengeId) ?? { id: challengeId };
+        this.incomingChallenges.delete(challengeId);
+        this.emitRich({ type: 'challengeCanceled', challenge: stale });
+        return;
+      }
+      throw err;
+    }
     this.incomingChallenges.delete(challengeId);
   }
 

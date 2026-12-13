@@ -76,6 +76,15 @@
   --sq-coord-on-dark: #f1f5f9;
 }
 
+.theme-brass,
+.board-theme-brass,
+.swatch-brass {
+  --sq-light: #ece3cf;
+  --sq-dark: #383e4a;
+  --sq-coord-on-light: #2b2720;
+  --sq-coord-on-dark: #f4dca6;
+}
+
 *,
 *::before,
 *::after {
@@ -315,11 +324,6 @@ code {
 .flow-ready-bar.is-ready {
   border-color: rgba(16, 185, 129, 0.38);
   background: rgba(16, 185, 129, 0.08);
-}
-
-.flow-ready-bar.is-sim {
-  border-color: rgba(56, 189, 248, 0.34);
-  background: rgba(56, 189, 248, 0.08);
 }
 
 .flow-ready-left {
@@ -1231,24 +1235,6 @@ code {
 .drawer-collapse-inner {
   overflow: hidden;
   min-height: 0;
-}
-
-/* ============================================================================
- * Simulated Dry-Run Dock
- * ========================================================================== */
-
-.sim-dock {
-  border-color: rgba(56, 189, 248, 0.32);
-  background: linear-gradient(180deg, rgba(14, 24, 38, 0.92), var(--bg-surface));
-  display: flex;
-  flex-direction: column;
-  gap: 0.75rem;
-}
-
-.sim-btn-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
-  gap: 0.5rem;
 }
 
 /* ============================================================================
@@ -2809,6 +2795,434 @@ a.btn {
 }
 
 /* ============================================================================
+ * Phase 1–3 Principal UX Upgrades (Aura, Ghost Piece, Undo Ring, Moves, Lobby)
+ * ========================================================================== */
+
+/* Compact Board Locked Ready Bar Mini 4x4 Preview Badge */
+.ready-board-badge {
+  position: relative;
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.9);
+  border: 1px solid rgba(52, 211, 153, 0.45);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  box-shadow: 0 0 14px rgba(16, 185, 129, 0.22);
+}
+
+.ready-board-mini-grid {
+  width: 22px;
+  height: 22px;
+  border-radius: 4px;
+  overflow: hidden;
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  grid-template-rows: repeat(4, 1fr);
+}
+
+.ready-board-mini-grid .mini-sq-light {
+  background: var(--sq-light, #e3d8c1);
+}
+
+.ready-board-mini-grid .mini-sq-dark {
+  background: var(--sq-dark, #4d6e4d);
+}
+
+.ready-board-dot {
+  position: absolute;
+  top: -2px;
+  right: -2px;
+  width: 9px;
+  height: 9px;
+  border-radius: 999px;
+  background: var(--emerald);
+  border: 2px solid #09131c;
+  box-shadow: 0 0 8px rgba(52, 211, 153, 0.85);
+}
+
+/* 1-tap side orientation compass inside Camera viewport */
+.camera-compass-pill {
+  position: absolute;
+  top: 0.65rem;
+  right: 0.65rem;
+  z-index: 6;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.32rem;
+  padding: 0.34rem 0.68rem;
+  border-radius: 999px;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  background: rgba(2, 6, 23, 0.76);
+  backdrop-filter: blur(8px);
+  color: var(--text-primary);
+  font-size: 0.72rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.camera-compass-pill:hover {
+  border-color: var(--cyan);
+  background: rgba(15, 23, 42, 0.92);
+}
+
+/* Dual-Board 2x Overboard visual link banner in Lichess Friend tab */
+.dual-board-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.35rem;
+  padding: 0.65rem 0.85rem;
+  border-radius: 14px;
+  background: linear-gradient(135deg, rgba(15, 23, 42, 0.92), rgba(14, 30, 52, 0.88));
+  border: 1px solid rgba(56, 189, 248, 0.28);
+}
+
+.dual-board-node {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.2rem;
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: var(--text-secondary);
+  min-width: 68px;
+}
+
+.dual-board-node.is-local {
+  color: var(--emerald);
+}
+
+.dual-board-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 1.05rem;
+  background: rgba(30, 41, 59, 0.85);
+  border: 1px solid rgba(148, 163, 184, 0.3);
+}
+
+.dual-board-node.is-local .dual-board-icon {
+  background: rgba(16, 185, 129, 0.14);
+  border-color: rgba(52, 211, 153, 0.48);
+  box-shadow: 0 0 14px rgba(16, 185, 129, 0.22);
+}
+
+.dual-board-arc-svg {
+  flex: 1;
+  height: 44px;
+  max-width: 170px;
+}
+
+.dual-board-arc-flow {
+  stroke-dasharray: 7 7;
+  animation: dual-arc-flow 1.8s linear infinite;
+}
+
+@keyframes dual-arc-flow {
+  from {
+    stroke-dashoffset: 28;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.subcard-amber {
+  border-color: rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.08);
+}
+
+.subcard-cyan {
+  border-color: rgba(56, 189, 248, 0.42);
+  background: rgba(56, 189, 248, 0.07);
+}
+
+/* Ambient Peripheral Edge-Aura around Active Game Stage */
+.flow-play {
+  position: relative;
+  border-radius: 20px;
+  transition: box-shadow 360ms ease;
+}
+
+.flow-play.aura-emerald {
+  box-shadow: inset 0 1px 0 rgba(52, 211, 153, 0.26), 0 0 42px -18px rgba(16, 185, 129, 0.42);
+}
+
+.flow-play.aura-cyan {
+  box-shadow: inset 0 1px 0 rgba(56, 189, 248, 0.28), 0 0 42px -18px rgba(56, 189, 248, 0.45);
+}
+
+.flow-play.aura-amber {
+  box-shadow: inset 0 1px 0 rgba(251, 191, 36, 0.34), 0 0 48px -16px rgba(245, 158, 11, 0.52);
+}
+
+.flow-play.aura-indigo {
+  box-shadow: inset 0 1px 0 rgba(129, 140, 248, 0.26), 0 0 40px -18px rgba(99, 102, 241, 0.4);
+}
+
+.flow-play.aura-rose {
+  box-shadow: inset 0 1px 0 rgba(251, 113, 133, 0.36), 0 0 48px -16px rgba(244, 63, 94, 0.52);
+}
+
+.flow-play.aura-purple {
+  box-shadow: inset 0 1px 0 rgba(192, 132, 252, 0.32), 0 0 44px -16px rgba(168, 85, 247, 0.48);
+}
+
+.flow-play.aura-victory {
+  box-shadow: inset 0 1px 0 rgba(250, 204, 21, 0.42), 0 0 54px -14px rgba(250, 204, 21, 0.48);
+}
+
+/* Move number prefix (e.g. "2...", "3.") */
+.move-num-prefix {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-weight: 700;
+  opacity: 0.78;
+}
+
+/* Short-Notation Live Voice Waveform Pill */
+.voice-wave-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.2rem 0.6rem;
+  border-radius: 999px;
+  border: 1px solid rgba(251, 191, 36, 0.45);
+  background: rgba(245, 158, 11, 0.18);
+  color: #fde68a;
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  text-transform: none;
+  cursor: pointer;
+  transition: background 140ms ease, transform 120ms ease;
+}
+
+.voice-wave-pill:hover {
+  background: rgba(245, 158, 11, 0.28);
+}
+
+.voice-wave-pill:active {
+  transform: scale(0.97);
+}
+
+.voice-wave-bars {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 11px;
+}
+
+.voice-wave-bars span {
+  display: inline-block;
+  width: 2.5px;
+  height: 9px;
+  border-radius: 999px;
+  background: #fbbf24;
+  animation: voice-wave-bounce 1.05s ease-in-out infinite;
+}
+
+.voice-wave-bars span:nth-child(2) {
+  height: 11px;
+  animation-delay: 160ms;
+}
+
+.voice-wave-bars span:nth-child(3) {
+  height: 7px;
+  animation-delay: 320ms;
+}
+
+@keyframes voice-wave-bounce {
+  0%,
+  100% {
+    transform: scaleY(0.42);
+    opacity: 0.65;
+  }
+  50% {
+    transform: scaleY(1);
+    opacity: 1;
+  }
+}
+
+/* Radial SVG Undo Countdown Ring in PENDING_SEND */
+.undo-ring-row {
+  display: flex;
+  align-items: center;
+  gap: 0.85rem;
+}
+
+.undo-ring-wrap {
+  position: relative;
+  width: 52px;
+  height: 52px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.undo-ring-svg {
+  width: 52px;
+  height: 52px;
+  transform: rotate(-90deg);
+}
+
+.undo-ring-progress {
+  transition: stroke-dashoffset 80ms linear;
+}
+
+.undo-ring-san {
+  position: absolute;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.72rem;
+  font-weight: 800;
+  color: #bae6fd;
+  letter-spacing: -0.02em;
+}
+
+.undo-ring-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 0.12rem;
+  min-width: 0;
+}
+
+/* Bobbing Ghost Piece & Surgical Mismatch Spotlight on ChessBoard2D */
+.board-ghost-piece {
+  position: absolute;
+  inset: 5%;
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0.64;
+  pointer-events: none;
+  filter: drop-shadow(0 0 8px rgba(245, 158, 11, 0.75));
+  animation: ghost-piece-bob 1.5s ease-in-out infinite;
+}
+
+.sq-ghost-target {
+  box-shadow: inset 0 0 0 2.5px rgba(245, 158, 11, 0.82);
+}
+
+@keyframes ghost-piece-bob {
+  0%,
+  100% {
+    transform: translateY(0) scale(0.95);
+    opacity: 0.56;
+  }
+  50% {
+    transform: translateY(-4%) scale(1.02);
+    opacity: 0.86;
+  }
+}
+
+.board-sq.sq-spotlight-dim {
+  filter: brightness(0.45) saturate(0.65);
+  transition: filter 200ms ease;
+}
+
+.chessboard-arrow-origin {
+  filter: drop-shadow(0 0 2px rgba(0, 0, 0, 0.45));
+}
+
+/* Collapsible Game Moves Drawer Directly Below Board */
+.board-moves-drawer {
+  border-radius: 12px;
+  border: 1px solid var(--border-subtle);
+  background: rgba(15, 23, 42, 0.78);
+  overflow: hidden;
+}
+
+.board-moves-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0.55rem 0.8rem;
+  background: transparent;
+  border: 0;
+  color: var(--text-secondary);
+  font-size: 0.8rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: color 140ms ease, background 140ms ease;
+}
+
+.board-moves-toggle:hover {
+  color: var(--text-primary);
+  background: rgba(30, 41, 59, 0.45);
+}
+
+.board-moves-count {
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.board-moves-toggle-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  font-size: 0.74rem;
+  color: var(--text-muted);
+}
+
+.board-moves-collapse {
+  margin-top: 0;
+}
+
+.board-moves-body {
+  padding: 0.55rem 0.8rem 0.7rem;
+  border-top: 1px solid rgba(148, 163, 184, 0.14);
+  max-height: 132px;
+  overflow-y: auto;
+}
+
+.move-pair-chip.is-latest {
+  background: rgba(56, 189, 248, 0.16);
+  border-color: rgba(56, 189, 248, 0.42);
+  color: #e0f2fe;
+}
+
+.move-pair-num {
+  opacity: 0.65;
+}
+
+/* Victory Confetti Particles */
+.victory-confetti {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 20;
+}
+
+.confetti-piece {
+  position: absolute;
+  top: -10px;
+  width: 7px;
+  height: 7px;
+  animation: confetti-fall 2.2s linear infinite;
+}
+
+@keyframes confetti-fall {
+  0% {
+    transform: translateY(-10px) rotate(0deg);
+    opacity: 0.95;
+  }
+  100% {
+    transform: translateY(280px) rotate(360deg);
+    opacity: 0;
+  }
+}
+
+/* ============================================================================
  * Reduced Motion Accessibility
  * ========================================================================== */
 
@@ -2828,6 +3242,10 @@ a.btn {
   .chessboard-arrow-layer.arrow-animate .chessboard-arrow-line,
   .chessboard-arrow-layer.arrow-animate .chessboard-arrow-head,
   .chessboard-arrow-layer.arrow-pulse,
+  .board-ghost-piece,
+  .voice-wave-bars span,
+  .dual-board-arc-flow,
+  .confetti-piece,
   .board-sq.sq-in-check::before,
   .sq-mismatch,
   .clock-readout.low-time,
@@ -2843,7 +3261,8 @@ a.btn {
     animation: none !important;
   }
 
-  .scan-line-sweep {
+  .scan-line-sweep,
+  .victory-confetti {
     display: none !important;
   }
 
@@ -2857,7 +3276,8 @@ a.btn {
 
   .drawer-collapse,
   .progress-fill,
-  .vf-stillness-fill {
+  .vf-stillness-fill,
+  .undo-ring-progress {
     transition-duration: 0.01ms !important;
     transition-delay: 0ms !important;
   }
@@ -2867,6 +3287,7 @@ a.btn {
   .seg-tab:active:not(:disabled),
   .top-pill-btn:active:not(:disabled),
   .voice-style-chip:active,
+  .voice-wave-pill:active,
   .theme-swatch-btn:active,
   .choice-card:active:not(:disabled),
   .icon-btn:active:not(:disabled),
