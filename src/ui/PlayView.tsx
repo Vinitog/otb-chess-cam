@@ -1645,7 +1645,21 @@ export function PlayView({
     );
   }
 
-  const bannerKey = `${snapshot.phase}-${snapshot.pendingOpponent?.move.uci ?? ''}`;
+  const isCameraShiftBanner =
+    controller.cameraShiftDetected &&
+    controller.cameraActive &&
+    (snapshot.phase === 'YOUR_TURN' ||
+      snapshot.phase === 'AWAITING_OPPONENT_EXECUTION' ||
+      snapshot.phase === 'MISMATCH_RECOVERY');
+
+  const bannerGroup =
+    isCameraShiftBanner
+      ? 'CAMERA_SHIFT'
+      : snapshot.phase === 'AWAITING_OPPONENT_EXECUTION' ||
+          snapshot.phase === 'MISMATCH_RECOVERY'
+        ? 'OPPONENT_WAIT'
+        : snapshot.phase;
+  const bannerKey = `${bannerGroup}-${snapshot.pendingOpponent?.move.uci ?? ''}`;
   const showAiSyncBanner = Boolean(
     activeAiSyncResult && dismissedAiSyncTs !== activeAiSyncResult.timestamp
   );
@@ -1655,14 +1669,27 @@ export function PlayView({
       lastStartConfigRef.current.platformId === controller.platformId
   );
 
-  const auraClass =
-    snapshot.phase === 'YOUR_TURN'
+  const aiConfirmedMismatchForAura =
+    snapshot.phase === 'MISMATCH_RECOVERY' &&
+    controller.aiVisionLastResult?.syncKind === 'mismatch' &&
+    controller.aiVisionBusy === null &&
+    controller.aiVisionLastResult.timestamp >= (snapshot.pendingOpponent?.receivedAtMs ?? 0);
+  const aiCheckingMismatchQuietly =
+    snapshot.phase === 'MISMATCH_RECOVERY' &&
+    controller.cameraActive &&
+    controller.aiVisionSettings.autoEscalateOnUncertain &&
+    !controller.aiVisionError &&
+    !aiConfirmedMismatchForAura;
+
+  const auraClass = isCameraShiftBanner
+    ? 'aura-amber'
+    : snapshot.phase === 'YOUR_TURN'
       ? isHandDetected
         ? 'aura-cyan'
         : 'aura-emerald'
       : snapshot.phase === 'PENDING_SEND'
         ? 'aura-cyan'
-        : snapshot.phase === 'AWAITING_OPPONENT_EXECUTION'
+        : snapshot.phase === 'AWAITING_OPPONENT_EXECUTION' || aiCheckingMismatchQuietly
           ? 'aura-amber'
           : snapshot.phase === 'WAITING_OPPONENT_ONLINE'
             ? 'aura-indigo'
@@ -1791,7 +1818,36 @@ export function PlayView({
               aria-live="polite"
               aria-atomic="false"
             >
-              {snapshot.phase === 'AWAITING_OPPONENT_EXECUTION' && snapshot.pendingOpponent && (() => {
+              {isCameraShiftBanner && (
+                <div key={bannerKey} className="state-banner banner-amber banner-enter">
+                  <div className="banner-eyebrow">
+                    <span>
+                      <Sparkles size={14} />{' '}
+                      {controller.aiVisionBusy ? 'RECALIBRATING BOARD' : 'CAMERA SHIFTED'}
+                    </span>
+                  </div>
+                  <div className="banner-headline">
+                    {controller.aiVisionBusy
+                      ? 'Camera or board moved — re-aligning grid...'
+                      : 'Camera or board shifted — tap Recalibrate or slide it back'}
+                  </div>
+                  <div className="banner-actions">
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      disabled={controller.aiVisionBusy !== null}
+                      onClick={() =>
+                        void controller.aiResyncBoard({ alsoRecalibrate: true })
+                      }
+                    >
+                      <Sparkles size={16} />{' '}
+                      {controller.aiVisionBusy ? 'Recalibrating…' : 'Recalibrate Board'}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {!isCameraShiftBanner && snapshot.phase === 'AWAITING_OPPONENT_EXECUTION' && snapshot.pendingOpponent && (() => {
                 const oppMove = snapshot.pendingOpponent.move;
                 const oppPrefix = formatMoveNumberPrefix(oppMove, snapshot.moveHistory.length);
                 const voiceCueText =
@@ -1861,7 +1917,7 @@ export function PlayView({
                 );
               })()}
 
-              {snapshot.phase === 'YOUR_TURN' && (
+              {!isCameraShiftBanner && snapshot.phase === 'YOUR_TURN' && (
                 <div key={bannerKey} className="state-banner banner-emerald banner-enter">
                   <div className="banner-eyebrow">
                     <span>YOUR TURN</span>
@@ -1976,7 +2032,7 @@ export function PlayView({
                 );
               })()}
 
-              {snapshot.phase === 'MISMATCH_RECOVERY' &&
+              {!isCameraShiftBanner && snapshot.phase === 'MISMATCH_RECOVERY' &&
                 (() => {
                   const aiConfirmedMismatch =
                     controller.aiVisionLastResult?.syncKind === 'mismatch' &&

@@ -1422,4 +1422,70 @@ describe('GameSyncStateMachine — Adversarial review regressions (C3/M2, C5, M1
     expect(retryComboSame.result.ok).toBe(false);
     expect(smCombo.getSnapshot().phase).toBe('YOUR_TURN');
   });
+
+  it('holds candidateMove steady across 1-2 transient AMBIGUOUS frames without flickering Holding banner, and clears on sustained AMBIGUOUS or STAY', () => {
+    const sm = new GameSyncStateMachine({ outgoingStabilityMs: 600, undoWindowMs: 1500 });
+    sm.startGame({ gameId: 'g-hold-flicker', playerColor: 'w', nowMs: 0 });
+
+    const diffObs = (ts: number, sqs: Record<string, number>): BoardObservation => {
+      const scores = new Array<number>(64).fill(0.01);
+      for (const [sq, v] of Object.entries(sqs)) {
+        const file = sq.charCodeAt(0) - 97;
+        const rank = Number(sq[1]);
+        scores[(8 - rank) * 8 + file] = v;
+      }
+      return {
+        timestamp: ts,
+        probs: null,
+        diffScores: scores,
+        isHandPresent: false,
+        motionScore: 0.01,
+        confidence: 0.9,
+        latencyMs: 10,
+        engineId: 'classical-diff',
+        perspectiveBleedDir: [0, -1],
+      };
+    };
+
+    // Detect e2e4 at t=100 & t=300
+    sm.onObservation(diffObs(100, { e2: 0.85, e4: 0.84 }));
+    sm.onObservation(diffObs(300, { e2: 0.85, e4: 0.84 }));
+    expect(sm.getSnapshot().candidateMove?.uci).toBe('e2e4');
+    expect(sm.getSnapshot().stabilityProgress).toBeGreaterThan(0);
+
+    // 1-2 transient AMBIGUOUS frames (e3 bleed) -> candidateMove stays held without flickering to null
+    sm.onObservation(diffObs(380, { e2: 0.85, e4: 0.84, e3: 0.8 }));
+    expect(sm.getSnapshot().candidateMove?.uci).toBe('e2e4');
+    sm.onObservation(diffObs(460, { e2: 0.85, e4: 0.84, e3: 0.8 }));
+    expect(sm.getSnapshot().candidateMove?.uci).toBe('e2e4');
+
+    // 3rd consecutive AMBIGUOUS frame clears candidateMove
+    sm.onObservation(diffObs(540, { e2: 0.85, e4: 0.84, e3: 0.8 }));
+    expect(sm.getSnapshot().candidateMove).toBeNull();
+  });
+
+  it('requires steady MATCH_PREV stability before leaving MISMATCH_RECOVERY to prevent rapid phase oscillation', () => {
+    const sm = new GameSyncStateMachine({
+      mismatchSettleMs: 500,
+      opponentVerifyStabilityMs: 400,
+    });
+    sm.startGame({ gameId: 'g-mismatch-hyst', playerColor: 'w', moves: ['e2e4'], nowMs: 0 });
+    const prevFen = sm.getSnapshot().currentFen;
+    sm.receiveOpponentMove('e7e5', 100);
+
+    // Trigger MISMATCH_RECOVERY with wrong move e7e6
+    const wrongFen = resolveUciMove(prevFen, 'e7e6')!.fenAfter;
+    sm.onObservation(obs(200, wrongFen));
+    sm.onObservation(obs(800, wrongFen));
+    expect(sm.getSnapshot().phase).toBe('MISMATCH_RECOVERY');
+
+    // Single noisy MATCH_PREV frame must NOT immediately bounce back to AWAITING_OPPONENT_EXECUTION
+    sm.onObservation(obs(900, prevFen));
+    expect(sm.getSnapshot().phase).toBe('MISMATCH_RECOVERY');
+
+    // Sustained MATCH_PREV (>= opponentVerifyStabilityMs = 400ms) cleanly returns to AWAITING_OPPONENT_EXECUTION
+    sm.onObservation(obs(1350, prevFen));
+    expect(sm.getSnapshot().phase).toBe('AWAITING_OPPONENT_EXECUTION');
+  });
 });
+

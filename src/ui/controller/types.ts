@@ -246,6 +246,7 @@ export interface OtbGameController {
   aiVisionBusy: null | 'calibrate' | 'resync' | 'periodic' | 'escalate';
   aiVisionError: string | null;
   clearAiVisionError: () => void;
+  cameraShiftDetected: boolean;
   aiVisionLastResult: AiVisionLastResult | null;
   aiVisionCallCount: number;
   shadowComparisonLog: ShadowComparisonLogEntry[];

@@ -2143,6 +2143,86 @@ export function computeMeanCornerShift(a: BoardCorners | null, b: BoardCorners |
   return sum / 4;
 }
 
+/**
+ * Detect whether the camera or physical board has shifted significantly relative to the
+ * calibrated homography grid (e.g. bumped phone stand or slid roll-up mat).
+ *
+ * Distinguishes a real geometric shift from:
+ * - Normal chess moves (2-4 changed squares; median rawGlobalDrift < 0.08)
+ * - Hand occlusion (isHandPresent === true)
+ * - Global exposure/lighting drift (diff rises mildly, but MobileNetV4 still recognizes
+ *   the expected pieces inside their calibrated squares)
+ */
+export function detectCameraShiftFromObservation(
+  obs: Pick<BoardObservation, 'isHandPresent' | 'diffScores' | 'probs' | 'rawGlobalDrift'>,
+  currentFen: string
+): boolean {
+  if (obs.isHandPresent) return false;
+  if (!obs.diffScores || obs.diffScores.length !== 64) return false;
+
+  const rawDrift = obs.rawGlobalDrift ?? 0;
+  let mildCount = 0;
+  let highCount = 0;
+  for (let i = 0; i < 64; i++) {
+    const v = obs.diffScores[i] ?? 0;
+    if (v >= 0.25) mildCount++;
+    if (v >= 0.35) highCount++;
+  }
+
+  // When MobileNetV4 probabilities are present, verify that neural piece reads ALSO
+  // disagree across many squares (ruling out global lighting/shadow drift where pieces
+  // still sit cleanly inside their calibrated cells).
+  if (obs.probs && obs.probs.length === 64) {
+    if (rawDrift < 0.22) return false;
+    if (highCount < 12 && mildCount < 20) return false;
+
+    const probScores = computeObservationSquareChangeScores(
+      { probs: obs.probs, diffScores: null },
+      currentFen
+    );
+    if (!probScores) return false;
+    let probDisagree = 0;
+    for (let i = 0; i < 64; i++) {
+      if (probScores[i] >= 0.55) probDisagree++;
+    }
+    return probDisagree >= 8;
+  }
+
+  // Classical-diff-only fallback: require stronger widespread structural shift
+  return rawDrift >= 0.28 && highCount >= 16;
+}
+
+const VLM_CAMERA_SHIFT_PATTERNS: readonly RegExp[] = [
+  /\bcamera_shifted\b/i,
+  /\b(camera|view|frame|grid|overlay|board)\b.{0,40}\b(shift(?:ed|ing)?|moved|misalign(?:ed|ment)?|drifted|off[- ]?center|out of frame)\b/i,
+  /\b(shift(?:ed|ing)?|misalign(?:ed|ment)?)\b.{0,40}\b(camera|grid|overlay|calibrat\w*|board)\b/i,
+];
+
+/**
+ * Return true when a Cloud Vision response's `issues` or `suggestedHint` explicitly
+ * reports that the camera or physical board shifted relative to the calibrated grid.
+ */
+export function isVlmCameraShiftReported(
+  issues: readonly string[] | undefined,
+  hint?: string | null
+): boolean {
+  const texts: string[] = [];
+  if (Array.isArray(issues)) {
+    for (const s of issues) {
+      if (typeof s === 'string' && s.trim()) texts.push(s);
+    }
+  }
+  if (typeof hint === 'string' && hint.trim()) {
+    texts.push(hint);
+  }
+  for (const text of texts) {
+    for (const rx of VLM_CAMERA_SHIFT_PATTERNS) {
+      if (rx.test(text)) return true;
+    }
+  }
+  return false;
+}
+
 /* ============================================================================
  * Local Checkerboard-Seam Corner Snap Refinement (Eliminates 1-3% VLM Jitter)
  * ========================================================================== */

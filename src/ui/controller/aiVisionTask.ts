@@ -87,6 +87,7 @@ export async function runAiVisionTaskImpl(
     consecutiveUnchangedRef,
     consecutiveResyncMismatchRef,
     resyncVerifiedCurrentPosKeyRef,
+    cameraShiftSinceMsRef,
     pendingVlmCommitRef,
     boardSetupCheckRef,
     setupMismatchFingerprintRef,
@@ -96,6 +97,7 @@ export async function runAiVisionTaskImpl(
     setAiVisionHealth,
     setAiVisionBusy,
     setAiVisionError,
+    setCameraShiftDetected,
     setAiVisionLastResult,
     setAiVisionCallCount,
     setShadowComparisonLog,
@@ -248,6 +250,8 @@ export async function runAiVisionTaskImpl(
           cornersUpdated = true;
           hasCalibratedWithAiRef.current = true;
           setIsBoardCalibrated(true);
+          cameraShiftSinceMsRef.current = null;
+          setCameraShiftDetected(false);
           activeCorners = finalCorners;
           // Recompute boardFp under the newly calibrated corners so Step 2's live-frame
           // staleness check & escalation fingerprint compare apples to apples!

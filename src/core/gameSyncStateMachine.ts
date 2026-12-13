@@ -205,6 +205,8 @@ export class GameSyncStateMachine {
   private needsReferenceRefresh = false;
   private stabilityProgress = 0;
   private candidateMove: MoveDetail | null = null;
+  private candidateGraceMisses = 0;
+  private candidateLastSeenAtMs: number | null = null;
   private lastObservation: GameSyncSnapshot['lastObservation'] = null;
 
   constructor(config?: Partial<GameSyncConfig>, listeners?: GameSyncListeners) {
@@ -311,6 +313,8 @@ export class GameSyncStateMachine {
     this.needsReferenceRefresh = false;
     this.stabilityProgress = 0;
     this.candidateMove = null;
+    this.candidateGraceMisses = 0;
+    this.candidateLastSeenAtMs = null;
     this.lastObservation = null;
     this.tracker.setFen(STARTING_FEN);
 
@@ -797,16 +801,33 @@ export class GameSyncStateMachine {
 
         if (evaluation.kind === 'MOVE_CANDIDATE' && evaluation.bestCandidate) {
           this.candidateMove = evaluation.bestCandidate.move;
+          this.candidateGraceMisses = 0;
+          this.candidateLastSeenAtMs = nowMs;
           this.stabilityProgress = Math.min(
             1,
             evaluation.stableDurationMs / Math.max(1, this.config.outgoingStabilityMs)
           );
 
           if (evaluation.stableDurationMs >= this.config.outgoingStabilityMs) {
+            this.candidateGraceMisses = 0;
+            this.candidateLastSeenAtMs = null;
             this.enterPendingSend(evaluation.bestCandidate.move, nowMs, actions);
           }
+        } else if (
+          evaluation.kind === 'AMBIGUOUS' &&
+          this.candidateMove !== null &&
+          this.candidateLastSeenAtMs !== null &&
+          this.candidateGraceMisses < 2 &&
+          nowMs - this.candidateLastSeenAtMs <= 350
+        ) {
+          // Tolerate 1-2 transient AMBIGUOUS frames (<= 350ms) without flickering the
+          // "Holding <move>..." banner off and back on; STAY, HAND_OCCLUDED, and MISMATCH
+          // still clear immediately.
+          this.candidateGraceMisses += 1;
         } else {
           this.candidateMove = null;
+          this.candidateGraceMisses = 0;
+          this.candidateLastSeenAtMs = null;
           this.stabilityProgress = 0;
         }
         break;
@@ -1082,7 +1103,10 @@ export class GameSyncStateMachine {
           this.mismatchSettledSinceMs = null;
           this.candidateMove = null;
           this.stabilityProgress = 0;
-          if (this.phase === 'MISMATCH_RECOVERY') {
+          if (
+            this.phase === 'MISMATCH_RECOVERY' &&
+            verify.stableDurationMs >= this.config.opponentVerifyStabilityMs
+          ) {
             this.mismatch = null;
             this.lastMismatchWarnAtMs = null;
             this.mismatchWarnCount = 0;

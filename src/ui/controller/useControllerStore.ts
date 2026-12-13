@@ -331,6 +331,9 @@ export function useControllerStore() {
   const consecutiveUnchangedRef = useRef<number>(0);
   const consecutiveResyncMismatchRef = useRef<number>(0);
   const resyncVerifiedCurrentPosKeyRef = useRef<string | null>(null);
+  const [cameraShiftDetected, setCameraShiftDetected] = useState<boolean>(false);
+  const cameraShiftSinceMsRef = useRef<number | null>(null);
+  const lastAutoRecalibrateAtRef = useRef<number>(0);
   const pendingVlmCommitRef = useRef<{
     uci: string;
     fenAfter: string;
@@ -489,6 +492,8 @@ export function useControllerStore() {
       consecutiveUnchangedRef,
       consecutiveResyncMismatchRef,
       resyncVerifiedCurrentPosKeyRef,
+      cameraShiftSinceMsRef,
+      lastAutoRecalibrateAtRef,
       pendingVlmCommitRef,
       runAiVisionTaskRef,
       runAiDisambiguateRef,
@@ -557,6 +562,7 @@ export function useControllerStore() {
       aiVisionHealthLoading,
       aiVisionBusy,
       aiVisionError,
+      cameraShiftDetected,
       aiVisionLastResult,
       aiVisionCallCount,
       shadowComparisonLog,
@@ -617,6 +623,7 @@ export function useControllerStore() {
       setAiVisionHealthLoading,
       setAiVisionBusy,
       setAiVisionError,
+      setCameraShiftDetected,
       setAiVisionLastResult,
       setAiVisionCallCount,
       setShadowComparisonLog,

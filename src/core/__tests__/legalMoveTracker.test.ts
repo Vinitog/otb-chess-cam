@@ -850,4 +850,87 @@ describe('LegalMoveTracker — Classical Diff-Map (64-square) mode', () => {
     );
     expect(futureOppResult.kind).toBe('MATCH_EXPECTED');
   });
+
+  it('resolves oblique collinear pawn-push sightline ambiguity locally when neural confirms landing occupied and competing square empty', () => {
+    // Exact move-6 position from game maia3-1-1797182840981: White plays f2->f3, oblique 1_to_8 bleed hits f4
+    const fen = 'rnb1kb1r/p1pqpppp/5n2/1N6/2pPP3/8/PP3PPP/R1BQKBNR w KQkq - 1 6';
+    const tracker = new LegalMoveTracker(fen, { stabilityMs: 400 });
+
+    // Neural is slightly soft on f3 (so evaluateProbabilistic alone stays STAY/AMBIGUOUS),
+    // but clearly sees f2 vacated, f3 occupied by wP, and f4 EMPTY.
+    const probs = probsFromFen(fen, 0.94, {
+      f2: { [PieceClassIndex.Empty]: 0.85, [PieceClassIndex.wP]: 0.05 },
+      f3: { [PieceClassIndex.wP]: 0.52, [PieceClassIndex.Empty]: 0.25 },
+      f4: { [PieceClassIndex.Empty]: 0.88, [PieceClassIndex.wP]: 0.04 },
+      // Keep one unrelated square noisy so evaluateProbabilistic doesn't win purely on its own
+      a8: { [PieceClassIndex.Empty]: 0.6, [PieceClassIndex.bR]: 0.3 },
+    });
+
+    const bleedDiffs = diffMapForSquares({ f2: 0.78, f3: 0.72, f4: 0.34 });
+    const res = tracker.evaluateFrame({
+      timestamp: 100,
+      probs,
+      diffScores: bleedDiffs,
+      isHandPresent: false,
+      motionScore: 0.01,
+      confidence: 0.9,
+      latencyMs: 12,
+      engineId: 'hybrid-neural',
+      perspectiveBleedDir: [0, -1],
+    });
+    expect(res.kind).toBe('MOVE_CANDIDATE');
+    expect(res.bestCandidate?.move.uci).toBe('f2f3');
+
+    // If neural is NOT confident f4 is empty (e.g. f4 might actually hold the pawn), stay AMBIGUOUS
+    const uncertainF4Probs = probsFromFen(fen, 0.94, {
+      f2: { [PieceClassIndex.Empty]: 0.85, [PieceClassIndex.wP]: 0.05 },
+      f3: { [PieceClassIndex.wP]: 0.48, [PieceClassIndex.Empty]: 0.35 },
+      f4: { [PieceClassIndex.Empty]: 0.42, [PieceClassIndex.wP]: 0.45 },
+      a8: { [PieceClassIndex.Empty]: 0.6, [PieceClassIndex.bR]: 0.3 },
+    });
+    const ambiguousRes = tracker.evaluateFrame({
+      timestamp: 200,
+      probs: uncertainF4Probs,
+      diffScores: bleedDiffs,
+      isHandPresent: false,
+      motionScore: 0.01,
+      confidence: 0.9,
+      latencyMs: 12,
+      engineId: 'hybrid-neural',
+      perspectiveBleedDir: [0, -1],
+    });
+    expect(ambiguousRes.kind).toBe('AMBIGUOUS');
+  });
+
+  it('preserves outgoing MOVE stability across 1-2 brief AMBIGUOUS jitter frames (<=350ms) while resetting on STAY', () => {
+    const tracker = new LegalMoveTracker(STARTING_FEN, { stabilityMs: 500 });
+    const e4Diffs = diffMapForSquares({ e2: 0.85, e4: 0.84 });
+    const ambigDiffs = diffMapForSquares({ e2: 0.85, e4: 0.84, e3: 0.82 }); // triggers sightline ambiguity
+
+    // Start holding e2e4 at t=100
+    const r1 = tracker.evaluateFrame(makeDiffObs(100, e4Diffs, { perspectiveBleedDir: [0, -1] }));
+    expect(r1.kind).toBe('MOVE_CANDIDATE');
+    expect(r1.stableDurationMs).toBe(0);
+
+    const r2 = tracker.evaluateFrame(makeDiffObs(300, e4Diffs, { perspectiveBleedDir: [0, -1] }));
+    expect(r2.kind).toBe('MOVE_CANDIDATE');
+    expect(r2.stableDurationMs).toBe(200);
+
+    // 1 transient AMBIGUOUS frame at t=380 -> does NOT wipe hypothesisStartedAtMs
+    const r3 = tracker.evaluateFrame(makeDiffObs(380, ambigDiffs, { perspectiveBleedDir: [0, -1] }));
+    expect(r3.kind).toBe('AMBIGUOUS');
+
+    // Next clean frame at t=620 resumes accumulated stability (620 - 100 = 520 >= 500)
+    const r4 = tracker.evaluateFrame(makeDiffObs(620, e4Diffs, { perspectiveBleedDir: [0, -1] }));
+    expect(r4.kind).toBe('MOVE_CANDIDATE');
+    expect(r4.stableDurationMs).toBe(520);
+    expect(r4.isStable).toBe(true);
+
+    // STAY immediately resets stability
+    const rStay = tracker.evaluateFrame(makeDiffObs(700, diffMapForSquares({})));
+    expect(rStay.kind).toBe('STAY');
+    const rAfterStay = tracker.evaluateFrame(makeDiffObs(800, e4Diffs, { perspectiveBleedDir: [0, -1] }));
+    expect(rAfterStay.stableDurationMs).toBe(0);
+  });
 });
+

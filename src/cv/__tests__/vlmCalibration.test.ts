@@ -14,6 +14,7 @@ import {
   computeObservationSquareChangeScores,
   computePerspectiveLeanAxis,
   computeUprightPanelRotationDeg,
+  detectCameraShiftFromObservation,
   doesObservationShowExtraChangeBeyondOpponent,
   estimateUsageCostUsd,
   evaluateStartBoardSetup,
@@ -25,6 +26,7 @@ import {
   hasUnexplainedExtraBoardChange,
   isSquareOccludedByTallerPiece,
   isValidFenPlacement,
+  isVlmCameraShiftReported,
   refineBoardCornersLocally,
   requestVisionProxy,
   resolveOpponentVlmDisambiguation,
@@ -1778,7 +1780,72 @@ describe('VLM Calibration & Sync Client', () => {
     expect(spokenPieceClass('bN')).toBe('black knight');
     expect(spokenPieceClass('Empty')).toBe('empty square');
   });
+
+  it('detectCameraShiftFromObservation distinguishes real camera shifts from normal moves, hands, and lighting drift', () => {
+    const fen = 'rnb1kb1r/p1p1pppp/5n2/1q6/2pPP3/1P3P2/P5PP/R1BQKBNR b KQkq - 0 7';
+    const matchingProbs = fenToSyntheticProbs(fen, 0.04);
+
+    // 1. Real camera shift: high rawGlobalDrift + many diff squares + >=8 neural disagreements
+    const shiftedDiffs = new Array<number>(64).fill(0.42);
+    const shiftedProbs = matchingProbs.map((row, idx) => {
+      if (idx < 14) {
+        const wrong = new Array<number>(13).fill(0.01);
+        wrong[0] = 0.88; // neural disagrees with expected piece
+        return wrong;
+      }
+      return row;
+    });
+    expect(
+      detectCameraShiftFromObservation(
+        { isHandPresent: false, diffScores: shiftedDiffs, probs: shiftedProbs, rawGlobalDrift: 0.31 },
+        fen
+      )
+    ).toBe(true);
+
+    // 2. Global lighting drift: high diff across many squares, but neural still agrees with FEN -> false
+    expect(
+      detectCameraShiftFromObservation(
+        { isHandPresent: false, diffScores: shiftedDiffs, probs: matchingProbs, rawGlobalDrift: 0.25 },
+        fen
+      )
+    ).toBe(false);
+
+    // 3. Hand over board -> false
+    expect(
+      detectCameraShiftFromObservation(
+        { isHandPresent: true, diffScores: shiftedDiffs, probs: shiftedProbs, rawGlobalDrift: 0.35 },
+        fen
+      )
+    ).toBe(false);
+
+    // 4. Normal 2-square move -> false
+    const moveDiffs = new Array<number>(64).fill(0.02);
+    moveDiffs[squareToIndex('b5')] = 0.85;
+    moveDiffs[squareToIndex('b4')] = 0.82;
+    expect(
+      detectCameraShiftFromObservation(
+        { isHandPresent: false, diffScores: moveDiffs, probs: matchingProbs, rawGlobalDrift: 0.03 },
+        fen
+      )
+    ).toBe(false);
+  });
+
+  it('isVlmCameraShiftReported matches explicit camera_shifted tags and natural-language VLM shift issues', () => {
+    expect(isVlmCameraShiftReported(['camera_shifted'])).toBe(true);
+    expect(
+      isVlmCameraShiftReported([
+        'Camera view shifted relative to the calibrated grid; the physical board position is unchanged.',
+      ])
+    ).toBe(true);
+    expect(
+      isVlmCameraShiftReported([], 'No move detected on the board; the camera shifted.')
+    ).toBe(true);
+    expect(
+      isVlmCameraShiftReported(['White pawn on e4 slightly occluded'], 'Black queen is missing from b4.')
+    ).toBe(false);
+  });
 });
+
 
 
 

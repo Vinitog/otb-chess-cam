@@ -20,6 +20,7 @@ import {
   hasUnexplainedExtraBoardChange,
   inferUprightPanelOrientation,
   isConvexQuad,
+  isVlmCameraShiftReported,
   requestVisionProxy,
   resolveOpponentVlmDisambiguation,
   shouldSpeakDisambiguateMismatch,
@@ -68,10 +69,12 @@ export async function runAiDisambiguateImpl(
     lastAiSpokenMismatchFpRef,
     consecutiveUnchangedRef,
     consecutiveResyncMismatchRef,
+    lastAutoRecalibrateAtRef,
     pendingVlmCommitRef,
     runAiVisionTaskRef,
     setAiVisionBusy,
     setAiVisionError,
+    setCameraShiftDetected,
     setAiVisionLastResult,
     setAiVisionCallCount,
     setShadowComparisonLog,
@@ -104,6 +107,7 @@ export async function runAiDisambiguateImpl(
   }
 
   let shouldTriggerFollowUpResync = false;
+  let followUpResyncMode: 'resync' | 'calibrate_and_sync' = 'resync';
   let followUpResyncReason = 'followup_resync_extra_diff';
   let followUpResyncTrigger: 'manual' | 'periodic' = 'periodic';
   let skipEscalationCooldownUpdate = false;
@@ -595,6 +599,24 @@ export async function runAiDisambiguateImpl(
       }
     }
 
+    const vlmReportedShift =
+      !abortedDueToBoardChange &&
+      !resp.handPresent &&
+      isVlmCameraShiftReported(resp.issues, hint);
+
+    if (vlmReportedShift) {
+      setCameraShiftDetected(true);
+      const nowShiftMs = Date.now();
+      if (trigger === 'manual' || nowShiftMs - lastAutoRecalibrateAtRef.current >= 20_000) {
+        lastAutoRecalibrateAtRef.current = nowShiftMs;
+        shouldTriggerFollowUpResync = true;
+        followUpResyncMode = 'calibrate_and_sync';
+        followUpResyncTrigger = trigger;
+        followUpResyncReason = 'auto_camera_shift_vlm_recalibrate';
+        skipEscalationCooldownUpdate = true;
+      }
+    }
+
     if (
       trigger === 'manual' &&
       !abortedDueToBoardChange &&
@@ -661,7 +683,7 @@ export async function runAiDisambiguateImpl(
     const fallbackFrame = isLiveBoardStillMatchingAnalyzedFrame(fp)
       ? frameImg
       : (ctx.ports.captureCurrentFrameImageData?.() ?? frameImg);
-    const followUpPromise = runAiVisionTaskRef.current('resync', followUpResyncTrigger, {
+    const followUpPromise = runAiVisionTaskRef.current(followUpResyncMode, followUpResyncTrigger, {
       triggerReason: followUpResyncReason,
       overrideFrame: fallbackFrame,
       fromAutoEscalation: followUpResyncTrigger !== 'manual',

@@ -484,6 +484,8 @@ export class LegalMoveTracker {
   // Stability state for outgoing move detection
   private activeHypothesisKey: string | null = null;
   private hypothesisStartedAtMs: number | null = null;
+  private outgoingMissCount = 0;
+  private lastOutgoingCandidateAtMs: number | null = null;
 
   // Stability state for opponent move verification
   private activeVerifyKey: string | null = null;
@@ -525,6 +527,8 @@ export class LegalMoveTracker {
   public resetStability(): void {
     this.activeHypothesisKey = null;
     this.hypothesisStartedAtMs = null;
+    this.outgoingMissCount = 0;
+    this.lastOutgoingCandidateAtMs = null;
     this.activeVerifyKey = null;
     this.verifyStartedAtMs = null;
   }
@@ -538,6 +542,8 @@ export class LegalMoveTracker {
     if (observation.isHandPresent || observation.motionScore > this.config.motionThreshold) {
       this.activeHypothesisKey = null;
       this.hypothesisStartedAtMs = null;
+      this.outgoingMissCount = 0;
+      this.lastOutgoingCandidateAtMs = null;
       return {
         kind: 'HAND_OCCLUDED',
         mode: observation.probs ? 'probabilistic' : observation.diffScores ? 'diff' : 'none',
@@ -568,6 +574,8 @@ export class LegalMoveTracker {
     } else {
       this.activeHypothesisKey = null;
       this.hypothesisStartedAtMs = null;
+      this.outgoingMissCount = 0;
+      this.lastOutgoingCandidateAtMs = null;
       return {
         kind: 'NO_DATA',
         mode: 'none',
@@ -772,6 +780,44 @@ export class LegalMoveTracker {
       };
     }
 
+    // 4b. Classical Diff found a pawn push that was only flagged AMBIGUOUS due to oblique
+    //     sightline bleed onto the collinear 1-step/2-step square (e.g. f2->f3 bleeding onto f4,
+    //     or d2->d4 with shadow on d3). If MobileNetV4 confirms `from` vacated, `bestTo` is
+    //     occupied, and the competing collinear square is clearly EMPTY, accept locally!
+    if (
+      diffRaw.kind === 'AMBIGUOUS' &&
+      diffRaw.bestCandidate &&
+      diffRaw.sightlineConflict &&
+      diffRaw.bestCandidate.move.piece === 'p' &&
+      !diffRaw.bestCandidate.move.promotion
+    ) {
+      const m = diffRaw.bestCandidate.move;
+      const conflictMove = diffRaw.sightlineConflict;
+      const fromIdx = squareToIndex(m.from);
+      const bestToIdx = squareToIndex(m.to);
+      const conflictToIdx = squareToIndex(conflictMove.to);
+      const expectedPawnClass = pieceToClassId(m.color, 'p');
+
+      const pFromOrig = probs[fromIdx]?.[this.baseClasses[fromIdx]] ?? 0;
+      const pBestToEmpty = probs[bestToIdx]?.[PieceClassIndex.Empty] ?? 1;
+      const pBestToPawn = probs[bestToIdx]?.[expectedPawnClass] ?? 0;
+      const pConflictToEmpty = probs[conflictToIdx]?.[PieceClassIndex.Empty] ?? 0;
+
+      if (
+        pFromOrig < 0.35 &&
+        (pBestToPawn >= 0.45 || pBestToEmpty < 0.35) &&
+        pConflictToEmpty >= 0.65
+      ) {
+        return {
+          kind: 'MOVE_CANDIDATE',
+          mode: 'diff',
+          bestCandidate: diffRaw.bestCandidate,
+          secondBestCandidate: diffRaw.secondBestCandidate,
+          margin: Math.max(diffRaw.margin, this.config.diffMinMoveMargin),
+        };
+      }
+    }
+
     // 5. Static-board veto: if literally no pixels moved since verified reference,
     //    suppress static neural MISMATCH / AMBIGUOUS false alarms
     if (
@@ -930,12 +976,35 @@ export class LegalMoveTracker {
   }
 
   private updateOutgoingStability(key: string, timestamp: number): number {
-    if (this.activeHypothesisKey !== key || this.hypothesisStartedAtMs === null) {
-      this.activeHypothesisKey = key;
-      this.hypothesisStartedAtMs = timestamp;
-      return 0;
+    if (this.activeHypothesisKey === key && this.hypothesisStartedAtMs !== null) {
+      if (key.startsWith('MOVE:')) {
+        this.outgoingMissCount = 0;
+        this.lastOutgoingCandidateAtMs = timestamp;
+      }
+      return Math.max(0, timestamp - this.hypothesisStartedAtMs);
     }
-    return Math.max(0, timestamp - this.hypothesisStartedAtMs);
+
+    // Tolerate brief 1-2 frame AMBIGUOUS jitter blips (<= 350ms) without resetting
+    // an active MOVE hypothesis back to 0ms. STAY, MISMATCH, PARTIAL, or a different
+    // MOVE immediately resets the hypothesis.
+    if (
+      key === 'AMBIGUOUS' &&
+      this.activeHypothesisKey !== null &&
+      this.activeHypothesisKey.startsWith('MOVE:') &&
+      this.hypothesisStartedAtMs !== null &&
+      this.lastOutgoingCandidateAtMs !== null &&
+      this.outgoingMissCount < 2 &&
+      timestamp - this.lastOutgoingCandidateAtMs <= 350
+    ) {
+      this.outgoingMissCount += 1;
+      return Math.max(0, this.lastOutgoingCandidateAtMs - this.hypothesisStartedAtMs);
+    }
+
+    this.activeHypothesisKey = key;
+    this.hypothesisStartedAtMs = timestamp;
+    this.outgoingMissCount = 0;
+    this.lastOutgoingCandidateAtMs = key.startsWith('MOVE:') ? timestamp : null;
+    return 0;
   }
 
   private updateVerifyStability(key: string, timestamp: number): number {
@@ -1362,7 +1431,7 @@ export class LegalMoveTracker {
   private evaluateDiff(
     diffScores: SquareChangeMap,
     bleedDir: [number, number] | null = null
-  ): Omit<FrameEvaluation, 'isStable' | 'stableDurationMs'> {
+  ): Omit<FrameEvaluation, 'isStable' | 'stableDurationMs'> & { sightlineConflict?: MoveDetail } {
     const {
       diffSquareThreshold,
       diffNoiseFloor,
@@ -1498,6 +1567,7 @@ export class LegalMoveTracker {
           bestCandidate,
           secondBestCandidate,
           margin: 0,
+          sightlineConflict,
         };
       }
 

@@ -7,6 +7,7 @@ import {
   computeBoardFingerprint,
   computeFingerprintDiff,
   computeObservationSquareChangeScores,
+  detectCameraShiftFromObservation,
   hasMeaningfulBoardChange,
   hasObservationBoardChange,
   shouldAutoEscalateToVlm,
@@ -54,6 +55,8 @@ export function handleFrameObservation(ctx: ControllerCtx, scope: { cancelled: b
     consecutiveUnchangedRef,
     consecutiveResyncMismatchRef,
     resyncVerifiedCurrentPosKeyRef,
+    cameraShiftSinceMsRef,
+    lastAutoRecalibrateAtRef,
     pendingVlmCommitRef,
     runAiVisionTaskRef,
     runAiDisambiguateRef,
@@ -69,6 +72,7 @@ export function handleFrameObservation(ctx: ControllerCtx, scope: { cancelled: b
     setLastObservation,
     setLastHeatmap,
     setAiVisionError,
+    setCameraShiftDetected,
     setAiVisionLastResult,
     setBoardSetupCheck,
   } = ctx;
@@ -360,12 +364,58 @@ export function handleFrameObservation(ctx: ControllerCtx, scope: { cancelled: b
     consecutiveUnchangedRef.current = 0;
     consecutiveResyncMismatchRef.current = 0;
     resyncVerifiedCurrentPosKeyRef.current = null;
+    cameraShiftSinceMsRef.current = null;
+    setCameraShiftDetected(false);
     setAiVisionError(null);
     setAiVisionLastResult((prev) => (prev?.mode === 'calibrate' ? prev : null));
   }
 
   // Event-driven auto-escalation to Hydrogen when local CV is stuck/uncertain
   const nowMs = Date.now();
+
+  // Detect sustained camera/board geometric shift (e.g. bumped phone stand or slid roll-up mat)
+  // before running normal move disambiguation. When confirmed for >=1.2s of steady hand-free
+  // frames, surface a calm Camera Shifted state and auto-run calibrate_and_sync (max 1/20s).
+  const isActivePlayPhase =
+    nextSnap.phase === 'YOUR_TURN' ||
+    nextSnap.phase === 'AWAITING_OPPONENT_EXECUTION' ||
+    nextSnap.phase === 'MISMATCH_RECOVERY';
+  if (isBoardCalibratedRef.current && isActivePlayPhase) {
+    if (isStillCleanFrame && detectCameraShiftFromObservation(obs, nextSnap.currentFen)) {
+      if (cameraShiftSinceMsRef.current === null) {
+        cameraShiftSinceMsRef.current = nowMs;
+      }
+      if (nowMs - cameraShiftSinceMsRef.current >= 1200) {
+        setCameraShiftDetected(true);
+        const tabVisible =
+          typeof document === 'undefined' ? true : document.visibilityState === 'visible';
+        if (
+          aiVisionSettingsRef.current.autoEscalateOnUncertain &&
+          Boolean(streamRef.current) &&
+          tabVisible &&
+          !aiVisionBusyRef.current &&
+          runAiVisionTaskRef.current &&
+          nowMs - lastAutoRecalibrateAtRef.current >= 20_000
+        ) {
+          lastAutoRecalibrateAtRef.current = nowMs;
+          lastEscalatedAtRef.current = nowMs;
+          void runAiVisionTaskRef.current('calibrate_and_sync', 'periodic', {
+            triggerReason: 'auto_camera_shift_recalibrate',
+            overrideFrame: imageData,
+            fromAutoEscalation: true,
+          });
+        }
+        return;
+      }
+    } else if (isStillCleanFrame && (obs.rawGlobalDrift ?? 0) < 0.14) {
+      cameraShiftSinceMsRef.current = null;
+      setCameraShiftDetected(false);
+    }
+  } else if (!isActivePlayPhase) {
+    cameraShiftSinceMsRef.current = null;
+    setCameraShiftDetected(false);
+  }
+
   const hasDiffChange = hasMeaningfulBoardChange(obs.diffScores);
   if (hasDiffChange) {
     resyncVerifiedCurrentPosKeyRef.current = null;

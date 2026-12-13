@@ -97,6 +97,8 @@ export {
   computeBoardFingerprint,
   computeFingerprintDiff,
   computeMeanCornerShift,
+  detectCameraShiftFromObservation,
+  isVlmCameraShiftReported,
   computeObservationSquareChangeScores,
   hasNeuralBoardDisagreement,
   hasObservationBoardChange,
