@@ -753,4 +753,101 @@ describe('LegalMoveTracker — Classical Diff-Map (64-square) mode', () => {
     expect(diffConfirmNeuralStillOnOrigin.mismatch?.hint).toContain('e7');
     expect(diffConfirmNeuralStillOnOrigin.mismatch?.wrongSquares).toContain('e7');
   });
+
+  it('tolerates a single foreground-occluded pawn behind a taller piece (move-4 dxc4 behind Nc3 + 5.e4)', () => {
+    const preDxc4Fen = 'rnbqk1nr/ppp2ppp/4p3/3p4/1bPP4/2N2N2/PP2PPPP/R1BQKB1R b KQkq - 3 4';
+    const dxc4 = resolveUciMove(preDxc4Fen, 'd5c4')!;
+    const postDxc4Fen = dxc4.fenAfter;
+    const e4Reply = resolveUciMove(postDxc4Fen, 'e2e4')!;
+    const tracker = new LegalMoveTracker(postDxc4Fen, { stabilityMs: 100 });
+
+    const makeOccludedHybridObs = (
+      ts: number,
+      probs: SquareProbabilities,
+      diffScores: number[],
+      bleedDir: [number, number] | null
+    ): BoardObservation => ({
+      timestamp: ts,
+      isHandPresent: false,
+      motionScore: 0.01,
+      probs,
+      diffScores,
+      confidence: 0.95,
+      latencyMs: 6,
+      engineId: 'hybrid-neural',
+      perspectiveBleedDir: bleedDir,
+    });
+
+    // 1. Quiet post-dxc4 board with c4 black pawn hidden behind foreground Nc3 knight -> STAY (not MISMATCH)
+    const quietProbs = probsFromFen(postDxc4Fen, 0.96, {
+      c4: { [PieceClassIndex.Empty]: 0.92, [PieceClassIndex.bP]: 0.04 },
+    });
+    const quietWithBleed = tracker.evaluateFrame(
+      makeOccludedHybridObs(100, quietProbs, diffMapForSquares({}), [0, -1])
+    );
+    expect(quietWithBleed.kind).toBe('STAY');
+
+    // 2. Player plays 5.e4 while c4 remains hidden behind Nc3 -> MOVE_CANDIDATE e2e4 locally!
+    const afterE4Probs = probsFromFen(e4Reply.fenAfter, 0.96, {
+      c4: { [PieceClassIndex.Empty]: 0.92, [PieceClassIndex.bP]: 0.04 },
+    });
+    tracker.resetStability();
+    const replyWithBleed = tracker.evaluateFrame(
+      makeOccludedHybridObs(
+        200,
+        afterE4Probs,
+        diffMapForSquares({ e2: 0.78, e4: 0.74, d5: 0.68 }),
+        [0, -1]
+      )
+    );
+    expect(replyWithBleed.kind).toBe('MOVE_CANDIDATE');
+    expect(replyWithBleed.bestCandidate?.move.uci).toBe('e2e4');
+
+    // Without oblique perspective bleed (top-down camera), missing c4 is NOT silently ignored
+    tracker.resetStability();
+    const replyWithoutBleed = tracker.evaluateFrame(
+      makeOccludedHybridObs(
+        300,
+        afterE4Probs,
+        diffMapForSquares({ e2: 0.78, e4: 0.74, d5: 0.68 }),
+        null
+      )
+    );
+    expect(replyWithoutBleed.kind).not.toBe('MOVE_CANDIDATE');
+
+    // 3. During AWAITING_OPPONENT_EXECUTION for 4...dxc4, fast combo (dxc4 + 5.e4) with c4 occluded behind Nc3
+    tracker.setFen(preDxc4Fen);
+    const comboResult = tracker.verifyOpponentMove(
+      makeOccludedHybridObs(
+        400,
+        afterE4Probs,
+        diffMapForSquares({ d5: 0.72, e2: 0.8, e4: 0.78 }),
+        [0, -1]
+      ),
+      preDxc4Fen,
+      dxc4,
+      postDxc4Fen
+    );
+    expect(comboResult.kind).toBe('MATCH_EXPECTED_AND_PLAYER_MOVE');
+    expect(comboResult.playerReplyCandidate?.move.uci).toBe('e2e4');
+
+    // 4. Subsequent non-combo opponent move (5...Nf6) while c4 pawn stays occluded behind Nc3 -> MATCH_EXPECTED
+    const nf6 = resolveUciMove(e4Reply.fenAfter, 'g8f6')!;
+    tracker.setFen(e4Reply.fenAfter);
+    const afterNf6OccludedProbs = probsFromFen(nf6.fenAfter, 0.96, {
+      c4: { [PieceClassIndex.Empty]: 0.92, [PieceClassIndex.bP]: 0.04 },
+    });
+    const futureOppResult = tracker.verifyOpponentMove(
+      makeOccludedHybridObs(
+        500,
+        afterNf6OccludedProbs,
+        diffMapForSquares({ g8: 0.76, f6: 0.8 }),
+        [0, -1]
+      ),
+      e4Reply.fenAfter,
+      nf6,
+      nf6.fenAfter
+    );
+    expect(futureOppResult.kind).toBe('MATCH_EXPECTED');
+  });
 });

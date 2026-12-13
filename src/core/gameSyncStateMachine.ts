@@ -1417,6 +1417,16 @@ export class GameSyncStateMachine {
       };
     }
 
+    if (this.canceledPendingUci === detail.uci || this.canceledComboReplyUci === detail.uci) {
+      return {
+        result: {
+          ok: false,
+          error: `Move "${detail.san}" was just canceled.`,
+        },
+        actions,
+      };
+    }
+
     this.enterPendingSend(detail, nowMs, actions, 'vlm');
     this.notifyStateChange();
 

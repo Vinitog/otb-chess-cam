@@ -2,12 +2,16 @@ import type {
   MoveDetail,
 } from '../../types/index.ts';
 import {
+  expandPieceCodesInText,
+} from '../../audio/index.ts';
+import {
   buildShadowLogEntry,
   compareVlmPlacementWithGame,
   computeBoardFingerprint,
   computeFingerprintDiff,
   computeFrameFingerprint,
   computeMeanCornerShift,
+  computePerspectiveBleedDir,
   computePerspectiveLeanAxis,
   encodeBoardExpectedVsLiveForVlm,
   encodeFrameForVlm,
@@ -403,8 +407,12 @@ export async function runAiVisionTaskImpl(
     let syncKind: VlmSyncMatchKind | null = null;
     let discrepancies: VlmDiscrepancy[] = resp.discrepancies;
     let matchedLegalMove: MoveDetail | null = null;
-    let hint: string | null = resp.suggestedHint;
+    const sanitizedRespHint = resp.suggestedHint
+      ? expandPieceCodesInText(resp.suggestedHint)
+      : null;
+    let hint: string | null = sanitizedRespHint;
     let startedPendingSend = false;
+    let resultFen = snap.currentFen;
 
     if (mode !== 'calibrate' && resp.boardVisible && !resp.handPresent && resp.fenPlacement) {
       const latestSnap = sm.getSnapshot();
@@ -418,35 +426,47 @@ export async function runAiVisionTaskImpl(
         latestSnap.phase !== 'GAME_OVER' &&
         latestSnap.phase !== 'IDLE';
 
+      const resyncBleedDir = isConvexQuad(activeCorners, 0.01)
+        ? computePerspectiveBleedDir(activeCorners, 0.15, img.width, img.height)
+        : (lastObservationRef.current?.perspectiveBleedDir ?? null);
       const cmp = compareVlmPlacementWithGame(
         resp.fenPlacement,
         snap.currentFen,
-        snap.pendingOpponent?.move ?? null
+        snap.pendingOpponent?.move ?? null,
+        { perspectiveBleedDir: resyncBleedDir }
       );
       syncKind = cmp.kind;
       discrepancies = cmp.discrepancies;
       matchedLegalMove = cmp.matchedLegalMove;
       // Deterministic chess comparison ALWAYS takes priority over any free-form model text
-      hint = cmp.hint || resp.suggestedHint;
+      hint = cmp.hint || sanitizedRespHint;
+
+      const clearStartSetupIfBlocking = () => {
+        if (
+          boardSetupCheckRef.current.status === 'mismatch' &&
+          boardSetupCheckRef.current.gameId === latestSnap.gameId
+        ) {
+          setupMismatchFingerprintRef.current = null;
+          setupRecheckChangedSinceMsRef.current = null;
+          setBoardSetupCheck({
+            status: 'ok',
+            gameId: latestSnap.gameId,
+            hint: null,
+            discrepancies: [],
+            checkedAtMs: Date.now(),
+          });
+        }
+      };
+
+      const opponentJustConfirmed = Boolean(
+        snap.pendingOpponent &&
+          latestSnap.gameId === snap.gameId &&
+          !latestSnap.pendingOpponent &&
+          latestSnap.phase === 'YOUR_TURN' &&
+          latestSnap.currentFen === snap.pendingOpponent.move.fenAfter
+      );
 
       if (stateUnchanged) {
-        const clearStartSetupIfBlocking = () => {
-          if (
-            boardSetupCheckRef.current.status === 'mismatch' &&
-            boardSetupCheckRef.current.gameId === latestSnap.gameId
-          ) {
-            setupMismatchFingerprintRef.current = null;
-            setupRecheckChangedSinceMsRef.current = null;
-            setBoardSetupCheck({
-              status: 'ok',
-              gameId: latestSnap.gameId,
-              hint: null,
-              discrepancies: [],
-              checkedAtMs: Date.now(),
-            });
-          }
-        };
-
         if (
           cmp.kind === 'matched_opponent_move' &&
           resp.confidence >= 0.75 &&
@@ -607,6 +627,50 @@ export async function runAiVisionTaskImpl(
             }
           }
         }
+      } else if (
+        opponentJustConfirmed &&
+        cmp.kind === 'matched_opponent_and_player_move' &&
+        cmp.matchedLegalMove &&
+        resp.confidence >= 0.85
+      ) {
+        // User tapped "I Placed It" while this resync was in-flight and had already played their reply.
+        if (!isLiveBoardStillMatchingAnalyzedFrame(boardFp)) {
+          syncKind = null;
+          matchedLegalMove = null;
+          lastEscalatedFingerprintRef.current = null;
+          lastEscalatedAtRef.current = Date.now() - 6000;
+          uncertainSinceMsRef.current = null;
+          skipEscalationCooldownUpdate = true;
+          hint = 'Board changed while verifying — re-checking...';
+        } else {
+          clearStartSetupIfBlocking();
+          const { result, actions } = sm.startPendingSendFromVlm(
+            cmp.matchedLegalMove.uci,
+            Date.now()
+          );
+          if (actions.length > 0) executeSyncActions(actions);
+          syncSnapshot();
+          if (result.ok) {
+            startedPendingSend = true;
+            syncKind = 'matched_legal_move';
+            resultFen = latestSnap.currentFen;
+            pendingVlmCommitRef.current = {
+              uci: cmp.matchedLegalMove.uci,
+              fenAfter: cmp.matchedLegalMove.fenAfter,
+              frameImg: img,
+              fp: boardFp,
+            };
+            uncertainSinceMsRef.current = null;
+            lastAiSpokenMismatchFpRef.current = null;
+            consecutiveUnchangedRef.current = 0;
+            consecutiveResyncMismatchRef.current = 0;
+            hint = `AI detected ${cmp.matchedLegalMove.san} (${cmp.matchedLegalMove.from} → ${cmp.matchedLegalMove.to}) — sending...`;
+          } else {
+            syncKind = null;
+            matchedLegalMove = null;
+            skipEscalationCooldownUpdate = true;
+          }
+        }
       } else {
         // Game state changed while resync was in-flight: never stamp old boardFp onto new state!
         skipEscalationCooldownUpdate = true;
@@ -668,7 +732,7 @@ export async function runAiVisionTaskImpl(
       fallbackUsed: Boolean(resp.fallbackUsed),
       fallbackFromModel: resp.fallbackFromModel ?? null,
       shadowComparison: resp.shadowComparison ?? null,
-      fen: snap.currentFen,
+      fen: resultFen,
       gameId: snap.gameId,
     });
   } catch (err) {

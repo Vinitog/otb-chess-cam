@@ -35,6 +35,7 @@ import {
   computeBoardFingerprint,
   computeFingerprintDiff,
   computeFrameFingerprint,
+  doesObservationShowExtraChangeBeyondOpponent,
   estimateBoardCorners,
   inferOrientationFromCorners,
   isConvexQuad,
@@ -2033,10 +2034,49 @@ export function useOtbGameController(): OtbGameController {
   const confirmOpponentPlacedManually = useCallback(() => {
     void unlockAudio();
     const sm = stateMachineRef.current!;
-    const cleanNow = !lastObservationRef.current?.isHandPresent
-      ? captureCurrentFrameImageData()
-      : null;
+    const prevSnap = sm.getSnapshot();
+    const oppMove = prevSnap.pendingOpponent?.move ?? null;
+    const obs = lastObservationRef.current;
+    const cleanNow = !obs?.isHandPresent ? captureCurrentFrameImageData() : null;
+    const extraChangePresent = Boolean(
+      oppMove &&
+        obs &&
+        !obs.isHandPresent &&
+        doesObservationShowExtraChangeBeyondOpponent(obs, oppMove)
+    );
     const actions = sm.confirmOpponentMoveManually(Date.now());
+    if (extraChangePresent) {
+      // The player already executed their own reply (e.g. 4...dxc4 + 5.e4) before tapping
+      // "I Placed It". Keep the pre-reply BEFORE baseline intact so we do not poison classical
+      // diff with the reply move, clear stale cooldowns, and trigger an immediate clean resync
+      // if no cloud vision check is already in-flight.
+      const filteredActions = actions.filter((a) => a.type !== 'REQUEST_REFERENCE_FRAME');
+      sm.acknowledgeReferenceFrame();
+      captureRefNextFrameRef.current = false;
+      uncertainSinceMsRef.current = null;
+      lastEscalatedAtRef.current = 0;
+      lastEscalatedFingerprintRef.current = null;
+      lastAiSpokenMismatchFpRef.current = null;
+      consecutiveUnchangedRef.current = 0;
+      consecutiveResyncMismatchRef.current = 0;
+      resyncVerifiedCurrentPosKeyRef.current = null;
+      executeSyncActions(filteredActions);
+      syncSnapshot();
+      if (
+        sm.getSnapshot().phase === 'YOUR_TURN' &&
+        aiVisionSettingsRef.current.autoEscalateOnUncertain &&
+        !aiVisionBusyRef.current &&
+        cleanNow &&
+        runAiVisionTaskRef.current
+      ) {
+        void runAiVisionTaskRef.current('resync', 'periodic', {
+          triggerReason: 'post_manual_confirm_reply_check',
+          overrideFrame: cleanNow,
+          fromAutoEscalation: true,
+        });
+      }
+      return;
+    }
     executeSyncActions(actions, cleanNow);
     syncSnapshot();
   }, [captureCurrentFrameImageData, executeSyncActions, syncSnapshot, unlockAudio]);

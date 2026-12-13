@@ -331,6 +331,66 @@ function findProbDiscrepancies(
   return discrepancies;
 }
 
+const PROB_PIECE_HEIGHT_RANK: Record<number, number> = {
+  [PieceClassIndex.wP]: 1,
+  [PieceClassIndex.bP]: 1,
+  [PieceClassIndex.wR]: 2,
+  [PieceClassIndex.bR]: 2,
+  [PieceClassIndex.wN]: 3,
+  [PieceClassIndex.bN]: 3,
+  [PieceClassIndex.wB]: 3,
+  [PieceClassIndex.bB]: 3,
+  [PieceClassIndex.wQ]: 4,
+  [PieceClassIndex.bQ]: 4,
+  [PieceClassIndex.wK]: 5,
+  [PieceClassIndex.bK]: 5,
+};
+
+/**
+ * True when a missing-piece discrepancy (`observed === 'Empty'`) sits directly behind a
+ * strictly taller foreground piece 1 step closer to the camera along `bleedDir`
+ * (e.g. a short pawn on c4 hidden behind a knight on c3 on a shallow White-bottom camera).
+ */
+function isProbDiscrepancyOccluded(
+  expectedClasses: readonly PieceClassId[],
+  disc: SquareDiscrepancy,
+  bleedDir: [number, number] | null
+): boolean {
+  if (!bleedDir || disc.observed !== 'Empty') return false;
+  const [df, dr] = bleedDir;
+  if (df === 0 && dr === 0) return false;
+  const targetCls = expectedClasses[disc.index];
+  const targetRank = PROB_PIECE_HEIGHT_RANK[targetCls] ?? 0;
+  if (targetRank === 0) return false;
+  const f = disc.index & 7;
+  const r = disc.index >> 3;
+  const fgF = f - df;
+  const fgR = r - dr;
+  if (fgF < 0 || fgF >= 8 || fgR < 0 || fgR >= 8) return false;
+  const fgCls = expectedClasses[(fgR << 3) | fgF];
+  const fgRank = PROB_PIECE_HEIGHT_RANK[fgCls] ?? 0;
+  return fgRank - targetRank >= 2;
+}
+
+/**
+ * Strip a single bystander discrepancy when it is the ONLY foreground-occluded piece on
+ * the board (never strips >= 2 occluded discrepancies so genuinely disturbed boards fail).
+ */
+function filterSingleOccludedDiscrepancy(
+  expectedClasses: readonly PieceClassId[],
+  discrepancies: SquareDiscrepancy[],
+  bleedDir: [number, number] | null
+): SquareDiscrepancy[] {
+  if (!bleedDir || discrepancies.length === 0) return discrepancies;
+  const occluded = discrepancies.filter((d) =>
+    isProbDiscrepancyOccluded(expectedClasses, d, bleedDir)
+  );
+  if (occluded.length === 1) {
+    return discrepancies.filter((d) => d !== occluded[0]);
+  }
+  return discrepancies;
+}
+
 function buildProbMismatchHint(
   discrepancies: SquareDiscrepancy[],
   expectedMove?: MoveDetail
@@ -499,7 +559,10 @@ export class LegalMoveTracker {
         observation.perspectiveBleedDir ?? null
       );
     } else if (hasProbs) {
-      raw = this.evaluateProbabilistic(observation.probs!);
+      raw = this.evaluateProbabilistic(
+        observation.probs!,
+        observation.perspectiveBleedDir ?? null
+      );
     } else if (hasDiff) {
       raw = this.evaluateDiff(observation.diffScores!, observation.perspectiveBleedDir ?? null);
     } else {
@@ -572,7 +635,8 @@ export class LegalMoveTracker {
         observation.probs!,
         prevFen,
         expectedMove,
-        expectedFen
+        expectedFen,
+        observation.perspectiveBleedDir ?? null
       );
     } else if (hasDiff) {
       raw = this.verifyOpponentDiff(
@@ -634,7 +698,7 @@ export class LegalMoveTracker {
     diffScores: SquareChangeMap,
     perspectiveBleedDir: [number, number] | null
   ): Omit<FrameEvaluation, 'isStable' | 'stableDurationMs'> {
-    const probRaw = this.evaluateProbabilistic(probs);
+    const probRaw = this.evaluateProbabilistic(probs, perspectiveBleedDir);
     const diffRaw = this.evaluateDiff(diffScores, perspectiveBleedDir);
     const overallMaxDiff = this.maxDiffOverall(diffScores);
 
@@ -750,7 +814,13 @@ export class LegalMoveTracker {
     expectedFen: string,
     perspectiveBleedDir: [number, number] | null
   ): Omit<OpponentVerificationEvaluation, 'stableDurationMs'> {
-    const probRaw = this.verifyOpponentProbabilistic(probs, prevFen, expectedMove, expectedFen);
+    const probRaw = this.verifyOpponentProbabilistic(
+      probs,
+      prevFen,
+      expectedMove,
+      expectedFen,
+      perspectiveBleedDir
+    );
     const diffRaw = this.verifyOpponentDiff(
       diffScores,
       prevFen,
@@ -882,7 +952,8 @@ export class LegalMoveTracker {
    * ======================================================================== */
 
   private evaluateProbabilistic(
-    probs: SquareProbabilities
+    probs: SquareProbabilities,
+    bleedDir: [number, number] | null = null
   ): Omit<FrameEvaluation, 'isStable' | 'stableDurationMs'> {
     const stayLL = boardLogLikelihood(probs, this.baseClasses);
 
@@ -971,12 +1042,17 @@ export class LegalMoveTracker {
 
     if (best && best.deltaLL >= this.config.probMinDeltaLL) {
       const margin = second ? best.ll - second.ll : best.deltaLL;
-      const unchangedDiscrepancies = findProbDiscrepancies(
+      const rawUnchangedDiscrepancies = findProbDiscrepancies(
         probs,
         this.baseClasses,
         this.config.probUnchangedMismatchThreshold,
         0.25,
         best.entry.changedSet
+      );
+      const unchangedDiscrepancies = filterSingleOccludedDiscrepancy(
+        best.entry.afterClasses,
+        rawUnchangedDiscrepancies,
+        bleedDir
       );
 
       if (
@@ -1018,12 +1094,17 @@ export class LegalMoveTracker {
       }
     }
 
-    // Check if the board still cleanly matches S_curr
-    const stayDiscrepancies = findProbDiscrepancies(
+    // Check if the board still cleanly matches S_curr (tolerating at most 1 occluded piece behind a taller piece)
+    const rawStayDiscrepancies = findProbDiscrepancies(
       probs,
       this.baseClasses,
       this.config.probUnchangedMismatchThreshold,
       0.3
+    );
+    const stayDiscrepancies = filterSingleOccludedDiscrepancy(
+      this.baseClasses,
+      rawStayDiscrepancies,
+      bleedDir
     );
 
     if (stayDiscrepancies.length === 0) {
@@ -1510,7 +1591,8 @@ export class LegalMoveTracker {
     probs: SquareProbabilities,
     prevFen: string,
     expectedMove: MoveDetail,
-    expectedFen: string
+    expectedFen: string,
+    bleedDir: [number, number] | null = null
   ): Omit<OpponentVerificationEvaluation, 'stableDurationMs'> {
     const prevClasses = fenToBoardClasses(prevFen);
     const expClasses = fenToBoardClasses(expectedFen);
@@ -1518,12 +1600,13 @@ export class LegalMoveTracker {
     const llPrev = boardLogLikelihood(probs, prevClasses);
     const llExp = boardLogLikelihood(probs, expClasses);
 
-    const expDiscrepancies = findProbDiscrepancies(
-      probs,
-      expClasses,
-      0.6,
-      0.3
-    );
+    const rawExpDiscrepancies = findProbDiscrepancies(probs, expClasses, 0.6, 0.3);
+    const expDiscrepancies =
+      rawExpDiscrepancies.length === 1 &&
+      !expectedMove.changedSquares.includes(rawExpDiscrepancies[0].index) &&
+      isProbDiscrepancyOccluded(expClasses, rawExpDiscrepancies[0], bleedDir)
+        ? []
+        : rawExpDiscrepancies;
 
     const changedMeanExp =
       expectedMove.changedSquares.reduce(
@@ -1543,11 +1626,10 @@ export class LegalMoveTracker {
       };
     }
 
-    const prevDiscrepancies = findProbDiscrepancies(
-      probs,
+    const prevDiscrepancies = filterSingleOccludedDiscrepancy(
       prevClasses,
-      0.6,
-      0.3
+      findProbDiscrepancies(probs, prevClasses, 0.6, 0.3),
+      bleedDir
     );
 
     if (prevDiscrepancies.length === 0 && llPrev >= llExp - 0.5) {
@@ -1587,7 +1669,10 @@ export class LegalMoveTracker {
       probs,
       llPrev,
       llExp,
-      expectedFen
+      prevClasses,
+      expectedMove,
+      expectedFen,
+      bleedDir
     );
     if (comboReply) {
       return {
@@ -1610,7 +1695,10 @@ export class LegalMoveTracker {
     probs: SquareProbabilities,
     llPrev: number,
     llExp: number,
-    expectedFen: string
+    prevClasses: readonly PieceClassId[],
+    expectedMove: MoveDetail,
+    expectedFen: string,
+    bleedDir: [number, number] | null = null
   ): ScoredMoveCandidate | null {
     const legalReplies = enumerateLegalMoves(expectedFen);
     if (legalReplies.length === 0) return null;
@@ -1681,8 +1769,24 @@ export class LegalMoveTracker {
       return null;
     }
 
-    const discrepancies = findProbDiscrepancies(probs, best.afterClasses, 0.6, 0.3);
-    if (discrepancies.length > 0) return null;
+    const rawDiscrepancies = findProbDiscrepancies(probs, best.afterClasses, 0.6, 0.3);
+    if (rawDiscrepancies.length > 0) {
+      // Tolerate at most 1 occluded bystander square (e.g. opponent's captured pawn on c4
+      // hidden behind a foreground knight on c3) ONLY when the discrepancy is outside the
+      // reply move itself AND the opponent's origin square cleanly vacated.
+      const oppFromIdx = squareToIndex(expectedMove.from);
+      const oppFromOrigProb = probs[oppFromIdx]?.[prevClasses[oppFromIdx]] ?? 0;
+      const oppFromEmptyProb = probs[oppFromIdx]?.[PieceClassIndex.Empty] ?? 0;
+      const oppOriginVacated =
+        oppFromOrigProb < 0.3 &&
+        (oppFromEmptyProb >= 0.6 || best.move.to === expectedMove.from);
+      const singleOccludedBystander =
+        rawDiscrepancies.length === 1 &&
+        oppOriginVacated &&
+        !best.move.changedSquares.includes(rawDiscrepancies[0].index) &&
+        isProbDiscrepancyOccluded(best.afterClasses, rawDiscrepancies[0], bleedDir);
+      if (!singleOccludedBystander) return null;
+    }
 
     return {
       move: best.move,

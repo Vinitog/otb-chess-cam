@@ -1176,11 +1176,61 @@ export interface VlmMoveDiffVerification {
   reason: string;
 }
 
+const PIECE_HEIGHT_RANK: Readonly<Record<string, number>> = {
+  p: 1,
+  r: 2,
+  n: 3,
+  b: 3,
+  q: 4,
+  k: 5,
+};
+
+function classIdToPieceHeight(classId: number): number {
+  const label = PIECE_CLASSES[classId];
+  if (!label || label === 'Empty') return 0;
+  return PIECE_HEIGHT_RANK[label[1]?.toLowerCase() ?? ''] ?? 0;
+}
+
+/**
+ * Returns true when `square` holds a piece in `fen` that is directly behind a strictly taller
+ * foreground piece along `perspectiveBleedDir` (1 step closer to the camera, i.e. `sq - bleedDir`).
+ *
+ * Example: with White near the camera (`bleedDir = [0, -1]`, leaning 1->8), a tall White Knight
+ * on `c3` stands directly in front of a short Black Pawn on `c4` and physically occludes it.
+ */
+export function isSquareOccludedByTallerPiece(
+  fen: string,
+  square: string,
+  perspectiveBleedDir?: readonly [number, number] | null
+): boolean {
+  if (!perspectiveBleedDir) return false;
+  const [df, dr] = perspectiveBleedDir;
+  if (df === 0 && dr === 0) return false;
+  let classes: number[];
+  let sqIdx: number;
+  try {
+    classes = fenToBoardClasses(fen);
+    sqIdx = squareToIndex(square);
+  } catch {
+    return false;
+  }
+  const targetHeight = classIdToPieceHeight(classes[sqIdx] ?? 0);
+  if (targetHeight <= 0) return false;
+
+  const frontF = (sqIdx & 7) - df;
+  const frontR = (sqIdx >> 3) - dr;
+  if (frontF < 0 || frontF >= 8 || frontR < 0 || frontR >= 8) return false;
+  const frontIdx = (frontR << 3) | frontF;
+  const frontHeight = classIdToPieceHeight(classes[frontIdx] ?? 0);
+  return frontHeight - targetHeight >= 2;
+}
+
 /**
  * Verify that a VLM-proposed legal move is physically supported by the local 64-square diff map:
  * both the vacated origin square AND the destination square (or its oblique 1-step 3D projection
  * neighbor, excluding the origin square itself) must show real visual change. Prevents VLM
- * hallucinations from single-square lighting/glare flicker while allowing low-contrast oblique slides.
+ * hallucinations from single-square lighting/glare flicker while allowing low-contrast oblique slides
+ * and destination squares physically occluded behind a substantially taller foreground piece.
  */
 export function verifyVlmMoveAgainstLocalDiff(
   move: MoveDetail,
@@ -1189,6 +1239,8 @@ export function verifyVlmMoveAgainstLocalDiff(
   options?: {
     allowRecaptureOnSquare?: string | null;
     probs?: BoardObservation['probs'] | null;
+    /** Optional companion move(s) already explained in the same frame (e.g. combo opponent+player move). */
+    knownCompanionMoves?: readonly MoveDetail[];
   }
 ): VlmMoveDiffVerification {
   const fromIdx = squareToIndex(move.from);
@@ -1196,18 +1248,104 @@ export function verifyVlmMoveAgainstLocalDiff(
   const isDirectRecapture = Boolean(
     options?.allowRecaptureOnSquare && move.to === options.allowRecaptureOnSquare
   );
+  const toOccludedByForeground = isSquareOccludedByTallerPiece(
+    move.fenAfter,
+    move.to,
+    perspectiveBleedDir
+  );
+  const probs = options?.probs;
+  const hasDiffMap = Boolean(diffScores && diffScores.length === 64);
+
+  // Only grant the foreground-occlusion bypass when:
+  // (a) a real 64-square diff map is available,
+  // (b) no unexplained square outside the explained move(s)' footprint (including 1-step oblique
+  //     bleed of tall companion moves like Bb5 -> b6) shows a strong physical diff (>= 0.35),
+  // (c) if neural probs are present, origin is NOT still confidently occupied (pOrigFrom < 0.45)
+  //     and no unexplained square strongly reads a wrong piece (blocking dark-on-dark wrong drops).
+  let toOccludedBypassAllowed = false;
+  if (toOccludedByForeground && hasDiffMap && diffScores) {
+    const allowed = new Set<number>(move.changedSquares);
+    allowed.add(fromIdx);
+    allowed.add(toIdx);
+    if (options?.knownCompanionMoves) {
+      for (const comp of options.knownCompanionMoves) {
+        const compFrom = squareToIndex(comp.from);
+        const compTo = squareToIndex(comp.to);
+        allowed.add(compFrom);
+        allowed.add(compTo);
+        for (const idx of comp.changedSquares) allowed.add(idx);
+        const compTall = comp.piece !== 'p' || comp.promotion !== undefined;
+        if (compTall && perspectiveBleedDir) {
+          const [df, dr] = perspectiveBleedDir;
+          if (df !== 0 || dr !== 0) {
+            for (const sq of [compFrom, compTo]) {
+              const bf = (sq % 8) + df;
+              const br = Math.floor(sq / 8) + dr;
+              if (bf >= 0 && bf < 8 && br >= 0 && br < 8) {
+                allowed.add(br * 8 + bf);
+              }
+            }
+          }
+        }
+      }
+    }
+
+    let blocked = false;
+    for (let i = 0; i < 64; i++) {
+      if (allowed.has(i)) continue;
+      if ((diffScores[i] ?? 0) >= 0.35) {
+        blocked = true;
+        break;
+      }
+    }
+
+    if (!blocked && probs && probs.length === 64) {
+      const origClass = pieceToClassId(move.color, move.piece);
+      const pOrigFrom = probs[fromIdx]?.[origClass] ?? 0;
+      if (pOrigFrom >= 0.45) {
+        blocked = true;
+      } else {
+        const expectedAfter = fenToBoardClasses(move.fenAfter);
+        for (let i = 0; i < 64; i++) {
+          if (allowed.has(i)) continue;
+          const row = probs[i];
+          if (!row) continue;
+          const expCls = expectedAfter[i] ?? 0;
+          const expProb = row[expCls] ?? 0;
+          let topCls = 0;
+          let topProb = -1;
+          for (let c = 0; c < row.length; c++) {
+            if ((row[c] ?? 0) > topProb) {
+              topProb = row[c] ?? 0;
+              topCls = c;
+            }
+          }
+          if (
+            topCls !== expCls &&
+            topCls !== PieceClassIndex.Empty &&
+            topProb >= 0.85 &&
+            expProb < 0.1
+          ) {
+            blocked = true;
+            break;
+          }
+        }
+      }
+    }
+
+    toOccludedBypassAllowed = !blocked;
+  }
 
   // Neural probability veto: when on-device MobileNetV4 probabilities are available, block
   // obvious VLM hallucinations where the destination is confidently EMPTY or the origin still
   // confidently holds the unmoved piece (e.g., phantom c4b3 when b3 is empty & bishop is on c4).
-  const probs = options?.probs;
   if (probs && probs.length === 64) {
     const fromRow = probs[fromIdx];
     const toRow = probs[toIdx];
     const origClass = pieceToClassId(move.color, move.piece);
     const movedClass = pieceToClassId(move.color, move.promotion ?? move.piece);
-    const fromDiffVal = diffScores && diffScores.length === 64 ? (diffScores[fromIdx] ?? 0) : 1;
-    const toDiffVal = diffScores && diffScores.length === 64 ? (diffScores[toIdx] ?? 0) : 1;
+    const fromDiffVal = hasDiffMap && diffScores ? (diffScores[fromIdx] ?? 0) : 1;
+    const toDiffVal = hasDiffMap && diffScores ? (diffScores[toIdx] ?? 0) : 1;
 
     if (fromRow) {
       const pOrigFrom = fromRow[origClass] ?? 0;
@@ -1223,7 +1361,12 @@ export function verifyVlmMoveAgainstLocalDiff(
       }
     }
 
-    if (toRow) {
+    // If the destination square is physically hidden behind a substantially taller foreground piece
+    // (e.g. pawn on c4 behind knight on c3), only skip the destination-empty neural veto when
+    // the origin square strongly vacated AND no misplaced piece appeared elsewhere.
+    const skipDestEmptyForOcclusion = toOccludedBypassAllowed && fromDiffVal >= 0.28;
+
+    if (toRow && !skipDestEmptyForOcclusion) {
       const pEmptyTo = toRow[PieceClassIndex.Empty] ?? 0;
       const pMovedTo = toRow[movedClass] ?? 0;
       if (isDirectRecapture) {
@@ -1248,7 +1391,7 @@ export function verifyVlmMoveAgainstLocalDiff(
     }
   }
 
-  if (!diffScores || diffScores.length !== 64) {
+  if (!hasDiffMap || !diffScores) {
     return {
       supported: true,
       fromDiff: 1,
@@ -1281,6 +1424,7 @@ export function verifyVlmMoveAgainstLocalDiff(
     fromDiff >= 0.18 || (isTallPiece && fromDiff >= 0.12 && fromBleedDiff >= 0.28);
   const toSupported =
     isDirectRecapture ||
+    (toOccludedBypassAllowed && fromDiff >= 0.28) ||
     (isTallPiece
       ? toDiff >= 0.18 || (toDiff >= 0.08 && toBleedDiff >= 0.28)
       : toDiff >= 0.15);
@@ -1508,7 +1652,11 @@ export function resolveOpponentVlmDisambiguation(
         resolvedReply,
         diffScores,
         perspectiveBleedDir,
-        { allowRecaptureOnSquare: opponentMove.to, probs }
+        {
+          allowRecaptureOnSquare: opponentMove.to,
+          probs,
+          knownCompanionMoves: [opponentMove],
+        }
       );
       const oppCheckForCombo = verifyVlmMoveAgainstLocalDiff(
         opponentMove,
@@ -1517,6 +1665,7 @@ export function resolveOpponentVlmDisambiguation(
         {
           allowRecaptureOnSquare: isDirectRecapture ? opponentMove.to : null,
           probs,
+          knownCompanionMoves: [resolvedReply],
         }
       );
       if (oppCheckForCombo.supported && replyCheck.supported) {
@@ -2499,6 +2648,104 @@ export function checkVlmPieceConservation(
   return { valid: true, reason: null };
 }
 
+function isOccludedBystanderDiscrepancy(
+  expectedFen: string,
+  d: VlmDiscrepancy,
+  perspectiveBleedDir?: readonly [number, number] | null
+): boolean {
+  if (!perspectiveBleedDir) return false;
+  if (d.observed !== 'Empty' || d.expected === 'Empty') return false;
+  return isSquareOccludedByTallerPiece(expectedFen, d.square, perspectiveBleedDir);
+}
+
+/**
+ * Returns true when the latest camera observation already shows a clear physical change
+ * OUTSIDE the opponent move's footprint (e.g. player already executed their reply like `5. e4`
+ * before tapping "I Placed It"), so manual confirmation does not poison the pre-reply BEFORE baseline.
+ */
+export function doesObservationShowExtraChangeBeyondOpponent(
+  obs: Pick<BoardObservation, 'diffScores' | 'probs' | 'perspectiveBleedDir'> | null | undefined,
+  opponentMove: MoveDetail
+): boolean {
+  if (!obs) return false;
+
+  if (
+    hasUnexplainedExtraBoardChange(opponentMove, obs.diffScores, obs.perspectiveBleedDir, {
+      probs: obs.probs,
+      referenceFenAfter: opponentMove.fenAfter,
+    })
+  ) {
+    return true;
+  }
+
+  // Also check on-device neural probabilities against opponentMove.fenAfter in case diffScores
+  // were already stale or unavailable: require >= 2 non-occluded disagreeing squares (counting
+  // a player recapture on opponentMove.to so direct recaptures like 4...dxc4 5.Nxc4 yield 2
+  // squares), OR 1 disagreeing square corroborated by local diff >= 0.25. Avoids false triggers
+  // on a single noisy oblique square.
+  if (obs.probs && obs.probs.length === 64) {
+    const expectedClasses = fenToBoardClasses(opponentMove.fenAfter);
+    const oppToIdx = squareToIndex(opponentMove.to);
+    const oppSkipSquares = new Set<number>(opponentMove.changedSquares);
+    oppSkipSquares.add(squareToIndex(opponentMove.from));
+    oppSkipSquares.delete(oppToIdx);
+    const replyIsWhite = opponentMove.color === 'b';
+
+    let disagreeCount = 0;
+    let hasCorroboratedDisagree = false;
+
+    for (let sq = 0; sq < 64; sq++) {
+      if (oppSkipSquares.has(sq)) continue;
+      const row = obs.probs[sq];
+      if (!row) continue;
+      const expCls = expectedClasses[sq] ?? 0;
+      const expProb = row[expCls] ?? 0;
+      let topCls = 0;
+      let topProb = -1;
+      for (let c = 0; c < row.length; c++) {
+        if ((row[c] ?? 0) > topProb) {
+          topProb = row[c] ?? 0;
+          topCls = c;
+        }
+      }
+      if (topCls === expCls || topProb < 0.78 || expProb >= 0.15) continue;
+
+      if (sq === oppToIdx) {
+        // Only count opponentMove.to if neural sees a piece of the REPLYING side's color
+        // (direct recapture such as 5.Nxc4), NOT empty/occlusion or opponent's own piece.
+        const isReplyColorPiece = replyIsWhite
+          ? topCls >= PieceClassIndex.wP && topCls <= PieceClassIndex.wK
+          : topCls >= PieceClassIndex.bP && topCls <= PieceClassIndex.bK;
+        if (!isReplyColorPiece) continue;
+      } else {
+        const sqName = indexToSquare(sq);
+        if (
+          topCls === PieceClassIndex.Empty &&
+          expCls !== PieceClassIndex.Empty &&
+          isSquareOccludedByTallerPiece(opponentMove.fenAfter, sqName, obs.perspectiveBleedDir)
+        ) {
+          continue;
+        }
+      }
+
+      disagreeCount++;
+      if (
+        sq !== oppToIdx &&
+        obs.diffScores &&
+        obs.diffScores.length === 64 &&
+        (obs.diffScores[sq] ?? 0) >= 0.25
+      ) {
+        hasCorroboratedDisagree = true;
+      }
+      if (disagreeCount >= 2 || hasCorroboratedDisagree) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
 /**
  * Compare a VLM-read physical board placement against the authoritative game FEN,
  * any pending opponent move awaiting physical placement, and current legal moves.
@@ -2506,7 +2753,8 @@ export function checkVlmPieceConservation(
 export function compareVlmPlacementWithGame(
   observedPlacement: string | null | undefined,
   currentFen: string,
-  pendingOpponentMove?: MoveDetail | null
+  pendingOpponentMove?: MoveDetail | null,
+  options?: { perspectiveBleedDir?: readonly [number, number] | null }
 ): VlmSyncComparison {
   if (!observedPlacement || !isValidFenPlacement(observedPlacement)) {
     return {
@@ -2516,6 +2764,8 @@ export function compareVlmPlacementWithGame(
       hint: 'Could not read a valid 8×8 board position from the camera frame.',
     };
   }
+
+  const bleedDir = options?.perspectiveBleedDir ?? null;
 
   // 1. Check if physical board matches the expected post-opponent-move position!
   if (pendingOpponentMove) {
@@ -2542,11 +2792,65 @@ export function compareVlmPlacementWithGame(
         };
       }
     }
+
+    if (bleedDir) {
+      // 1c. Occlusion-tolerant opponent-only match: opponent's destination itself (e.g. 4...dxc4
+      // hidden behind Nc3) OR a static bystander square (e.g. c4 during a later 5...Nf6 or 6...O-O)
+      // is hidden behind a substantially taller foreground piece while opponent's origin cleanly vacated.
+      const isCastleOpp =
+        pendingOpponentMove.flags.includes('k') || pendingOpponentMove.flags.includes('q');
+      if (
+        oppDiffs.length === 1 &&
+        oppDiffs[0].square !== pendingOpponentMove.from &&
+        (!isCastleOpp ||
+          !pendingOpponentMove.changedSquares.includes(squareToIndex(oppDiffs[0].square))) &&
+        isOccludedBystanderDiscrepancy(pendingOpponentMove.fenAfter, oppDiffs[0], bleedDir)
+      ) {
+        return {
+          kind: 'matched_opponent_move',
+          discrepancies: [],
+          matchedLegalMove: pendingOpponentMove,
+          hint: `Verified opponent move ${pendingOpponentMove.san} (${pendingOpponentMove.from} → ${pendingOpponentMove.to}) on the board.`,
+        };
+      }
+
+      // 1d. Occlusion-tolerant combo match: opponent's destination or a static bystander was occluded
+      // behind a substantially taller foreground piece while opponent's origin vacated AND a unique
+      // legal player reply matches with 0 discrepancies on any of its own changedSquares.
+      const occludedReplyMatches: MoveDetail[] = [];
+      for (const reply of replies) {
+        const replyDiffs = diffPlacementClasses(reply.fenAfter, observedPlacement);
+        if (
+          replyDiffs.length === 1 &&
+          !reply.changedSquares.includes(squareToIndex(replyDiffs[0].square)) &&
+          replyDiffs[0].square !== pendingOpponentMove.from &&
+          isOccludedBystanderDiscrepancy(reply.fenAfter, replyDiffs[0], bleedDir)
+        ) {
+          occludedReplyMatches.push(reply);
+        }
+      }
+      if (occludedReplyMatches.length === 1) {
+        const reply = occludedReplyMatches[0];
+        return {
+          kind: 'matched_opponent_and_player_move',
+          discrepancies: [],
+          matchedLegalMove: reply,
+          hint: `Verified opponent's ${pendingOpponentMove.san} and your reply ${reply.san} (${reply.from} → ${reply.to}).`,
+        };
+      }
+    }
   }
 
-  // 2. Check if physical board matches current authoritative FEN
+  // 2. Check if physical board matches current authoritative FEN (tolerating at most 1 occluded
+  //    bystander behind a substantially taller foreground piece, both during YOUR_TURN and while
+  //    awaiting a pending opponent move so static occluded pawns never trigger false mismatches).
   const currDiffs = diffPlacementClasses(currentFen, observedPlacement);
-  if (currDiffs.length === 0) {
+  if (
+    currDiffs.length === 0 ||
+    (bleedDir &&
+      currDiffs.length === 1 &&
+      isOccludedBystanderDiscrepancy(currentFen, currDiffs[0], bleedDir))
+  ) {
     return {
       kind: 'matched_current',
       discrepancies: [],
@@ -2571,16 +2875,45 @@ export function compareVlmPlacementWithGame(
         };
       }
     }
+
+    // 3b. Occlusion-tolerant legal move match: if a single bystander square outside the move's own
+    // changedSquares is physically hidden behind a substantially taller foreground piece (e.g. bP
+    // on c4 behind wN on c3) while a UNIQUE legal move (e.g. 5. e4) matches cleanly, accept it!
+    if (bleedDir) {
+      const occludedMoveMatches: MoveDetail[] = [];
+      for (const move of legal) {
+        const moveDiffs = diffPlacementClasses(move.fenAfter, observedPlacement);
+        if (
+          moveDiffs.length === 1 &&
+          !move.changedSquares.includes(squareToIndex(moveDiffs[0].square)) &&
+          isOccludedBystanderDiscrepancy(move.fenAfter, moveDiffs[0], bleedDir)
+        ) {
+          occludedMoveMatches.push(move);
+        }
+      }
+      if (occludedMoveMatches.length === 1) {
+        const move = occludedMoveMatches[0];
+        return {
+          kind: 'matched_legal_move',
+          discrepancies: currDiffs,
+          matchedLegalMove: move,
+          hint: `Detected unsubmitted legal move ${move.san} (${move.from} → ${move.to}) on the board.`,
+        };
+      }
+    }
   }
 
-  // 4. Genuine mismatch
+  // 4. Genuine mismatch — always format piece names in plain English (never raw wP/bN codes)
   const conservation = checkVlmPieceConservation(currentFen, observedPlacement);
   const targetDiffs = pendingOpponentMove
     ? diffPlacementClasses(pendingOpponentMove.fenAfter, observedPlacement)
     : currDiffs;
   const sqList = targetDiffs
     .slice(0, 4)
-    .map((d) => `${d.square} (expected ${d.expected}, saw ${d.observed})`)
+    .map(
+      (d) =>
+        `${d.square} (expected ${spokenPieceClass(d.expected)}, saw ${spokenPieceClass(d.observed)})`
+    )
     .join(', ');
 
   return {
@@ -2611,7 +2944,7 @@ const PIECE_LABEL_SPOKEN: Record<string, string> = {
   Empty: 'empty square',
 };
 
-function spokenPieceClass(label: string): string {
+export function spokenPieceClass(label: string): string {
   return PIECE_LABEL_SPOKEN[label] ?? label;
 }
 

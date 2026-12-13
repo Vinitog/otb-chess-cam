@@ -193,4 +193,42 @@ describe('handleFrameObservation & syncActions GAME_OVER telemetry', () => {
     expect(h.ctx.captureRefNextFrameRef.current).toBe(false);
     expect(h.ctx.lastCleanFrameRef.current).not.toBeNull();
   });
+
+  it('routes auto-escalation to resync instead of disambiguate when BEFORE reference FEN is stale', () => {
+    const postDxc4Fen = 'rnbqk1nr/ppp2ppp/4p3/8/1bpP4/2N2N2/PP2PPPP/R1BQKB1R w KQkq - 0 5';
+    const preDxc4Fen = 'rnbqk1nr/ppp2ppp/4p3/3p4/1bPP4/2N2N2/PP2PPPP/R1BQKB1R b KQkq - 3 4';
+    const h = setupHarness(makeSnapshot({ phase: 'YOUR_TURN', currentFen: postDxc4Fen }));
+    h.ctx.aiVisionSettingsRef.current = {
+      ...h.ctx.aiVisionSettingsRef.current,
+      autoEscalateOnUncertain: true,
+    };
+    // Simulate preserved pre-reply BEFORE reference (still at preDxc4Fen while currentFen is postDxc4Fen)
+    h.ctx.referenceFrameImageDataRef.current = fakeImage(60);
+    h.ctx.referenceFrameFenRef.current = preDxc4Fen;
+    h.ctx.lastEscalationPosKeyRef.current = `g1|${postDxc4Fen}|`;
+    h.ctx.uncertainSinceMsRef.current = Date.now() - 5000;
+
+    const resyncSpy = vi.fn(async () => {});
+    const disambigSpy = vi.fn(async () => {});
+    h.ctx.runAiVisionTaskRef.current = resyncSpy as never;
+    h.ctx.runAiDisambiguateRef.current = disambigSpy as never;
+
+    const diffScores = new Array<number>(64).fill(0.02);
+    diffScores[27] = 0.72; // d5
+    diffScores[52] = 0.85; // e2
+    diffScores[36] = 0.82; // e4
+
+    handleFrameObservation(h.ctx, h.makeScope(false), makeObs({ diffScores }));
+
+    expect(resyncSpy).toHaveBeenCalledTimes(1);
+    expect(resyncSpy).toHaveBeenCalledWith(
+      'resync',
+      'periodic',
+      expect.objectContaining({
+        triggerReason: 'escalate_resync_stale_before',
+        fromAutoEscalation: true,
+      })
+    );
+    expect(disambigSpy).not.toHaveBeenCalled();
+  });
 });

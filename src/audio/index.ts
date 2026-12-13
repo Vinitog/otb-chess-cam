@@ -9,6 +9,7 @@ export {
 } from './soundEffects.ts';
 
 export {
+  expandPieceCodesInText,
   expandSquaresInText,
   formatCueAnnouncement,
   formatMismatchDiagnostics,

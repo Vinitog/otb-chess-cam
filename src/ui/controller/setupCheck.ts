@@ -14,6 +14,7 @@ import {
   inferUprightPanelOrientation,
   isConvexQuad,
   requestVisionProxy,
+  spokenPieceClass,
   verifyBoardSetupLocally,
 } from '../../cv/index.ts';
 
@@ -161,7 +162,10 @@ export async function runStartSetupCheckImpl(
     lastSetupCheckAtRef.current = Date.now();
     const preview = localCheck.severeDiscrepancies
       .slice(0, 4)
-      .map((d) => `${d.square} (${d.expected} vs ${d.observed})`)
+      .map(
+        (d) =>
+          `${d.square} (expected ${spokenPieceClass(d.expected)}, saw ${spokenPieceClass(d.observed)})`
+      )
       .join(', ');
     const hint = `Pieces do not look reset to the starting position (${localCheck.severeMismatchCount} differences, e.g. ${preview}).`;
     recordVisionInvocation({

@@ -371,7 +371,12 @@ export function handleFrameObservation(ctx: ControllerCtx, scope: { cancelled: b
     resyncVerifiedCurrentPosKeyRef.current = null;
   }
   const hasBoardChange = hasObservationBoardChange(obs, nextSnap.currentFen);
-  const escalationMode = chooseVlmEscalationMode(obs, nextSnap.currentFen);
+  const beforeMatchesCurrent =
+    Boolean(referenceFrameImageDataRef.current) &&
+    referenceFrameFenRef.current === nextSnap.currentFen;
+  const escalationMode = beforeMatchesCurrent
+    ? chooseVlmEscalationMode(obs, nextSnap.currentFen)
+    : 'resync';
   const alreadyVerifiedCurrentByResync =
     escalationMode === 'resync' &&
     resyncVerifiedCurrentPosKeyRef.current === posKey &&
@@ -427,7 +432,9 @@ export function handleFrameObservation(ctx: ControllerCtx, scope: { cancelled: b
         lastEscalatedAtRef.current = nowMs;
         lastEscalatedFingerprintRef.current = fp;
         void runAiVisionTaskRef.current('resync', 'periodic', {
-          triggerReason: 'escalate_resync_diff_flat',
+          triggerReason: beforeMatchesCurrent
+            ? 'escalate_resync_diff_flat'
+            : 'escalate_resync_stale_before',
           overrideFrame: imageData,
           fromAutoEscalation: true,
         });

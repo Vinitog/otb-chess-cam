@@ -70,14 +70,41 @@ export function formatSquareSpoken(square: SquareName): string {
   return trimmed;
 }
 
+const PIECE_CODE_NAMES: Record<string, string> = {
+  wP: 'white pawn',
+  wN: 'white knight',
+  wB: 'white bishop',
+  wR: 'white rook',
+  wQ: 'white queen',
+  wK: 'white king',
+  bP: 'black pawn',
+  bN: 'black knight',
+  bB: 'black bishop',
+  bR: 'black rook',
+  bQ: 'black queen',
+  bK: 'black king',
+};
+
 /**
- * Expand standalone algebraic squares inside freeform sentences so TTS reads
+ * Replace internal 2-char piece codes (e.g. "wP", "bN") with natural spoken English
+ * ("white pawn", "black knight"). Case-sensitive so normal words are untouched.
+ */
+export function expandPieceCodesInText(text: string): string {
+  return text.replace(/\b([wb][PNBRQK])\b/g, (match) => PIECE_CODE_NAMES[match] ?? match);
+}
+
+/**
+ * Expand standalone algebraic squares and any stray internal piece codes inside
+ * freeform sentences so TTS reads "wP on b2" as "white pawn on b 2" and
  * "Move rook h8 to f8" as "Move rook h 8 to f 8".
  */
 export function expandSquaresInText(text: string): string {
-  return text.replace(/\b([a-h])([1-8])\b/gi, (_, file: string, rank: string) => {
-    return `${file.toLowerCase()} ${rank}`;
-  });
+  return expandPieceCodesInText(text).replace(
+    /\b([a-h])([1-8])\b/gi,
+    (_, file: string, rank: string) => {
+      return `${file.toLowerCase()} ${rank}`;
+    }
+  );
 }
 
 function extractSanDisambiguation(san: string, piece: PieceType): string {

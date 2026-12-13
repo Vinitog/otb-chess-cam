@@ -14,6 +14,7 @@ import {
   computeObservationSquareChangeScores,
   computePerspectiveLeanAxis,
   computeUprightPanelRotationDeg,
+  doesObservationShowExtraChangeBeyondOpponent,
   estimateUsageCostUsd,
   evaluateStartBoardSetup,
   extractDisambiguationChangedSquares,
@@ -22,6 +23,7 @@ import {
   hasNeuralBoardDisagreement,
   hasObservationBoardChange,
   hasUnexplainedExtraBoardChange,
+  isSquareOccludedByTallerPiece,
   isValidFenPlacement,
   refineBoardCornersLocally,
   requestVisionProxy,
@@ -29,6 +31,7 @@ import {
   shouldAutoEscalateToVlm,
   shouldSpeakDisambiguateMismatch,
   shouldTriggerPeriodicVlmSync,
+  spokenPieceClass,
   summarizeShadowComparisons,
   verifyBoardSetupLocally,
   verifyVlmMoveAgainstLocalDiff,
@@ -1593,6 +1596,187 @@ describe('VLM Calibration & Sync Client', () => {
     });
     expect(setupEval.status).toBe('unreadable');
     expect(setupEval.conservationViolation).toBeTruthy();
+  });
+
+  it('detects foreground occlusion behind taller pieces and avoids false vetoes or raw wP/bP mismatch codes (move-4 regression)', () => {
+    const preDxc4Fen = 'rnbqk1nr/ppp2ppp/4p3/3p4/1bPP4/2N2N2/PP2PPPP/R1BQKB1R b KQkq - 3 4';
+    const dxc4 = resolveUciMove(preDxc4Fen, 'd5c4')!;
+    const postDxc4Fen = dxc4.fenAfter;
+    const e4Reply = resolveUciMove(postDxc4Fen, 'e2e4')!;
+
+    // 1. isSquareOccludedByTallerPiece: bP on c4 is directly behind wN on c3 along [0, -1]
+    expect(isSquareOccludedByTallerPiece(postDxc4Fen, 'c4', [0, -1])).toBe(true);
+    // Pawn behind same-height pawn (d5 behind d4) is NOT occluded by a strictly taller piece
+    expect(isSquareOccludedByTallerPiece(preDxc4Fen, 'd5', [0, -1])).toBe(false);
+    // Unobstructed square (e6 with empty e5) is NOT occluded
+    expect(isSquareOccludedByTallerPiece(postDxc4Fen, 'e6', [0, -1])).toBe(false);
+    // Top-down camera (bleedDir = null) reports no foreground occlusion
+    expect(isSquareOccludedByTallerPiece(postDxc4Fen, 'c4', null)).toBe(false);
+
+    // 2. verifyVlmMoveAgainstLocalDiff: accepts 4...dxc4 when d5 clearly vacated and c4 is hidden behind Nc3
+    const scoresDxc4Occluded = new Array<number>(64).fill(0.02);
+    scoresDxc4Occluded[squareToIndex('d5')] = 0.65;
+    scoresDxc4Occluded[squareToIndex('c4')] = 0.04; // hidden behind Nc3
+    const probsDxc4Occluded = fenToSyntheticProbs(postDxc4Fen, 0.02);
+    probsDxc4Occluded[squareToIndex('c4')] = new Array<number>(13).fill(0.005);
+    probsDxc4Occluded[squareToIndex('c4')][0] = 0.94; // neural reads Empty behind Nc3
+
+    expect(
+      verifyVlmMoveAgainstLocalDiff(dxc4, scoresDxc4Occluded, [0, -1], {
+        probs: probsDxc4Occluded,
+      }).supported
+    ).toBe(true);
+
+    // Still rejects when origin did NOT strongly vacate (< 0.28)
+    const weakOriginScores = [...scoresDxc4Occluded];
+    weakOriginScores[squareToIndex('d5')] = 0.14;
+    expect(
+      verifyVlmMoveAgainstLocalDiff(dxc4, weakOriginScores, [0, -1], {
+        probs: probsDxc4Occluded,
+      }).supported
+    ).toBe(false);
+
+    // Still rejects when bleedDir is null (unoccluded camera)
+    expect(
+      verifyVlmMoveAgainstLocalDiff(dxc4, scoresDxc4Occluded, null, {
+        probs: probsDxc4Occluded,
+      }).supported
+    ).toBe(false);
+
+    // 3. doesObservationShowExtraChangeBeyondOpponent: true when 5.e4 already played, false when only dxc4
+    const probsAfterCombo = fenToSyntheticProbs(e4Reply.fenAfter, 0.02);
+    probsAfterCombo[squareToIndex('c4')] = probsDxc4Occluded[squareToIndex('c4')];
+    const scoresCombo = [...scoresDxc4Occluded];
+    scoresCombo[squareToIndex('e2')] = 0.78;
+    scoresCombo[squareToIndex('e4')] = 0.74;
+
+    expect(
+      doesObservationShowExtraChangeBeyondOpponent(
+        {
+          diffScores: scoresCombo,
+          probs: probsAfterCombo,
+          perspectiveBleedDir: [0, -1],
+        },
+        dxc4
+      )
+    ).toBe(true);
+
+    expect(
+      doesObservationShowExtraChangeBeyondOpponent(
+        {
+          diffScores: scoresDxc4Occluded,
+          probs: probsDxc4Occluded,
+          perspectiveBleedDir: [0, -1],
+        },
+        dxc4
+      )
+    ).toBe(false);
+
+    // 4. compareVlmPlacementWithGame on exact move-4 resync placement (e4 played, c4 occluded behind Nc3)
+    const observedMove4 = 'rnbqk1nr/ppp2ppp/4p3/8/1b1PP3/2N2N2/PP3PPP/R1BQKB1R';
+
+    // With perspectiveBleedDir [0, -1]: matches 5.e4 cleanly in YOUR_TURN and in combo mode!
+    const cmpYourTurn = compareVlmPlacementWithGame(observedMove4, postDxc4Fen, null, {
+      perspectiveBleedDir: [0, -1],
+    });
+    expect(cmpYourTurn.kind).toBe('matched_legal_move');
+    expect(cmpYourTurn.matchedLegalMove?.uci).toBe('e2e4');
+
+    const cmpCombo = compareVlmPlacementWithGame(observedMove4, preDxc4Fen, dxc4, {
+      perspectiveBleedDir: [0, -1],
+    });
+    expect(cmpCombo.kind).toBe('matched_opponent_and_player_move');
+    expect(cmpCombo.matchedLegalMove?.uci).toBe('e2e4');
+
+    // Quiet post-dxc4 board with only occluded c4 missing -> matched_current
+    const observedQuietOccluded = 'rnbqk1nr/ppp2ppp/4p3/8/1b1P4/2N2N2/PP2PPPP/R1BQKB1R';
+    const cmpQuiet = compareVlmPlacementWithGame(observedQuietOccluded, postDxc4Fen, null, {
+      perspectiveBleedDir: [0, -1],
+    });
+    expect(cmpQuiet.kind).toBe('matched_current');
+
+    // Without perspectiveBleedDir (unoccluded mismatch): returns mismatch with plain-English piece names (NO wP/bP!)
+    const cmpMismatch = compareVlmPlacementWithGame(observedMove4, postDxc4Fen, null);
+    expect(cmpMismatch.kind).toBe('mismatch');
+    expect(cmpMismatch.hint).toContain('white pawn');
+    expect(cmpMismatch.hint).toContain('black pawn');
+    expect(cmpMismatch.hint).toContain('empty square');
+    expect(cmpMismatch.hint).not.toMatch(/\b[wb][PNBRQK]\b/);
+
+    // 5. resolveOpponentVlmDisambiguation accepts combo 4...dxc4 (occluded behind Nc3) + 5.e4
+    const comboDecision = resolveOpponentVlmDisambiguation({
+      verdict: 'matched_opponent_and_player_move',
+      confidence: 0.94,
+      detectedUci: 'e2e4',
+      opponentMove: dxc4,
+      diffScores: scoresCombo,
+      perspectiveBleedDir: [0, -1],
+      probs: probsAfterCombo,
+    });
+    expect(comboDecision.action).toBe('confirm_opponent_and_pending_send');
+    expect(comboDecision.replyMove?.uci).toBe('e2e4');
+
+    // 6. Non-combo opponent-only occlusion: placing ONLY 4...dxc4 with c4 occluded behind Nc3 -> matched_opponent_move
+    const cmpOppOnly = compareVlmPlacementWithGame(observedQuietOccluded, preDxc4Fen, dxc4, {
+      perspectiveBleedDir: [0, -1],
+    });
+    expect(cmpOppOnly.kind).toBe('matched_opponent_move');
+    expect(cmpOppOnly.matchedLegalMove?.uci).toBe('d5c4');
+
+    // Pre-dxc4 board with c4 occluded behind Nc3 while awaiting 4...dxc4 -> matched_current (not false mismatch!)
+    const observedPreDxc4Occluded = 'rnbqk1nr/ppp2ppp/4p3/3p4/1b1P4/2N2N2/PP2PPPP/R1BQKB1R';
+    const cmpPendingCurrent = compareVlmPlacementWithGame(
+      observedPreDxc4Occluded,
+      preDxc4Fen,
+      dxc4,
+      { perspectiveBleedDir: [0, -1] }
+    );
+    expect(cmpPendingCurrent.kind).toBe('matched_current');
+
+    // 7. Safety checks: Queen behind King (height diff 1 < 2) is NOT treated as occluded;
+    //    tall companion reply (5.Bg5 bleeding onto g6) still allows combo dxc4 verification;
+    //    single noisy neural square does NOT trigger doesObservationShowExtraChangeBeyondOpponent
+    expect(isSquareOccludedByTallerPiece('4k3/8/8/8/4q3/4K3/8/8 w - - 0 1', 'e4', [0, -1])).toBe(
+      false
+    );
+
+    const bg5 = resolveUciMove(postDxc4Fen, 'c1g5')!;
+    const scoresComboTall = [...scoresDxc4Occluded];
+    scoresComboTall[squareToIndex('c1')] = 0.72;
+    scoresComboTall[squareToIndex('g5')] = 0.76;
+    scoresComboTall[squareToIndex('g6')] = 0.42; // tall bishop bleed onto g6
+    const probsAfterBg5 = fenToSyntheticProbs(bg5.fenAfter, 0.02);
+    probsAfterBg5[squareToIndex('c4')] = probsDxc4Occluded[squareToIndex('c4')];
+    const tallComboDecision = resolveOpponentVlmDisambiguation({
+      verdict: 'matched_opponent_and_player_move',
+      confidence: 0.94,
+      detectedUci: 'c1g5',
+      opponentMove: dxc4,
+      diffScores: scoresComboTall,
+      perspectiveBleedDir: [0, -1],
+      probs: probsAfterBg5,
+    });
+    expect(tallComboDecision.action).toBe('confirm_opponent_and_pending_send');
+    expect(tallComboDecision.replyMove?.uci).toBe('c1g5');
+
+    const singleNoisySquareProbs = fenToSyntheticProbs(postDxc4Fen, 0.02);
+    singleNoisySquareProbs[squareToIndex('a8')] = new Array<number>(13).fill(0.005);
+    singleNoisySquareProbs[squareToIndex('a8')][0] = 0.88; // single noisy far corner, 0 diff
+    expect(
+      doesObservationShowExtraChangeBeyondOpponent(
+        {
+          diffScores: scoresDxc4Occluded,
+          probs: singleNoisySquareProbs,
+          perspectiveBleedDir: [0, -1],
+        },
+        dxc4
+      )
+    ).toBe(false);
+
+    // 8. spokenPieceClass maps all labels to plain English
+    expect(spokenPieceClass('wP')).toBe('white pawn');
+    expect(spokenPieceClass('bN')).toBe('black knight');
+    expect(spokenPieceClass('Empty')).toBe('empty square');
   });
 });
 

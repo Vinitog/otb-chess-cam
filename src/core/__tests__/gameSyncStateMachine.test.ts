@@ -1382,4 +1382,44 @@ describe('GameSyncStateMachine — Adversarial review regressions (C3/M2, C5, M1
     expect(sm.getSnapshot().phase).toBe('WAITING_OPPONENT_ONLINE');
     expect(submitted).toEqual(['e2e4']);
   });
+
+  it('prevents startPendingSendFromVlm from re-sending a move the user just canceled', () => {
+    const sm = new GameSyncStateMachine({ outgoingStabilityMs: 500, undoWindowMs: 1500 });
+    sm.startGame({ gameId: 'g-cancel-vlm-guard', playerColor: 'w', nowMs: 0 });
+    const e4 = resolveUciMove(STARTING_FEN, 'e2e4')!;
+
+    // Normal cancel sets canceledPendingUci
+    sm.onObservation(obs(100, e4.fenAfter));
+    sm.onObservation(obs(650, e4.fenAfter));
+    expect(sm.getSnapshot().phase).toBe('PENDING_SEND');
+    sm.cancelPendingSend(800);
+    expect(sm.getSnapshot().phase).toBe('YOUR_TURN');
+
+    const retrySame = sm.startPendingSendFromVlm('e2e4', 900);
+    expect(retrySame.result.ok).toBe(false);
+    expect(sm.getSnapshot().phase).toBe('YOUR_TURN');
+
+    // A different move is still allowed
+    const otherMove = sm.startPendingSendFromVlm('d2d4', 950);
+    expect(otherMove.result.ok).toBe(true);
+    expect(sm.getSnapshot().phase).toBe('PENDING_SEND');
+    expect(sm.getSnapshot().pendingOutgoing?.move.uci).toBe('d2d4');
+
+    // Combo cancel sets canceledComboReplyUci
+    const smCombo = new GameSyncStateMachine({ outgoingStabilityMs: 500, undoWindowMs: 1500 });
+    smCombo.startGame({ gameId: 'g-cancel-combo-vlm-guard', playerColor: 'w', moves: ['e2e4'], nowMs: 0 });
+    const fenAfterE4 = smCombo.getSnapshot().currentFen;
+    const nf6 = resolveUciMove(fenAfterE4, 'g8f6')!;
+    const d4 = resolveUciMove(nf6.fenAfter, 'd2d4')!;
+    smCombo.receiveOpponentMove('g8f6', 100);
+    smCombo.onObservation(obs(200, d4.fenAfter));
+    smCombo.onObservation(obs(800, d4.fenAfter));
+    expect(smCombo.getSnapshot().phase).toBe('PENDING_SEND');
+    smCombo.cancelPendingSend(900);
+    expect(smCombo.getSnapshot().phase).toBe('YOUR_TURN');
+
+    const retryComboSame = smCombo.startPendingSendFromVlm('d2d4', 950);
+    expect(retryComboSame.result.ok).toBe(false);
+    expect(smCombo.getSnapshot().phase).toBe('YOUR_TURN');
+  });
 });

@@ -421,4 +421,261 @@ describe('AI Vision Upgrade & Smart Manual Rescan', () => {
     expect(resolveUciMove(STARTING_FEN, 'e2e4')?.san).toBe('e4');
     expect(audio.cancelSpeechForTypes).toHaveBeenCalled();
   });
+
+  it('rescues an in-flight disambiguate matched_opponent_and_player_move (5.e4) if user tapped I Placed It mid-request', async () => {
+    const preDxc4Fen = 'rnbqk1nr/ppp2ppp/4p3/3p4/1bPP4/2N2N2/PP2PPPP/R1BQKB1R b KQkq - 3 4';
+    const dxc4 = resolveUciMove(preDxc4Fen, 'd5c4')!;
+    const postDxc4Fen = dxc4.fenAfter;
+    const e4Reply = resolveUciMove(postDxc4Fen, 'e2e4')!;
+
+    let currentSnap = makeSnapshot({
+      phase: 'AWAITING_OPPONENT_EXECUTION',
+      currentFen: preDxc4Fen,
+      pendingOpponent: {
+        move: dxc4,
+        receivedAtMs: 1000,
+        lastAnnouncedAtMs: 1000,
+        announceCount: 1,
+      },
+    });
+    const { ctx, sm, frame } = makeHarness(currentSnap);
+    sm.getSnapshot = vi.fn(() => currentSnap);
+    ctx.referenceFrameImageDataRef.current = fakeImage(50, 64, 64);
+    ctx.referenceFrameFenRef.current = preDxc4Fen;
+
+    const diffScores = new Array<number>(64).fill(0.02);
+    diffScores[squareToIndex('d5')] = 0.72;
+    diffScores[squareToIndex('e2')] = 0.85;
+    diffScores[squareToIndex('e4')] = 0.82;
+    const obs = makeObs({
+      timestamp: Date.now(),
+      diffScores,
+      probs: fenToSyntheticProbs(e4Reply.fenAfter, 0.03),
+      perspectiveBleedDir: [0, -1],
+    });
+
+    // Simulate user tapping "I Placed It" while the VLM disambiguate fetch is still in-flight!
+    const fetchMock = vi.fn(async () => {
+      currentSnap = makeSnapshot({
+        phase: 'YOUR_TURN',
+        currentFen: postDxc4Fen,
+        pendingOpponent: null,
+      });
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          latencyMs: 180,
+          model: DEFAULT_VLM_MODEL,
+          mode: 'disambiguate',
+          verdict: 'matched_opponent_and_player_move',
+          detectedUci: 'e2e4',
+          boardVisible: true,
+          handPresent: false,
+          orientation: 'white',
+          discrepancies: [],
+          suggestedHint: 'Confirmed 4...dxc4 and White reply 5.e4.',
+          confidence: 0.94,
+          issues: [],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await runAiDisambiguateImpl(ctx, frame, obs, { trigger: 'periodic' });
+
+    expect(sm.startPendingSendFromVlm).toHaveBeenCalledWith('e2e4', expect.any(Number));
+    expect(ctx.pendingVlmCommitRef.current?.uci).toBe('e2e4');
+  });
+
+  it('passes perspectiveBleedDir during resync so 5.e4 is detected even when c4 pawn is hidden behind Nc3', async () => {
+    const preDxc4Fen = 'rnbqk1nr/ppp2ppp/4p3/3p4/1bPP4/2N2N2/PP2PPPP/R1BQKB1R b KQkq - 3 4';
+    const dxc4 = resolveUciMove(preDxc4Fen, 'd5c4')!;
+    const postDxc4Fen = dxc4.fenAfter;
+
+    const { ctx, sm, frame } = makeHarness(
+      makeSnapshot({
+        phase: 'YOUR_TURN',
+        currentFen: postDxc4Fen,
+        pendingOpponent: null,
+      })
+    );
+    ctx.lastObservationRef.current = makeObs({
+      timestamp: Date.now(),
+      perspectiveBleedDir: [0, -1],
+    });
+
+    // Observed placement has 5.e4 played AND c4 missing (hidden behind Nc3)
+    mockVisionFetch({
+      mode: 'resync',
+      boardVisible: true,
+      handPresent: false,
+      orientation: 'white',
+      fenPlacement: 'rnbqk1nr/ppp2ppp/4p3/8/1b1PP3/2N2N2/PP3PPP/R1BQKB1R',
+      matchesExpected: false,
+      discrepancies: [],
+      suggestedHint: null,
+      confidence: 0.95,
+      issues: [],
+    });
+
+    await runAiVisionTaskImpl(ctx, 'resync', 'periodic', {
+      overrideFrame: frame,
+      fromAutoEscalation: true,
+    });
+
+    expect(sm.startPendingSendFromVlm).toHaveBeenCalledWith('e2e4', expect.any(Number));
+  });
+
+  it('rescues an in-flight resync matched_opponent_and_player_move if user tapped I Placed It mid-request', async () => {
+    const preDxc4Fen = 'rnbqk1nr/ppp2ppp/4p3/3p4/1bPP4/2N2N2/PP2PPPP/R1BQKB1R b KQkq - 3 4';
+    const dxc4 = resolveUciMove(preDxc4Fen, 'd5c4')!;
+    const postDxc4Fen = dxc4.fenAfter;
+
+    let currentSnap = makeSnapshot({
+      phase: 'AWAITING_OPPONENT_EXECUTION',
+      currentFen: preDxc4Fen,
+      pendingOpponent: {
+        move: dxc4,
+        receivedAtMs: 1000,
+        lastAnnouncedAtMs: 1000,
+        announceCount: 1,
+      },
+    });
+    const { ctx, sm, frame } = makeHarness(currentSnap);
+    sm.getSnapshot = vi.fn(() => currentSnap);
+    ctx.lastObservationRef.current = makeObs({
+      timestamp: Date.now(),
+      perspectiveBleedDir: [0, -1],
+    });
+
+    const fetchMock = vi.fn(async () => {
+      currentSnap = makeSnapshot({
+        phase: 'YOUR_TURN',
+        currentFen: postDxc4Fen,
+        pendingOpponent: null,
+      });
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          latencyMs: 210,
+          model: DEFAULT_VLM_MODEL,
+          mode: 'resync',
+          boardVisible: true,
+          handPresent: false,
+          orientation: 'white',
+          fenPlacement: 'rnbqk1nr/ppp2ppp/4p3/8/1b1PP3/2N2N2/PP3PPP/R1BQKB1R',
+          matchesExpected: false,
+          discrepancies: [],
+          suggestedHint: null,
+          confidence: 0.94,
+          issues: [],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await runAiVisionTaskImpl(ctx, 'resync', 'periodic', {
+      overrideFrame: frame,
+      fromAutoEscalation: true,
+    });
+
+    expect(sm.startPendingSendFromVlm).toHaveBeenCalledWith('e2e4', expect.any(Number));
+    expect(ctx.pendingVlmCommitRef.current?.uci).toBe('e2e4');
+  });
+
+  it('uses plain-English piece names in local neural setup mismatch hints and aborts in-flight rescue if move was canceled or board changed', async () => {
+    // 1. Pre-game unreset local neural mismatch must never expose raw wP/bR codes
+    const { ctx: setupCtx, frame: setupFrame } = makeHarness(
+      makeSnapshot({ phase: 'IDLE', gameId: null, currentFen: STARTING_FEN })
+    );
+    const setCheckSpy = vi.spyOn(setupCtx, 'setBoardSetupCheck');
+    const unresetObs = makeObs({
+      timestamp: Date.now(),
+      probs: fenToSyntheticProbs('8/8/8/8/8/8/8/4K2k w - - 0 1', 0.02),
+    });
+    await runStartSetupCheckImpl(setupCtx, setupFrame, false, {
+      reason: 'pre_game_start_check',
+      obs: unresetObs,
+    });
+    const mismatchCall = setCheckSpy.mock.calls.find(
+      ([arg]) => typeof arg === 'object' && arg?.status === 'mismatch'
+    );
+    expect(mismatchCall).toBeDefined();
+    const mismatchHint = String((mismatchCall?.[0] as { hint?: string })?.hint ?? '');
+    expect(mismatchHint).toMatch(/black rook|black knight|white pawn|empty square/i);
+    expect(mismatchHint).not.toMatch(/\b[wb][PNBRQK]\b/);
+
+    // 2. In-flight disambiguate rescue aborts cleanly when startPendingSendFromVlm rejects (e.g. just canceled)
+    const preDxc4Fen = 'rnbqk1nr/ppp2ppp/4p3/3p4/1bPP4/2N2N2/PP2PPPP/R1BQKB1R b KQkq - 3 4';
+    const dxc4 = resolveUciMove(preDxc4Fen, 'd5c4')!;
+    const postDxc4Fen = dxc4.fenAfter;
+    const e4Reply = resolveUciMove(postDxc4Fen, 'e2e4')!;
+
+    let currentSnap = makeSnapshot({
+      phase: 'AWAITING_OPPONENT_EXECUTION',
+      currentFen: preDxc4Fen,
+      pendingOpponent: {
+        move: dxc4,
+        receivedAtMs: 1000,
+        lastAnnouncedAtMs: 1000,
+        announceCount: 1,
+      },
+    });
+    const { ctx, sm, frame } = makeHarness(currentSnap);
+    sm.getSnapshot = vi.fn(() => currentSnap);
+    sm.startPendingSendFromVlm = vi.fn(() => ({
+      result: { ok: false, error: 'Move "e4" was just canceled.' },
+      actions: [],
+    }));
+    const setLastResultSpy = vi.spyOn(ctx, 'setAiVisionLastResult');
+    ctx.referenceFrameImageDataRef.current = fakeImage(50, 64, 64);
+    ctx.referenceFrameFenRef.current = preDxc4Fen;
+
+    const diffScores = new Array<number>(64).fill(0.02);
+    diffScores[squareToIndex('d5')] = 0.72;
+    diffScores[squareToIndex('e2')] = 0.85;
+    diffScores[squareToIndex('e4')] = 0.82;
+    const obs = makeObs({
+      timestamp: Date.now(),
+      diffScores,
+      probs: fenToSyntheticProbs(e4Reply.fenAfter, 0.03),
+      perspectiveBleedDir: [0, -1],
+    });
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        currentSnap = makeSnapshot({
+          phase: 'YOUR_TURN',
+          currentFen: postDxc4Fen,
+          pendingOpponent: null,
+        });
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            latencyMs: 180,
+            model: DEFAULT_VLM_MODEL,
+            mode: 'disambiguate',
+            verdict: 'matched_opponent_and_player_move',
+            detectedUci: 'e2e4',
+            boardVisible: true,
+            handPresent: false,
+            orientation: 'white',
+            discrepancies: [],
+            suggestedHint: 'Confirmed dxc4 and wP moved to e4.',
+            confidence: 0.94,
+            issues: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      })
+    );
+
+    await runAiDisambiguateImpl(ctx, frame, obs, { trigger: 'periodic' });
+
+    expect(ctx.pendingVlmCommitRef.current).toBeNull();
+    expect(setLastResultSpy).not.toHaveBeenCalled();
+  });
 });

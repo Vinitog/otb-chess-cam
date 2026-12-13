@@ -7,6 +7,9 @@ import {
   resolveUciMove,
 } from '../../core/legalMoveTracker.ts';
 import {
+  expandPieceCodesInText,
+} from '../../audio/index.ts';
+import {
   buildShadowLogEntry,
   computeBoardFingerprint,
   computeFingerprintDiff,
@@ -14,6 +17,7 @@ import {
   computePerspectiveLeanAxis,
   encodeBoardComparisonForVlm,
   extractDisambiguationChangedSquares,
+  hasUnexplainedExtraBoardChange,
   inferUprightPanelOrientation,
   isConvexQuad,
   requestVisionProxy,
@@ -190,16 +194,24 @@ export async function runAiDisambiguateImpl(
     }
 
     const latestSnap = sm.getSnapshot();
-    if (
-      latestSnap.gameId !== snap.gameId ||
-      latestSnap.currentFen !== snap.currentFen ||
-      (latestSnap.pendingOpponent?.move.uci ?? null) !==
-        (snap.pendingOpponent?.move.uci ?? null) ||
-      latestSnap.phase === 'PENDING_SEND' ||
-      latestSnap.phase === 'TIME_SCRAMBLE' ||
-      latestSnap.phase === 'GAME_OVER' ||
-      latestSnap.phase === 'IDLE'
-    ) {
+    const opponentJustConfirmed = Boolean(
+      snap.pendingOpponent &&
+        latestSnap.gameId === snap.gameId &&
+        !latestSnap.pendingOpponent &&
+        latestSnap.phase === 'YOUR_TURN' &&
+        latestSnap.currentFen === snap.pendingOpponent.move.fenAfter
+    );
+    const stateUnchanged =
+      latestSnap.gameId === snap.gameId &&
+      latestSnap.currentFen === snap.currentFen &&
+      (latestSnap.pendingOpponent?.move.uci ?? null) ===
+        (snap.pendingOpponent?.move.uci ?? null) &&
+      latestSnap.phase !== 'PENDING_SEND' &&
+      latestSnap.phase !== 'TIME_SCRAMBLE' &&
+      latestSnap.phase !== 'GAME_OVER' &&
+      latestSnap.phase !== 'IDLE';
+
+    if (!stateUnchanged && !opponentJustConfirmed) {
       skipEscalationCooldownUpdate = true;
       return;
     }
@@ -207,10 +219,88 @@ export async function runAiDisambiguateImpl(
     const verdict = resp.verdict ?? null;
     let syncKind: VlmSyncMatchKind | null = null;
     let matchedLegalMove: MoveDetail | null = null;
-    let hint = resp.suggestedHint;
+    let hint = resp.suggestedHint ? expandPieceCodesInText(resp.suggestedHint) : null;
     let abortedDueToBoardChange = false;
 
-    if (!resp.boardVisible && trigger === 'manual') {
+    if (opponentJustConfirmed) {
+      // User tapped "I Placed It" while this disambiguate call was in-flight.
+      // Rescue a verified combo reply (e.g. 4...dxc4 + 5.e4) instead of discarding it!
+      if (
+        !resp.handPresent &&
+        verdict === 'matched_opponent_and_player_move' &&
+        resp.detectedUci &&
+        resp.confidence >= 0.85 &&
+        snap.pendingOpponent
+      ) {
+        const resolvedReply = resolveUciMove(latestSnap.currentFen, resp.detectedUci);
+        if (resolvedReply) {
+          const replyCheck = verifyVlmMoveAgainstLocalDiff(
+            resolvedReply,
+            effectiveSquareScores,
+            obs.perspectiveBleedDir,
+            {
+              allowRecaptureOnSquare: snap.pendingOpponent.move.to,
+              probs: obs.probs,
+              knownCompanionMoves: [snap.pendingOpponent.move],
+            }
+          );
+          const hasExtraUnexplained = hasUnexplainedExtraBoardChange(
+            [snap.pendingOpponent.move, resolvedReply],
+            effectiveSquareScores,
+            obs.perspectiveBleedDir,
+            {
+              probs: obs.probs,
+              referenceFenAfter: resolvedReply.fenAfter,
+              vlmConfidence: resp.confidence,
+            }
+          );
+          if (replyCheck.supported && !hasExtraUnexplained) {
+            if (!isLiveBoardStillMatchingAnalyzedFrame(fp)) {
+              abortedDueToBoardChange = true;
+              lastEscalatedFingerprintRef.current = null;
+              lastEscalatedAtRef.current = Date.now() - 6000;
+              uncertainSinceMsRef.current = null;
+              skipEscalationCooldownUpdate = true;
+              hint = 'Board changed while verifying — re-checking...';
+            } else {
+              const { result, actions } = sm.startPendingSendFromVlm(
+                resolvedReply.uci,
+                Date.now()
+              );
+              if (actions.length > 0) executeSyncActions(actions);
+              syncSnapshot();
+              if (result.ok) {
+                syncKind = 'matched_legal_move';
+                matchedLegalMove = resolvedReply;
+                pendingVlmCommitRef.current = {
+                  uci: resolvedReply.uci,
+                  fenAfter: resolvedReply.fenAfter,
+                  frameImg,
+                  fp,
+                };
+                uncertainSinceMsRef.current = null;
+                lastAiSpokenMismatchFpRef.current = null;
+                consecutiveUnchangedRef.current = 0;
+                consecutiveResyncMismatchRef.current = 0;
+                hint = `AI detected ${resolvedReply.san} (${resolvedReply.from} → ${resolvedReply.to}) — sending...`;
+              } else {
+                skipEscalationCooldownUpdate = true;
+                return;
+              }
+            }
+          } else {
+            skipEscalationCooldownUpdate = true;
+            return;
+          }
+        } else {
+          skipEscalationCooldownUpdate = true;
+          return;
+        }
+      } else {
+        skipEscalationCooldownUpdate = true;
+        return;
+      }
+    } else if (!resp.boardVisible && trigger === 'manual') {
       setAiVisionError(resp.issues[0] ?? 'Chessboard not clearly visible in camera frame.');
     } else if (
       (verdict === 'matched_opponent_move' ||
@@ -545,7 +635,7 @@ export async function runAiDisambiguateImpl(
       fallbackUsed: Boolean(resp.fallbackUsed),
       fallbackFromModel: resp.fallbackFromModel ?? null,
       shadowComparison: resp.shadowComparison ?? null,
-      fen: snap.currentFen,
+      fen: opponentJustConfirmed ? latestSnap.currentFen : snap.currentFen,
       gameId: snap.gameId,
     });
   } catch (err) {

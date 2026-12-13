@@ -5,6 +5,7 @@ import type { AudioCue, MismatchDiagnostics, MoveDetail } from '../../types/inde
 import {
   AudioFeedbackManager,
   SoundEffects,
+  expandPieceCodesInText,
   expandSquaresInText,
   formatCueAnnouncement,
   formatMismatchDiagnostics,
@@ -1333,5 +1334,23 @@ describe('AudioFeedbackManager — TTS hygiene, voice ranking, settings & captio
     expect(speechMock.spokenUtterances[2].voice).toBeNull();
 
     manager.dispose();
+  });
+
+  it('expands raw piece codes (wP, bP, wN, etc.) into plain English in mismatch announcements without altering normal words', () => {
+    expect(expandPieceCodesInText('wP on b2 and bN on g8')).toBe(
+      'white pawn on b2 and black knight on g8'
+    );
+    expect(expandPieceCodesInText('web wrap pawn')).toBe('web wrap pawn');
+
+    const spoken = formatCueAnnouncement({
+      type: 'MISMATCH_WARNING',
+      text: 'Board differs on 2 squares: b2 (expected wP, saw Empty), c4 (expected bP, saw wN).',
+      priority: 'high',
+      timestamp: 1000,
+    });
+    expect(spoken).toBe(
+      'Board differs on 2 squares: b 2 (expected white pawn, saw Empty), c 4 (expected black pawn, saw white knight)'
+    );
+    expect(spoken).not.toMatch(/\b[wb][PNBRQK]\b/);
   });
 });
