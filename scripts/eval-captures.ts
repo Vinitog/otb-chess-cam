@@ -1,15 +1,16 @@
 #!/usr/bin/env node
 /**
- * Offline Capture Replay Evaluator (ADR-002 Pillar D)
+ * Offline Capture Replay & Shadow Comparison Evaluator (ADR-002 Pillar D)
  *
- * Evaluates production `computeBoardOuterHaloMetrics` (outer-halo hand deferral) and
- * `localSignals.wouldShadowVeto` (Phase 3 neural shadow veto telemetry) across saved
- * GCS debug captures (`frame.jpg` + `result.json`), printing per-capture diagnostics,
- * a confusion matrix against Cloud Vision's ground-truth verdicts, and a threshold sweep.
+ * Evaluates production `computeBoardOuterHaloMetrics` (outer-halo hand deferral),
+ * `localSignals.wouldShadowVeto` (Phase 3 neural shadow veto telemetry), and
+ * Primary vs. Shadow VLM comparison metrics (`shadow`, `shadowComparison`, `shadowStatus`)
+ * across saved GCS debug captures (`frame.jpg` + `result.json`).
  *
  * Usage:
  *   node --experimental-strip-types scripts/eval-captures.ts --dir <captures-dir>
  *   node --experimental-strip-types scripts/eval-captures.ts --gcs-date 2026-12-22
+ *   node --experimental-strip-types scripts/eval-captures.ts --gcs-days 7
  *
  * Requirements: Python 3 with Pillow (`PIL`) on PATH for JPEG decoding.
  */
@@ -27,26 +28,44 @@ import {
   HALO_SHADOW_RIM_THRESHOLD,
   type BoardOuterHaloMetrics,
   type VlmLocalSignals,
+  type VlmShadowComparison,
+  type VlmShadowResult,
 } from '../src/cv/vlmCalibration.ts';
 import type { BoardCorners, NormalizedPoint } from '../src/types/index.ts';
 import type { ImageDataLike } from '../src/cv/wakeOnMotion.ts';
 
 interface CaptureResultJson {
   savedAt?: string;
+  imageObject?: string;
   requestId?: string;
   mode?: string;
   triggerReason?: string | null;
   gameId?: string | null;
   model?: string;
   latencyMs?: number;
+  boardVisible?: boolean;
   verdict?: string | null;
   detectedUci?: string | null;
   handPresent?: boolean;
   corners?: BoardCorners | null;
+  fenPlacement?: string | null;
+  matchesExpected?: boolean | null;
   pendingOpponentMove?: string | null;
   changedSquaresHint?: string[] | null;
   hasBeforeAfterSplit?: boolean;
+  fallbackUsed?: boolean;
+  fallbackFromModel?: string | null;
+  usage?: {
+    promptTokens?: number;
+    completionTokens?: number;
+    totalTokens?: number;
+    costUsd?: number | null;
+  } | null;
   localSignals?: VlmLocalSignals | null;
+  shadowAttempted?: boolean;
+  shadowStatus?: string | null;
+  shadow?: VlmShadowResult | null;
+  shadowComparison?: VlmShadowComparison | null;
 }
 
 interface DecodedImage {
@@ -55,19 +74,38 @@ interface DecodedImage {
   rgba: Uint8Array;
 }
 
-function parseArgs(argv: string[]): { dir: string | null; gcsDate: string | null; bucket: string; project: string } {
+function parseArgs(argv: string[]): {
+  dir: string | null;
+  gcsDates: string[];
+  gcsDays: number | null;
+  bucket: string;
+  project: string;
+} {
   let dir: string | null = null;
-  let gcsDate: string | null = null;
+  const gcsDates: string[] = [];
+  let gcsDays: number | null = null;
   let bucket = 'otb-chess-cam-vision-debug';
   let project = 'otb-chess-cam';
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--dir' && argv[i + 1]) dir = argv[++i];
-    else if (a === '--gcs-date' && argv[i + 1]) gcsDate = argv[++i];
-    else if (a === '--bucket' && argv[i + 1]) bucket = argv[++i];
+    else if (a === '--gcs-date' && argv[i + 1]) gcsDates.push(argv[++i]);
+    else if (a === '--gcs-days' && argv[i + 1]) {
+      const n = Number(argv[++i]);
+      if (Number.isFinite(n) && n >= 1 && n <= 60) gcsDays = Math.floor(n);
+    } else if (a === '--bucket' && argv[i + 1]) bucket = argv[++i];
     else if (a === '--project' && argv[i + 1]) project = argv[++i];
   }
-  return { dir, gcsDate, bucket, project };
+  return { dir, gcsDates, gcsDays, bucket, project };
+}
+
+function recentIsoDates(days: number): string[] {
+  const out: string[] = [];
+  const now = Date.now();
+  for (let i = 0; i < days; i++) {
+    out.push(new Date(now - i * 86_400_000).toISOString().slice(0, 10));
+  }
+  return out.reverse();
 }
 
 function decodeJpegViaPython(jpegPath: string): DecodedImage {
@@ -189,48 +227,241 @@ function classifyVerdictGroup(verdict: string | null | undefined): 'hand' | 'rea
   return 'other';
 }
 
+function collectCaptureDirs(rootDir: string): string[] {
+  const found: string[] = [];
+  const walk = (dir: string, depth: number) => {
+    if (depth > 3) return;
+    if (fs.existsSync(path.join(dir, 'result.json')) && fs.existsSync(path.join(dir, 'frame.jpg'))) {
+      found.push(dir);
+      return;
+    }
+    for (const item of fs.readdirSync(dir)) {
+      const full = path.join(dir, item);
+      if (fs.statSync(full).isDirectory()) {
+        walk(full, depth + 1);
+      }
+    }
+  };
+  walk(rootDir, 0);
+  return found.sort();
+}
+
+function median(values: number[]): number {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = sorted.length >> 1;
+  return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+function summarizePrimaryOutcome(meta: CaptureResultJson): string {
+  if (meta.mode === 'disambiguate') {
+    return `${meta.verdict ?? 'none'}${meta.detectedUci ? `(${meta.detectedUci})` : ''}`;
+  }
+  if (meta.mode === 'calibrate') {
+    if (meta.handPresent) return 'hand_present';
+    if (meta.boardVisible === false) return 'not_visible';
+    return `${meta.corners ? 'corners=ok' : 'corners=null'}(${meta.orientation ?? '?'})`;
+  }
+  if (meta.handPresent) return 'hand_present';
+  return `match=${String(meta.matchesExpected ?? '?')}${meta.fenPlacement ? '' : ' no_fen'}`;
+}
+
+function summarizeShadowOutcome(meta: CaptureResultJson): string {
+  const s = meta.shadow;
+  if (!s) return String(meta.shadowStatus ?? 'missing');
+  if (s.timedOut) return 'GRACE_TIMEOUT';
+  if (!s.ok) return `ERR:${(s.error || 'failed').slice(0, 36)}`;
+  if (meta.mode === 'disambiguate') {
+    return `${s.verdict ?? 'none'}${s.detectedUci ? `(${s.detectedUci})` : ''}`;
+  }
+  if (meta.mode === 'calibrate') {
+    if (s.handPresent) return 'hand_present';
+    if (!s.boardVisible) return 'not_visible';
+    return `${s.corners ? 'corners=ok' : 'corners=null'}(${s.orientation ?? '?'})`;
+  }
+  if (s.handPresent) return 'hand_present';
+  const diffStr =
+    meta.shadowComparison?.fenDiffSquares !== null && meta.shadowComparison?.fenDiffSquares !== undefined
+      ? ` diffSq=${meta.shadowComparison.fenDiffSquares}`
+      : '';
+  return `match=${String(s.matchesExpected ?? '?')}${diffStr}`;
+}
+
+function printShadowComparisonReport(entries: Array<{ dir: string; meta: CaptureResultJson }>): void {
+  const shadowEntries = entries.filter(
+    (e) =>
+      e.meta.shadowAttempted ||
+      e.meta.shadow !== undefined && e.meta.shadow !== null ||
+      e.meta.shadowStatus === 'promoted_fallback'
+  );
+  if (shadowEntries.length === 0) return;
+
+  const completed = shadowEntries.filter(
+    (e) => e.meta.shadow?.ok && e.meta.shadowComparison && e.meta.shadowStatus !== 'promoted_fallback'
+  );
+  const errors = shadowEntries.filter(
+    (e) => e.meta.shadowStatus === 'error' || (e.meta.shadow && !e.meta.shadow.ok && !e.meta.shadow.timedOut)
+  );
+  const timeouts = shadowEntries.filter(
+    (e) => e.meta.shadowStatus === 'grace_timeout' || e.meta.shadow?.timedOut
+  );
+  const fallbacks = shadowEntries.filter(
+    (e) => e.meta.shadowStatus === 'promoted_fallback' || e.meta.fallbackUsed
+  );
+
+  const primaryModels = new Set(completed.map((e) => e.meta.model || 'unknown'));
+  const shadowModels = new Set(
+    shadowEntries
+      .map((e) => e.meta.shadow?.model || (e.meta.fallbackUsed ? e.meta.model : null))
+      .filter((m): m is string => Boolean(m))
+  );
+
+  const primLats = completed.map((e) => e.meta.latencyMs ?? 0).filter((v) => v > 0);
+  const shadLats = completed.map((e) => e.meta.shadow?.latencyMs ?? 0).filter((v) => v > 0);
+  const avg = (arr: number[]) => (arr.length > 0 ? arr.reduce((s, x) => s + x, 0) / arr.length : 0);
+
+  let primCost = 0;
+  let shadCost = 0;
+  for (const e of completed) {
+    const pc = e.meta.shadowComparison?.primaryCostUsd ?? e.meta.usage?.costUsd ?? 0;
+    const sc = e.meta.shadowComparison?.shadowCostUsd ?? e.meta.shadow?.usage?.costUsd ?? 0;
+    if (Number.isFinite(pc)) primCost += pc;
+    if (Number.isFinite(sc)) shadCost += sc;
+  }
+
+  const exactCompared = completed.filter(
+    (e) => typeof e.meta.shadowComparison?.exactOutcomeMatch === 'boolean'
+  );
+  const exactMatches = exactCompared.filter((e) => e.meta.shadowComparison?.exactOutcomeMatch).length;
+
+  console.log('\n=== Shadow Model Comparison Report (Primary vs Shadow) ===');
+  console.log(`  Primary model(s) : ${Array.from(primaryModels).join(', ') || 'n/a'}`);
+  console.log(`  Shadow model(s)  : ${Array.from(shadowModels).join(', ') || 'n/a'}`);
+  console.log(
+    `  Shadow calls     : ${shadowEntries.length} total | ${completed.length} completed | ${errors.length} error | ${timeouts.length} grace_timeout | ${fallbacks.length} fallback_promoted`
+  );
+  if (completed.length > 0) {
+    console.log(
+      `  Latency (avg/p50): primary ${(avg(primLats) / 1000).toFixed(2)}s / ${(median(primLats) / 1000).toFixed(2)}s | shadow ${(avg(shadLats) / 1000).toFixed(2)}s / ${(median(shadLats) / 1000).toFixed(2)}s`
+    );
+    const pctSaved = primCost > 0 ? ((1 - shadCost / primCost) * 100).toFixed(1) : 'n/a';
+    console.log(
+      `  Cost (completed) : primary $${primCost.toFixed(4)} | shadow $${shadCost.toFixed(4)} (${pctSaved}% cheaper)`
+    );
+    if (exactCompared.length > 0) {
+      console.log(
+        `  Exact agreement  : ${exactMatches} / ${exactCompared.length} (${((exactMatches / exactCompared.length) * 100).toFixed(1)}%)`
+      );
+    }
+
+    // Per-mode breakdown
+    const modes = ['calibrate', 'resync', 'disambiguate', 'calibrate_and_sync'];
+    console.log('\n  By mode:');
+    for (const mode of modes) {
+      const mEntries = completed.filter((e) => e.meta.mode === mode);
+      if (mEntries.length === 0) continue;
+      const mExact = mEntries.filter((e) => e.meta.shadowComparison?.exactOutcomeMatch === true).length;
+      const mPrimAvg = avg(mEntries.map((e) => e.meta.latencyMs ?? 0));
+      const mShadAvg = avg(mEntries.map((e) => e.meta.shadow?.latencyMs ?? 0));
+      const extras: string[] = [];
+      if (mode === 'disambiguate') {
+        const vMatch = mEntries.filter((e) => e.meta.shadowComparison?.verdictMatch === true).length;
+        const uEntries = mEntries.filter((e) => typeof e.meta.shadowComparison?.uciMatch === 'boolean');
+        const uMatch = uEntries.filter((e) => e.meta.shadowComparison?.uciMatch === true).length;
+        extras.push(`verdict=${vMatch}/${mEntries.length}`);
+        if (uEntries.length > 0) extras.push(`uci=${uMatch}/${uEntries.length}`);
+      } else if (mode === 'calibrate') {
+        const deltas = mEntries
+          .map((e) => e.meta.shadowComparison?.meanCornerDelta)
+          .filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+        const nullCorners = mEntries.filter((e) => e.meta.corners && !e.meta.shadow?.corners).length;
+        if (deltas.length > 0) extras.push(`avgCornerDelta=${avg(deltas).toFixed(4)}`);
+        if (nullCorners > 0) extras.push(`shadowNullCorners=${nullCorners}`);
+      } else {
+        const fEntries = mEntries.filter(
+          (e) => typeof e.meta.shadowComparison?.fenExactMatch === 'boolean'
+        );
+        const fMatch = fEntries.filter((e) => e.meta.shadowComparison?.fenExactMatch === true).length;
+        if (fEntries.length > 0) extras.push(`fenExact=${fMatch}/${fEntries.length}`);
+      }
+      console.log(
+        `    ${mode.padEnd(18)} n=${String(mEntries.length).padStart(3)} | exact=${mExact}/${mEntries.length} | lat ${(mPrimAvg / 1000).toFixed(2)}s vs ${(mShadAvg / 1000).toFixed(2)}s${extras.length ? ` | ${extras.join(', ')}` : ''}`
+      );
+    }
+  }
+
+  const disagreements = shadowEntries.filter(
+    (e) =>
+      e.meta.shadowStatus === 'error' ||
+      e.meta.shadowStatus === 'grace_timeout' ||
+      e.meta.shadowStatus === 'promoted_fallback' ||
+      e.meta.shadowComparison?.exactOutcomeMatch === false
+  );
+  if (disagreements.length > 0) {
+    console.log(`\n  Disagreements / Issues (${disagreements.length}):`);
+    for (const e of disagreements) {
+      const ts = (e.meta.savedAt || '').slice(0, 19).replace('T', ' ');
+      console.log(
+        `    [${ts}] ${String(e.meta.mode ?? '').padEnd(12)} req=${e.meta.requestId ?? e.dir} | primary=${summarizePrimaryOutcome(e.meta)} | shadow=${summarizeShadowOutcome(e.meta)} | reason=${e.meta.triggerReason ?? '-'}`
+      );
+    }
+  }
+}
+
 function main() {
   const args = parseArgs(process.argv.slice(2));
   let capturesDir = args.dir;
   let tempDir: string | null = null;
 
-  if (!capturesDir && args.gcsDate) {
-    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), `otb-eval-${args.gcsDate}-`));
-    console.log(`Downloading gs://${args.bucket}/captures/${args.gcsDate}/* into ${tempDir}...`);
-    execFileSync(
-      'gcloud',
-      [
-        'storage',
-        'cp',
-        '--recursive',
-        `gs://${args.bucket}/captures/${args.gcsDate}/*`,
-        tempDir,
-        `--project=${args.project}`,
-        `--billing-project=${args.project}`,
-        '--quiet',
-      ],
-      { stdio: 'inherit' }
-    );
+  const targetDates =
+    args.gcsDates.length > 0
+      ? args.gcsDates
+      : args.gcsDays !== null
+        ? recentIsoDates(args.gcsDays)
+        : [];
+
+  if (!capturesDir && targetDates.length > 0) {
+    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'otb-eval-'));
+    for (const day of targetDates) {
+      const dayOut = path.join(tempDir, day);
+      fs.mkdirSync(dayOut, { recursive: true });
+      console.log(`Downloading gs://${args.bucket}/captures/${day}/* into ${dayOut}...`);
+      try {
+        execFileSync(
+          'gcloud',
+          [
+            'storage',
+            'cp',
+            '--recursive',
+            `gs://${args.bucket}/captures/${day}/*`,
+            dayOut,
+            `--project=${args.project}`,
+            `--billing-project=${args.project}`,
+            '--quiet',
+          ],
+          { stdio: 'pipe' }
+        );
+      } catch {
+        // Day prefix may not exist yet when scanning a multi-day range
+      }
+    }
     capturesDir = tempDir;
   }
 
   if (!capturesDir || !fs.existsSync(capturesDir)) {
-    console.error('Usage: node --experimental-strip-types scripts/eval-captures.ts --dir <captures-dir> | --gcs-date YYYY-MM-DD');
+    console.error(
+      'Usage: node --experimental-strip-types scripts/eval-captures.ts --dir <captures-dir> | --gcs-date YYYY-MM-DD | --gcs-days 7'
+    );
     process.exit(1);
   }
 
-  const subdirs = fs
-    .readdirSync(capturesDir)
-    .filter((d) => fs.statSync(path.join(capturesDir!, d)).isDirectory())
-    .sort();
-
+  const captureDirs = collectCaptureDirs(capturesDir);
   const entries: Array<{ dir: string; meta: CaptureResultJson; framePath: string }> = [];
-  for (const d of subdirs) {
-    const rPath = path.join(capturesDir, d, 'result.json');
-    const fPath = path.join(capturesDir, d, 'frame.jpg');
-    if (!fs.existsSync(rPath) || !fs.existsSync(fPath)) continue;
+  for (const fullDir of captureDirs) {
+    const rPath = path.join(fullDir, 'result.json');
+    const fPath = path.join(fullDir, 'frame.jpg');
     const meta = JSON.parse(fs.readFileSync(rPath, 'utf8')) as CaptureResultJson;
-    entries.push({ dir: d, meta, framePath: fPath });
+    entries.push({ dir: path.basename(fullDir), meta, framePath: fPath });
   }
   entries.sort((a, b) => (a.meta.savedAt || '').localeCompare(b.meta.savedAt || ''));
 
@@ -356,6 +587,9 @@ function main() {
       `  captures with telemetry: ${withShadowTelemetry.length}, wouldShadowVeto=true: ${flagged.length} (unchanged=${flaggedUnchanged}, realMoveFalseVeto=${flaggedReal})`
     );
   }
+
+  // Shadow Model Comparison summary (Primary vs Shadow across all modes)
+  printShadowComparisonReport(entries);
 
   if (tempDir) {
     fs.rmSync(tempDir, { recursive: true, force: true });

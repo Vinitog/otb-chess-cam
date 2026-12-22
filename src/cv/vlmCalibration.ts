@@ -66,7 +66,7 @@ export interface VlmModelOption {
 }
 
 export const DEFAULT_VLM_MODEL: VlmModelId = 'google/gemini-4-neon';
-export const DEFAULT_SHADOW_VLM_MODEL: VlmModelId = 'openai/gpt-6.2-sol';
+export const DEFAULT_SHADOW_VLM_MODEL: VlmModelId = 'google/gemini-helium';
 
 export const VLM_MODEL_OPTIONS: readonly VlmModelOption[] = [
   {
@@ -171,8 +171,15 @@ export interface VlmShadowResult {
   orientation: BoardOrientation | null;
   corners: BoardCorners | null;
   fenPlacement: string | null;
+  matchesExpected?: boolean | null;
+  discrepancies?: VlmDiscrepancy[];
+  suggestedHint?: string | null;
+  verdict?: VlmDisambiguationVerdict | null;
+  detectedUci?: string | null;
   confidence: number;
+  issues?: string[];
   usage: VlmUsageMetrics | null;
+  timedOut?: boolean;
   error?: string;
 }
 
@@ -183,6 +190,12 @@ export interface VlmShadowComparison {
   meanCornerDelta: number | null;
   fenExactMatch: boolean | null;
   fenDiffSquares: number | null;
+  verdictMatch?: boolean | null;
+  uciMatch?: boolean | null;
+  matchesExpectedMatch?: boolean | null;
+  handPresentMatch?: boolean | null;
+  boardVisibleMatch?: boolean | null;
+  exactOutcomeMatch?: boolean | null;
   primaryCostUsd: number | null;
   shadowCostUsd: number | null;
 }
@@ -202,6 +215,13 @@ export interface ShadowComparisonLogEntry {
   meanCornerDelta: number | null;
   fenExactMatch: boolean | null;
   fenDiffSquares: number | null;
+  primaryVerdict?: VlmDisambiguationVerdict | null;
+  shadowVerdict?: VlmDisambiguationVerdict | null;
+  primaryUci?: string | null;
+  shadowUci?: string | null;
+  verdictMatch?: boolean | null;
+  uciMatch?: boolean | null;
+  exactOutcomeMatch?: boolean | null;
   primaryCostUsd: number | null;
   shadowCostUsd: number | null;
   primaryTokens: number | null;
@@ -221,6 +241,10 @@ export interface ShadowComparisonSummary {
   fenComparisons: number;
   fenExactMatchRate: number | null;
   avgFenDiffSquares: number | null;
+  verdictComparisons: number;
+  verdictAgreementRate: number | null;
+  exactOutcomeComparisons: number;
+  exactOutcomeAgreementRate: number | null;
   totalPrimaryCostUsd: number;
   totalShadowCostUsd: number;
 }
@@ -230,6 +254,8 @@ export interface VlmProxyHealth {
   available: boolean;
   configured: boolean;
   defaultModel?: string;
+  defaultShadowModel?: string;
+  activeShadowModel?: string | null;
   allowedModels?: string[];
   error?: string;
 }
@@ -4118,6 +4144,13 @@ export function buildShadowLogEntry(
     meanCornerDelta: c.meanCornerDelta,
     fenExactMatch: c.fenExactMatch,
     fenDiffSquares: c.fenDiffSquares,
+    primaryVerdict: resp.verdict ?? null,
+    shadowVerdict: s.verdict ?? null,
+    primaryUci: resp.detectedUci ?? null,
+    shadowUci: s.detectedUci ?? null,
+    verdictMatch: c.verdictMatch ?? null,
+    uciMatch: c.uciMatch ?? null,
+    exactOutcomeMatch: c.exactOutcomeMatch ?? null,
     primaryCostUsd: estimateUsageCostUsd(resp.model, resp.usage) ?? c.primaryCostUsd,
     shadowCostUsd: estimateUsageCostUsd(s.model, s.usage) ?? c.shadowCostUsd,
     primaryTokens: resp.usage?.totalTokens ?? null,
@@ -4142,6 +4175,10 @@ export function summarizeShadowComparisons(
       fenComparisons: 0,
       fenExactMatchRate: null,
       avgFenDiffSquares: null,
+      verdictComparisons: 0,
+      verdictAgreementRate: null,
+      exactOutcomeComparisons: 0,
+      exactOutcomeAgreementRate: null,
       totalPrimaryCostUsd: 0,
       totalShadowCostUsd: 0,
     };
@@ -4157,6 +4194,10 @@ export function summarizeShadowComparisons(
   let fenTotal = 0;
   let fenExact = 0;
   let fenDiffSum = 0;
+  let verdictTotal = 0;
+  let verdictMatches = 0;
+  let exactTotal = 0;
+  let exactMatches = 0;
   let totalPrimaryCostUsd = 0;
   let totalShadowCostUsd = 0;
 
@@ -4179,6 +4220,14 @@ export function summarizeShadowComparisons(
         fenDiffSum += e.fenDiffSquares;
       }
     }
+    if (e.verdictMatch !== null && e.verdictMatch !== undefined) {
+      verdictTotal++;
+      if (e.verdictMatch) verdictMatches++;
+    }
+    if (e.exactOutcomeMatch !== null && e.exactOutcomeMatch !== undefined) {
+      exactTotal++;
+      if (e.exactOutcomeMatch) exactMatches++;
+    }
     if (e.primaryCostUsd !== null && Number.isFinite(e.primaryCostUsd)) {
       totalPrimaryCostUsd += e.primaryCostUsd;
     }
@@ -4199,6 +4248,10 @@ export function summarizeShadowComparisons(
     fenComparisons: fenTotal,
     fenExactMatchRate: fenTotal > 0 ? fenExact / fenTotal : null,
     avgFenDiffSquares: fenTotal > 0 ? fenDiffSum / fenTotal : null,
+    verdictComparisons: verdictTotal,
+    verdictAgreementRate: verdictTotal > 0 ? verdictMatches / verdictTotal : null,
+    exactOutcomeComparisons: exactTotal,
+    exactOutcomeAgreementRate: exactTotal > 0 ? exactMatches / exactTotal : null,
     totalPrimaryCostUsd,
     totalShadowCostUsd,
   };
@@ -4276,6 +4329,8 @@ export async function checkVisionProxyHealth(
       ok?: boolean;
       configured?: boolean;
       defaultModel?: string;
+      defaultShadowModel?: string;
+      activeShadowModel?: string | null;
       allowedModels?: string[];
       error?: string;
     };
@@ -4303,6 +4358,8 @@ export async function checkVisionProxyHealth(
       available: true,
       configured: Boolean(data.configured),
       defaultModel: data.defaultModel,
+      defaultShadowModel: data.defaultShadowModel,
+      activeShadowModel: data.activeShadowModel ?? null,
       allowedModels: data.allowedModels,
       error: data.configured
         ? undefined

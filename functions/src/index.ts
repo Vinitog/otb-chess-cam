@@ -32,6 +32,7 @@ import {
   extractAllowedUcis,
   normalizeModelResponse,
   parseStrictFiniteNumber,
+  resolveConfiguredShadowModel,
   SlidingWindowRateLimiter,
   validateVisionRequest,
   type NormalizedVisionResult,
@@ -508,6 +509,7 @@ interface ShadowRunOutcome {
   shadow: VisionShadowResult;
   fullResult: NormalizedVisionResult | null;
   finishReason: string | null;
+  nativeFinishReason: string | null;
   rawContent: string | null;
 }
 
@@ -595,7 +597,14 @@ export function createVisionProxyHandler(deps: VisionProxyHandlerDeps = {}) {
 
     const reqPath = (req.path || '/').replace(/\/+$/, '');
     const apiKey = getApiKey();
-    const defaultModel = (process.env.OPENROUTER_MODEL || DEFAULT_OPENROUTER_MODEL).trim();
+    const rawDefaultModel = (process.env.OPENROUTER_MODEL || DEFAULT_OPENROUTER_MODEL).trim();
+    const effectiveDefaultModel = ALLOWED_OPENROUTER_MODELS.has(rawDefaultModel)
+      ? rawDefaultModel
+      : DEFAULT_OPENROUTER_MODEL;
+    const activeShadowModel = resolveConfiguredShadowModel(
+      process.env.OPENROUTER_SHADOW_MODEL,
+      effectiveDefaultModel
+    );
 
     if (
       req.method === 'GET' &&
@@ -604,10 +613,9 @@ export function createVisionProxyHandler(deps: VisionProxyHandlerDeps = {}) {
       res.status(200).json({
         ok: true,
         configured: Boolean(apiKey),
-        defaultModel: ALLOWED_OPENROUTER_MODELS.has(defaultModel)
-          ? defaultModel
-          : DEFAULT_OPENROUTER_MODEL,
+        defaultModel: effectiveDefaultModel,
         defaultShadowModel: DEFAULT_SHADOW_MODEL,
+        activeShadowModel: activeShadowModel ?? null,
         allowedModels: Array.from(ALLOWED_OPENROUTER_MODELS),
         modes: ['calibrate', 'resync', 'calibrate_and_sync', 'disambiguate'],
       });
@@ -720,7 +728,10 @@ export function createVisionProxyHandler(deps: VisionProxyHandlerDeps = {}) {
     const allowModelOverride =
       hasValidDebugToken || process.env.VISION_ALLOW_CLIENT_MODEL_OVERRIDE === 'true';
 
-    const validated = validateVisionRequest(explicitBody, defaultModel, { allowModelOverride });
+    const validated = validateVisionRequest(explicitBody, effectiveDefaultModel, {
+      allowModelOverride,
+      defaultShadowModel: activeShadowModel,
+    });
     if (!validated.ok) {
       res.status(validated.status).json({ ok: false, error: validated.error });
       return;
@@ -751,11 +762,12 @@ export function createVisionProxyHandler(deps: VisionProxyHandlerDeps = {}) {
     const remainingMs = () => Math.max(0, deadlineMs - Date.now());
 
     let shadowSucceeded = false;
+    let shadowStartMs = 0;
     let shadowAbortController: AbortController | null = null;
     let shadowPromise: Promise<ShadowRunOutcome> | null = null;
     if (payload.shadowModel) {
       const shadowModel = payload.shadowModel;
-      const shadowStart = Date.now();
+      shadowStartMs = Date.now();
       shadowAbortController = new AbortController();
       shadowPromise = callOpenRouterOnce({
         requestId,
@@ -780,6 +792,7 @@ export function createVisionProxyHandler(deps: VisionProxyHandlerDeps = {}) {
           return {
             fullResult: out.result,
             finishReason: out.finishReason,
+            nativeFinishReason: out.nativeFinishReason,
             rawContent: out.rawContent,
             shadow: {
               ok: true,
@@ -790,7 +803,13 @@ export function createVisionProxyHandler(deps: VisionProxyHandlerDeps = {}) {
               orientation: out.result.orientation,
               corners: out.result.corners,
               fenPlacement: out.result.fenPlacement,
+              matchesExpected: out.result.matchesExpected,
+              discrepancies: out.result.discrepancies,
+              suggestedHint: out.result.suggestedHint,
+              verdict: out.result.verdict ?? null,
+              detectedUci: out.result.detectedUci ?? null,
               confidence: out.result.confidence,
+              issues: out.result.issues,
               usage: out.result.usage ?? null,
             },
           };
@@ -798,17 +817,24 @@ export function createVisionProxyHandler(deps: VisionProxyHandlerDeps = {}) {
         .catch((err): ShadowRunOutcome => ({
           fullResult: null,
           finishReason: err instanceof UpstreamHttpError ? err.finishReason : null,
+          nativeFinishReason: err instanceof UpstreamHttpError ? err.nativeFinishReason : null,
           rawContent: err instanceof UpstreamHttpError ? err.rawContentPreview : null,
           shadow: {
             ok: false,
             model: shadowModel,
-            latencyMs: Date.now() - shadowStart,
+            latencyMs: Date.now() - shadowStartMs,
             boardVisible: false,
             handPresent: false,
             orientation: null,
             corners: null,
             fenPlacement: null,
+            matchesExpected: null,
+            discrepancies: [],
+            suggestedHint: null,
+            verdict: null,
+            detectedUci: null,
             confidence: 0,
+            issues: [],
             usage: err instanceof UpstreamHttpError ? err.usage : null,
             error: err instanceof Error ? err.message : 'Shadow model failed.',
           },
@@ -877,6 +903,47 @@ export function createVisionProxyHandler(deps: VisionProxyHandlerDeps = {}) {
         primary.shadowComparison = comparison;
       }
 
+      const shadowStatus = !payload.shadowModel
+        ? 'disabled'
+        : !shadowOutcome
+          ? 'grace_timeout'
+          : shadowOutcome.shadow.ok
+            ? 'completed'
+            : 'error';
+
+      const shadowLogPayload = shadowOutcome
+        ? {
+            ...shadowOutcome.shadow,
+            finishReason: shadowOutcome.finishReason,
+            nativeFinishReason: shadowOutcome.nativeFinishReason,
+            rawContent: shadowOutcome.rawContent?.slice(0, 1200) ?? null,
+          }
+        : payload.shadowModel
+          ? {
+              ok: false,
+              timedOut: true,
+              model: payload.shadowModel,
+              latencyMs: Math.max(0, Date.now() - shadowStartMs),
+              boardVisible: false,
+              handPresent: false,
+              orientation: null,
+              corners: null,
+              fenPlacement: null,
+              matchesExpected: null,
+              discrepancies: [],
+              suggestedHint: null,
+              verdict: null,
+              detectedUci: null,
+              confidence: 0,
+              issues: [],
+              usage: null,
+              finishReason: null,
+              nativeFinishReason: null,
+              rawContent: null,
+              error: 'Shadow exceeded grace window and was aborted.',
+            }
+          : null;
+
       const logRecord = {
         requestId,
         mode: payload.mode,
@@ -891,6 +958,8 @@ export function createVisionProxyHandler(deps: VisionProxyHandlerDeps = {}) {
         finishReason,
         nativeFinishReason,
         fallbackUsed: false,
+        shadowAttempted: Boolean(payload.shadowModel),
+        shadowStatus,
         ...requestLogMeta,
         boardVisible: primary.boardVisible,
         handPresent: primary.handPresent,
@@ -906,13 +975,7 @@ export function createVisionProxyHandler(deps: VisionProxyHandlerDeps = {}) {
         issues: primary.issues,
         usage: primary.usage ?? null,
         rawContent: rawContent.slice(0, 1200),
-        shadow: shadowOutcome
-          ? {
-              ...shadowOutcome.shadow,
-              finishReason: shadowOutcome.finishReason,
-              rawContent: shadowOutcome.rawContent?.slice(0, 800) ?? null,
-            }
-          : null,
+        shadow: shadowLogPayload,
         shadowComparison: primary.shadowComparison ?? null,
       };
 
@@ -948,6 +1011,14 @@ export function createVisionProxyHandler(deps: VisionProxyHandlerDeps = {}) {
         ? err.publicMessage
         : 'Vision service encountered an unexpected error.';
 
+    const errorShadowStatus = !payload.shadowModel
+      ? 'disabled'
+      : !shadowOutcome
+        ? 'grace_timeout'
+        : shadowOutcome.fullResult
+          ? 'promoted_fallback'
+          : 'error';
+
     const primaryErrorDiagnostics = {
       requestId,
       mode: payload.mode,
@@ -957,6 +1028,8 @@ export function createVisionProxyHandler(deps: VisionProxyHandlerDeps = {}) {
       reasoningEffort,
       status,
       error: internalMsg,
+      shadowAttempted: Boolean(payload.shadowModel),
+      shadowStatus: errorShadowStatus,
       ...requestLogMeta,
       finishReason: err instanceof UpstreamHttpError ? err.finishReason : null,
       nativeFinishReason: err instanceof UpstreamHttpError ? err.nativeFinishReason : null,
@@ -968,7 +1041,8 @@ export function createVisionProxyHandler(deps: VisionProxyHandlerDeps = {}) {
         ? {
             ...shadowOutcome.shadow,
             finishReason: shadowOutcome.finishReason,
-            rawContent: shadowOutcome.rawContent?.slice(0, 800) ?? null,
+            nativeFinishReason: shadowOutcome.nativeFinishReason,
+            rawContent: shadowOutcome.rawContent?.slice(0, 1200) ?? null,
           }
         : null,
     };
@@ -990,8 +1064,11 @@ export function createVisionProxyHandler(deps: VisionProxyHandlerDeps = {}) {
         latencyMs: promoted.latencyMs,
         reasoningEffort,
         finishReason: shadowOutcome.finishReason,
+        nativeFinishReason: shadowOutcome.nativeFinishReason,
         fallbackUsed: true,
         fallbackFromModel: payload.model,
+        shadowAttempted: true,
+        shadowStatus: 'promoted_fallback',
         ...requestLogMeta,
         boardVisible: promoted.boardVisible,
         handPresent: promoted.handPresent,

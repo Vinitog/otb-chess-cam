@@ -315,26 +315,81 @@ describe('VLM Calibration & Sync Client', () => {
         usage: { promptTokens: 1000, completionTokens: 300, totalTokens: 1300, costUsd: 0.0038 },
       },
       shadowComparison: {
-        shadowModel: 'google/gemini-4-hydrogen',
+        shadowModel: 'google/gemini-helium',
         latencyDeltaMs: -500,
         orientationMatch: true,
         meanCornerDelta: 0.0025,
         fenExactMatch: true,
         fenDiffSquares: 0,
+        exactOutcomeMatch: true,
         primaryCostUsd: 0.0075,
         shadowCostUsd: 0.0038,
       },
     });
 
+    const entry2 = buildShadowLogEntry({
+      ok: true,
+      mode: 'disambiguate',
+      model: 'google/gemini-4-neon',
+      boardVisible: true,
+      handPresent: false,
+      orientation: 'white',
+      corners: null,
+      fenPlacement: null,
+      matchesExpected: null,
+      discrepancies: [],
+      suggestedHint: null,
+      verdict: 'matched_opponent_move',
+      detectedUci: 'b8c6',
+      confidence: 0.96,
+      issues: [],
+      latencyMs: 6200,
+      usage: { promptTokens: 1500, completionTokens: 200, totalTokens: 1700, costUsd: 0.0075 },
+      shadow: {
+        ok: true,
+        model: 'google/gemini-helium',
+        latencyMs: 3100,
+        boardVisible: true,
+        handPresent: false,
+        orientation: 'white',
+        corners: null,
+        fenPlacement: null,
+        verdict: 'matched_opponent_move',
+        detectedUci: 'b8c6',
+        confidence: 0.94,
+        usage: { promptTokens: 1500, completionTokens: 180, totalTokens: 1680, costUsd: 0.0036 },
+      },
+      shadowComparison: {
+        shadowModel: 'google/gemini-helium',
+        latencyDeltaMs: -3100,
+        orientationMatch: true,
+        meanCornerDelta: null,
+        fenExactMatch: null,
+        fenDiffSquares: null,
+        verdictMatch: true,
+        uciMatch: true,
+        exactOutcomeMatch: true,
+        primaryCostUsd: 0.0075,
+        shadowCostUsd: 0.0036,
+      },
+    });
+
     expect(entry1).not.toBeNull();
-    const summary = summarizeShadowComparisons([entry1!]);
-    expect(summary.totalRuns).toBe(1);
-    expect(summary.avgPrimaryLatencyMs).toBe(1400);
-    expect(summary.avgShadowLatencyMs).toBe(900);
+    expect(entry2).not.toBeNull();
+    expect(entry2!.primaryVerdict).toBe('matched_opponent_move');
+    expect(entry2!.shadowUci).toBe('b8c6');
+    const summary = summarizeShadowComparisons([entry1!, entry2!]);
+    expect(summary.totalRuns).toBe(2);
+    expect(summary.avgPrimaryLatencyMs).toBe(3800);
+    expect(summary.avgShadowLatencyMs).toBe(2000);
     expect(summary.orientationAgreementRate).toBe(1);
     expect(summary.fenExactMatchRate).toBe(1);
-    expect(summary.totalPrimaryCostUsd).toBeCloseTo(0.0075, 6);
-    expect(summary.totalShadowCostUsd).toBeCloseTo(0.0038, 6);
+    expect(summary.verdictComparisons).toBe(1);
+    expect(summary.verdictAgreementRate).toBe(1);
+    expect(summary.exactOutcomeComparisons).toBe(2);
+    expect(summary.exactOutcomeAgreementRate).toBe(1);
+    expect(summary.totalPrimaryCostUsd).toBeCloseTo(0.015, 4);
+    expect(summary.totalShadowCostUsd).toBeCloseTo(0.0074, 4);
   });
 
   it('computes tight padded board crop rects, top changed squares, and auto-escalation gating', () => {

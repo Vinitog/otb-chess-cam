@@ -5,6 +5,7 @@ import {
   STARTING_FEN,
 } from '../../core/legalMoveTracker.ts';
 import {
+  buildShadowLogEntry,
   buildVlmLocalSignals,
   computeBoardFingerprint,
   computeFingerprintDiff,
@@ -22,6 +23,10 @@ import {
 import {
   DEFAULT_BOARD_SETUP_CHECK,
 } from './types.ts';
+import {
+  AI_SHADOW_LOG_STORAGE_KEY,
+  MAX_SHADOW_LOG_ENTRIES,
+} from './persistence.ts';
 
 import type { ControllerCtx } from './context.ts';
 
@@ -68,6 +73,7 @@ export async function runStartSetupCheckImpl(
     setAiVisionCallCount,
     setBoardSetupCheck,
     setPendingStartGameConfig,
+    setShadowComparisonLog,
     recordVisionInvocation,
   } = ctx;
   const { executeSyncActions, syncSnapshot, isLiveBoardStillMatchingAnalyzedFrame } = ctx.ports;
@@ -299,6 +305,18 @@ export async function runStartSetupCheckImpl(
 
     setAiVisionCallCount((c) => c + 1);
     const cloudLatencyMs = resp.latencyMs || Date.now() - cloudStartMs;
+    const shadowEntry = buildShadowLogEntry(resp);
+    if (shadowEntry) {
+      setShadowComparisonLog((prev) => {
+        const next = [...prev, shadowEntry].slice(-MAX_SHADOW_LOG_ENTRIES);
+        try {
+          window.localStorage?.setItem(AI_SHADOW_LOG_STORAGE_KEY, JSON.stringify(next));
+        } catch {
+          // Ignore storage quota errors
+        }
+        return next;
+      });
+    }
 
     const latestSnap = sm.getSnapshot();
     if (isPreGame) {

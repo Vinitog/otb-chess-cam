@@ -11,10 +11,13 @@ const {
 const {
   ALLOWED_OPENROUTER_MODELS,
   applySquareChangesToFen,
+  computeShadowComparison,
   DEFAULT_OPENROUTER_MODEL,
+  DEFAULT_SHADOW_MODEL,
   extractAllowedUcis,
   normalizeModelCorners,
   normalizeModelResponse,
+  resolveConfiguredShadowModel,
   sanitizeLocalSignals,
   SlidingWindowRateLimiter,
   validateVisionRequest,
@@ -1405,3 +1408,269 @@ test('visionProxy saves localSignals to debug metadata and never injects localSi
     else process.env.FUNCTIONS_EMULATOR = prevEmu;
   }
 });
+
+test('resolveConfiguredShadowModel parses allowlisted models, default aliases, off/none, and deduplicates primary', () => {
+  assert.equal(DEFAULT_SHADOW_MODEL, 'google/gemini-helium');
+  assert.equal(
+    resolveConfiguredShadowModel('google/gemini-helium', 'google/gemini-4-neon'),
+    'google/gemini-helium'
+  );
+  assert.equal(
+    resolveConfiguredShadowModel('default', 'google/gemini-4-neon'),
+    'google/gemini-helium'
+  );
+  assert.equal(
+    resolveConfiguredShadowModel('google/gemini-4-neon', 'google/gemini-4-neon'),
+    undefined
+  );
+  assert.equal(resolveConfiguredShadowModel('off', 'google/gemini-4-neon'), undefined);
+  assert.equal(resolveConfiguredShadowModel('none', 'google/gemini-4-neon'), undefined);
+  assert.equal(resolveConfiguredShadowModel('evil/model', 'google/gemini-4-neon'), undefined);
+  assert.equal(resolveConfiguredShadowModel(undefined, 'google/gemini-4-neon'), undefined);
+});
+
+test('visionProxy runs server-configured OPENROUTER_SHADOW_MODEL for normal callers and logs full disambiguate comparison', async () => {
+  const prevEmu = process.env.FUNCTIONS_EMULATOR;
+  const prevOverride = process.env.VISION_ALLOW_CLIENT_MODEL_OVERRIDE;
+  const prevShadow = process.env.OPENROUTER_SHADOW_MODEL;
+  delete process.env.FUNCTIONS_EMULATOR;
+  delete process.env.VISION_ALLOW_CLIENT_MODEL_OVERRIDE;
+  process.env.OPENROUTER_SHADOW_MODEL = 'google/gemini-helium';
+
+  try {
+    const requestedModels = [];
+    const savedCaptures = [];
+    const handler = createVisionProxyHandler({
+      rateLimiterImpl: new SlidingWindowRateLimiter(100, 500),
+      getOpenRouterApiKey: () => 'sk-test',
+      verifyAppCheckToken: async () => true,
+      saveDebugCaptureImpl: async (entry) => {
+        savedCaptures.push(entry);
+        return 'gs://otb-chess-cam-vision-debug/captures/2026-12-22/shadow-test/';
+      },
+      fetchImpl: async (_url, init) => {
+        const parsed = JSON.parse(init.body);
+        requestedModels.push(parsed.model);
+        if (parsed.model === 'google/gemini-helium') {
+          return openRouterJsonResponse({
+            verdict: 'unchanged',
+            uci: null,
+            boardVisible: true,
+            handPresent: false,
+            orientation: 'white',
+            confidence: 0.84,
+            issues: ['dark piece low contrast'],
+          });
+        }
+        return openRouterJsonResponse({
+          verdict: 'matched_opponent_move',
+          uci: 'f8d6',
+          boardVisible: true,
+          handPresent: false,
+          orientation: 'white',
+          confidence: 0.96,
+          issues: [],
+        });
+      },
+    });
+
+    // Health endpoint exposes activeShadowModel
+    const health = await invokeHandler(handler, {
+      method: 'GET',
+      path: '/api/vision/health',
+    });
+    assert.equal(health.statusCode, 200);
+    assert.equal(health.body.defaultModel, 'google/gemini-4-neon');
+    assert.equal(health.body.defaultShadowModel, 'google/gemini-helium');
+    assert.equal(health.body.activeShadowModel, 'google/gemini-helium');
+
+    // Normal App Check caller: client overrides ignored, server runs Neon + Helium shadow
+    const res = await invokeHandler(handler, {
+      headers: {
+        origin: 'https://otb-chess-cam.web.app',
+        'x-firebase-appcheck': 'ok',
+      },
+      body: {
+        mode: 'disambiguate',
+        imageBase64: VALID_JPEG_DATA_URL,
+        model: 'openai/gpt-6.2-sol',
+        shadowModel: 'qwen/qwen4-max',
+        pendingOpponentMove: 'f8d6 (Bd6)',
+        legalMoves: ['f8d6 (Bd6)', 'e7e5 (e5)'],
+      },
+    });
+
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(requestedModels.sort(), ['google/gemini-4-neon', 'google/gemini-helium']);
+    assert.equal(res.body.model, 'google/gemini-4-neon');
+    assert.equal(res.body.verdict, 'matched_opponent_move');
+    assert.equal(res.body.detectedUci, 'f8d6');
+    assert.equal(res.body.shadow.model, 'google/gemini-helium');
+    assert.equal(res.body.shadow.verdict, 'unchanged');
+    assert.equal(res.body.shadow.detectedUci, null);
+    assert.equal(res.body.shadowComparison.verdictMatch, false);
+    assert.equal(res.body.shadowComparison.uciMatch, false);
+    assert.equal(res.body.shadowComparison.handPresentMatch, true);
+    assert.equal(res.body.shadowComparison.boardVisibleMatch, true);
+    assert.equal(res.body.shadowComparison.exactOutcomeMatch, false);
+
+    // GCS capture metadata includes full shadow & comparison diagnostics
+    assert.equal(savedCaptures.length, 1);
+    const meta = savedCaptures[0].metadata;
+    assert.equal(meta.shadowAttempted, true);
+    assert.equal(meta.shadowStatus, 'completed');
+    assert.equal(meta.shadow.verdict, 'unchanged');
+    assert.equal(meta.shadow.detectedUci, null);
+    assert.deepEqual(meta.shadow.issues, ['dark piece low contrast']);
+    assert.equal(meta.shadowComparison.verdictMatch, false);
+    assert.equal(meta.shadowComparison.exactOutcomeMatch, false);
+  } finally {
+    if (prevEmu === undefined) delete process.env.FUNCTIONS_EMULATOR;
+    else process.env.FUNCTIONS_EMULATOR = prevEmu;
+    if (prevOverride === undefined) delete process.env.VISION_ALLOW_CLIENT_MODEL_OVERRIDE;
+    else process.env.VISION_ALLOW_CLIENT_MODEL_OVERRIDE = prevOverride;
+    if (prevShadow === undefined) delete process.env.OPENROUTER_SHADOW_MODEL;
+    else process.env.OPENROUTER_SHADOW_MODEL = prevShadow;
+  }
+});
+
+test('computeShadowComparison computes exactOutcomeMatch for disambiguate, resync, and calibrate modes', () => {
+  const disambigAgree = computeShadowComparison(
+    {
+      ok: true,
+      mode: 'disambiguate',
+      model: 'google/gemini-4-neon',
+      boardVisible: true,
+      handPresent: false,
+      orientation: 'white',
+      corners: null,
+      fenPlacement: null,
+      matchesExpected: null,
+      discrepancies: [],
+      suggestedHint: null,
+      verdict: 'matched_opponent_move',
+      detectedUci: 'b8c6',
+      confidence: 0.96,
+      issues: [],
+      latencyMs: 6000,
+    },
+    {
+      ok: true,
+      model: 'google/gemini-helium',
+      latencyMs: 3100,
+      boardVisible: true,
+      handPresent: false,
+      orientation: 'white',
+      corners: null,
+      fenPlacement: null,
+      verdict: 'matched_opponent_move',
+      detectedUci: 'b8c6',
+      confidence: 0.94,
+      usage: null,
+    }
+  );
+  assert.equal(disambigAgree.verdictMatch, true);
+  assert.equal(disambigAgree.uciMatch, true);
+  assert.equal(disambigAgree.exactOutcomeMatch, true);
+  assert.equal(disambigAgree.latencyDeltaMs, -2900);
+
+  const calNullCorners = computeShadowComparison(
+    {
+      ok: true,
+      mode: 'calibrate',
+      model: 'google/gemini-4-neon',
+      boardVisible: true,
+      handPresent: false,
+      orientation: 'white',
+      corners: [
+        [0.1, 0.1],
+        [0.9, 0.1],
+        [0.9, 0.9],
+        [0.1, 0.9],
+      ],
+      fenPlacement: null,
+      matchesExpected: null,
+      discrepancies: [],
+      suggestedHint: null,
+      confidence: 0.95,
+      issues: [],
+      latencyMs: 12000,
+    },
+    {
+      ok: true,
+      model: 'google/gemini-helium',
+      latencyMs: 3900,
+      boardVisible: true,
+      handPresent: false,
+      orientation: 'white',
+      corners: null,
+      fenPlacement: null,
+      confidence: 0.85,
+      usage: null,
+    }
+  );
+  assert.equal(calNullCorners.exactOutcomeMatch, false);
+  assert.equal(calNullCorners.meanCornerDelta, null);
+});
+
+test('visionProxy logs shadow grace_timeout to debug metadata while keeping primary response unblocked', async () => {
+  const prevEmu = process.env.FUNCTIONS_EMULATOR;
+  const prevShadow = process.env.OPENROUTER_SHADOW_MODEL;
+  process.env.FUNCTIONS_EMULATOR = 'true';
+  process.env.OPENROUTER_SHADOW_MODEL = 'google/gemini-helium';
+
+  try {
+    const savedCaptures = [];
+    const handler = createVisionProxyHandler({
+      rateLimiterImpl: new SlidingWindowRateLimiter(100, 500),
+      getOpenRouterApiKey: () => 'sk-test',
+      saveDebugCaptureImpl: async (entry) => {
+        savedCaptures.push(entry);
+        return 'gs://otb-chess-cam-vision-debug/captures/2026-12-22/grace-timeout/';
+      },
+      shadowGraceMs: 35,
+      fetchImpl: async (_url, init) => {
+        const parsed = JSON.parse(init.body);
+        if (parsed.model === 'google/gemini-helium') {
+          await new Promise((resolve, reject) => {
+            const t = setTimeout(resolve, 400);
+            init.signal?.addEventListener(
+              'abort',
+              () => {
+                clearTimeout(t);
+                const err = new Error('aborted');
+                err.name = 'AbortError';
+                reject(err);
+              },
+              { once: true }
+            );
+          });
+        }
+        return openRouterJsonResponse({
+          boardVisible: true,
+          handPresent: false,
+          orientation: 'white',
+          confidence: 0.92,
+          issues: [],
+        });
+      },
+    });
+
+    const res = await invokeHandler(handler, {
+      body: { mode: 'calibrate', imageBase64: VALID_JPEG_DATA_URL },
+    });
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.body.shadow, undefined);
+    assert.equal(savedCaptures.length, 1);
+    assert.equal(savedCaptures[0].metadata.shadowAttempted, true);
+    assert.equal(savedCaptures[0].metadata.shadowStatus, 'grace_timeout');
+    assert.equal(savedCaptures[0].metadata.shadow.timedOut, true);
+    assert.equal(savedCaptures[0].metadata.shadow.model, 'google/gemini-helium');
+  } finally {
+    if (prevEmu === undefined) delete process.env.FUNCTIONS_EMULATOR;
+    else process.env.FUNCTIONS_EMULATOR = prevEmu;
+    if (prevShadow === undefined) delete process.env.OPENROUTER_SHADOW_MODEL;
+    else process.env.OPENROUTER_SHADOW_MODEL = prevShadow;
+  }
+});
+

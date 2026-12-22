@@ -4,7 +4,7 @@ export type NormalizedPoint = [number, number];
 export type BoardCorners = [NormalizedPoint, NormalizedPoint, NormalizedPoint, NormalizedPoint];
 
 export const DEFAULT_OPENROUTER_MODEL = 'google/gemini-4-neon';
-export const DEFAULT_SHADOW_MODEL = 'openai/gpt-6.2-sol';
+export const DEFAULT_SHADOW_MODEL = 'google/gemini-helium';
 
 export const ALLOWED_OPENROUTER_MODELS = new Set<string>([
   'google/gemini-helium',
@@ -95,8 +95,15 @@ export interface VisionShadowResult {
   orientation: 'white' | 'black' | null;
   corners: BoardCorners | null;
   fenPlacement: string | null;
+  matchesExpected?: boolean | null;
+  discrepancies?: VisionDiscrepancy[];
+  suggestedHint?: string | null;
+  verdict?: DisambiguationVerdict | null;
+  detectedUci?: string | null;
   confidence: number;
+  issues?: string[];
   usage: VisionUsageMetrics | null;
+  timedOut?: boolean;
   error?: string;
 }
 
@@ -107,6 +114,12 @@ export interface VisionShadowComparison {
   meanCornerDelta: number | null;
   fenExactMatch: boolean | null;
   fenDiffSquares: number | null;
+  verdictMatch: boolean | null;
+  uciMatch: boolean | null;
+  matchesExpectedMatch: boolean | null;
+  handPresentMatch: boolean | null;
+  boardVisibleMatch: boolean | null;
+  exactOutcomeMatch: boolean | null;
   primaryCostUsd: number | null;
   shadowCostUsd: number | null;
 }
@@ -414,6 +427,24 @@ export function applySquareChangesToFen(
   return compressFenPlacement(board);
 }
 
+export function resolveConfiguredShadowModel(
+  rawEnv: string | undefined,
+  primaryModel: string
+): string | undefined {
+  if (typeof rawEnv !== 'string') return undefined;
+  const trimmed = rawEnv.trim();
+  if (!trimmed) return undefined;
+  const lower = trimmed.toLowerCase();
+  if (lower === 'off' || lower === 'none' || lower === 'false' || lower === '0') {
+    return undefined;
+  }
+  const candidate =
+    lower === 'default' || lower === 'true' || lower === '1' ? DEFAULT_SHADOW_MODEL : trimmed;
+  if (!ALLOWED_OPENROUTER_MODELS.has(candidate)) return undefined;
+  if (candidate === primaryModel) return undefined;
+  return candidate;
+}
+
 export function computeShadowComparison(
   primary: NormalizedVisionResult,
   shadow: VisionShadowResult
@@ -445,13 +476,75 @@ export function computeShadowComparison(
     }
   }
 
+  const orientationMatch =
+    shadow.ok && shadow.orientation ? primary.orientation === shadow.orientation : null;
+  const handPresentMatch = shadow.ok ? primary.handPresent === shadow.handPresent : null;
+  const boardVisibleMatch = shadow.ok ? primary.boardVisible === shadow.boardVisible : null;
+  const verdictMatch =
+    shadow.ok && primary.mode === 'disambiguate'
+      ? (primary.verdict ?? null) === (shadow.verdict ?? null)
+      : null;
+  const uciMatch =
+    shadow.ok && primary.mode === 'disambiguate' && (primary.detectedUci || shadow.detectedUci)
+      ? (primary.detectedUci ?? null) === (shadow.detectedUci ?? null)
+      : null;
+  const matchesExpectedMatch =
+    shadow.ok &&
+    primary.matchesExpected !== null &&
+    shadow.matchesExpected !== null &&
+    shadow.matchesExpected !== undefined
+      ? primary.matchesExpected === shadow.matchesExpected
+      : null;
+
+  let exactOutcomeMatch: boolean | null = null;
+  if (shadow.ok) {
+    if (primary.mode === 'disambiguate') {
+      exactOutcomeMatch =
+        verdictMatch === true && (primary.detectedUci ?? null) === (shadow.detectedUci ?? null);
+    } else if (!primary.boardVisible || primary.handPresent) {
+      exactOutcomeMatch = boardVisibleMatch === true && handPresentMatch === true;
+    } else if (primary.mode === 'calibrate') {
+      const cornersOk = primary.corners
+        ? shadow.corners !== null && meanCornerDelta !== null && meanCornerDelta <= 0.03
+        : shadow.corners === null;
+      exactOutcomeMatch =
+        boardVisibleMatch === true &&
+        handPresentMatch === true &&
+        orientationMatch === true &&
+        cornersOk;
+    } else if (primary.mode === 'resync') {
+      const syncOk = primary.fenPlacement
+        ? fenExactMatch === true
+        : (matchesExpectedMatch ?? (shadow.fenPlacement === null));
+      exactOutcomeMatch = boardVisibleMatch === true && handPresentMatch === true && syncOk;
+    } else {
+      // calibrate_and_sync
+      const cornersOk = primary.corners
+        ? shadow.corners !== null && meanCornerDelta !== null && meanCornerDelta <= 0.03
+        : shadow.corners === null;
+      const syncOk = primary.fenPlacement ? fenExactMatch === true : true;
+      exactOutcomeMatch =
+        boardVisibleMatch === true &&
+        handPresentMatch === true &&
+        orientationMatch === true &&
+        cornersOk &&
+        syncOk;
+    }
+  }
+
   return {
     shadowModel: shadow.model,
     latencyDeltaMs: Math.round(shadow.latencyMs - primary.latencyMs),
-    orientationMatch: shadow.ok && shadow.orientation ? primary.orientation === shadow.orientation : null,
+    orientationMatch,
     meanCornerDelta,
     fenExactMatch,
     fenDiffSquares,
+    verdictMatch,
+    uciMatch,
+    matchesExpectedMatch,
+    handPresentMatch,
+    boardVisibleMatch,
+    exactOutcomeMatch,
     primaryCostUsd: primary.usage?.costUsd ?? null,
     shadowCostUsd: shadow.usage?.costUsd ?? null,
   };
@@ -507,6 +600,7 @@ function parseHintCorners(raw: unknown): BoardCorners | undefined {
 
 export interface ValidateVisionRequestOptions {
   allowModelOverride?: boolean;
+  defaultShadowModel?: string;
 }
 
 export function validateVisionRequest(
@@ -543,7 +637,10 @@ export function validateVisionRequest(
     : DEFAULT_OPENROUTER_MODEL;
 
   let model = fallbackModel;
-  let shadowModel: string | undefined;
+  let shadowModel: string | undefined =
+    options?.defaultShadowModel && ALLOWED_OPENROUTER_MODELS.has(options.defaultShadowModel)
+      ? options.defaultShadowModel
+      : undefined;
 
   if (allowModelOverride) {
     const requestedModel = typeof rec.model === 'string' ? rec.model.trim() : '';
@@ -558,19 +655,28 @@ export function validateVisionRequest(
       model = requestedModel;
     }
 
-    if (typeof rec.shadowModel === 'string' && rec.shadowModel.trim()) {
+    if (rec.shadowModel === null) {
+      shadowModel = undefined;
+    } else if (typeof rec.shadowModel === 'string' && rec.shadowModel.trim()) {
       const reqShadow = rec.shadowModel.trim();
-      if (!ALLOWED_OPENROUTER_MODELS.has(reqShadow)) {
-        return {
-          ok: false,
-          error: `Shadow model "${reqShadow}" is not in the allowed vision model list.`,
-          status: 400,
-        };
-      }
-      if (reqShadow !== model) {
+      const lowerShadow = reqShadow.toLowerCase();
+      if (lowerShadow === 'off' || lowerShadow === 'none' || lowerShadow === 'false') {
+        shadowModel = undefined;
+      } else {
+        if (!ALLOWED_OPENROUTER_MODELS.has(reqShadow)) {
+          return {
+            ok: false,
+            error: `Shadow model "${reqShadow}" is not in the allowed vision model list.`,
+            status: 400,
+          };
+        }
         shadowModel = reqShadow;
       }
     }
+  }
+
+  if (shadowModel === model) {
+    shadowModel = undefined;
   }
 
   let expectedFen: string | undefined;
