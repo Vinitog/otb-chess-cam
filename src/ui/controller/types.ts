@@ -7,6 +7,7 @@ import type {
   BoardCorners,
   BoardObservation,
   BoardOrientation,
+  GameClock,
   GameSyncSnapshot,
   MoveDetail,
   StartGameConfig,
@@ -122,6 +123,29 @@ export const DEFAULT_NEURAL_PROGRESS: NeuralDownloadProgress = {
   threaded: false,
 };
 
+/** What the online opponent is currently asking for, or whether they left. */
+export interface OpponentStatus {
+  offersDraw: boolean;
+  requestsTakeback: boolean;
+  /** Our own draw offer is still open. */
+  drawOfferSent: boolean;
+  /** Opponent left the game; `claimAtMs` is when the win may be claimed (null = unknown). */
+  gone: { claimAtMs: number | null } | null;
+}
+
+export const DEFAULT_OPPONENT_STATUS: OpponentStatus = {
+  offersDraw: false,
+  requestsTakeback: false,
+  drawOfferSent: false,
+  gone: null,
+};
+
+/** Short-lived feedback line ("Maia declines the draw."). A new `id` restarts its timer. */
+export interface GameNotice {
+  id: number;
+  text: string;
+}
+
 export interface OtbGameController {
   // Core sync state
   snapshot: GameSyncSnapshot;
@@ -173,6 +197,18 @@ export interface OtbGameController {
   resignGame: () => Promise<void>;
   abortGame: () => Promise<void>;
   offerDraw: () => Promise<void>;
+  opponentStatus: OpponentStatus;
+  respondToDraw: (accept: boolean) => Promise<void>;
+  respondToTakeback: (accept: boolean) => Promise<void>;
+  claimVictory: () => Promise<void>;
+  gameNotice: GameNotice | null;
+  clearGameNotice: () => void;
+  /** The bot failed to produce a move and is waiting for `retryBotMove`. */
+  botMoveFailed: boolean;
+  retryBotMove: () => void;
+  /** Clock with the running side counted down to now (`snapshot.clock` only moves per event). */
+  liveClock: GameClock | null;
+  confirmBoardRestored: () => void;
   resetGame: () => void;
   repeatOpponentAnnouncement: () => void;
   confirmOpponentPlacedManually: () => void;

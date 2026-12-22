@@ -36,6 +36,13 @@ export const DEFAULT_SYNC_CONFIG: GameSyncConfig = {
   pendingInvalidCancelMs: 2000,
 };
 
+/** How long the board must look back at the pre-move position before a pending send is canceled. */
+const PENDING_STAY_CANCEL_MS = 250;
+/** Never advance the undo countdown on camera observations older than this. */
+const MAX_STALE_OBSERVATION_MS = 900;
+/** How long the board must match the rewound position before play resumes after a takeback. */
+const BOARD_RESTORE_STABLE_MS = 600;
+
 export interface StartGameParams {
   gameId: string;
   playerColor: PlayerColor;
@@ -195,6 +202,13 @@ export class GameSyncStateMachine {
    * move stabilizes into PENDING_SEND, or the game state advances.
    */
   private canceledPendingUci: string | null = null;
+  /** Why `canceledPendingUci` is being held back (drives the HUD wording). */
+  private heldMoveReason: 'canceled' | 'rejected' = 'canceled';
+  /** First observation of the current "piece went back" streak during PENDING_SEND. */
+  private pendingStaySinceMs: number | null = null;
+  private awaitingBoardRestore = false;
+  private boardRestoredSinceMs: number | null = null;
+  private clockUpdatedAtMs: number | null = null;
 
   private pendingOpponent: PendingOpponentMove | null = null;
   private mismatch: MismatchDiagnostics | null = null;
@@ -274,7 +288,58 @@ export class GameSyncStateMachine {
       candidateMove: this.candidateMove,
       lastObservation: this.lastObservation ? { ...this.lastObservation } : null,
       isTimeScramble: this.phase === 'TIME_SCRAMBLE',
+      clockUpdatedAtMs: this.clockUpdatedAtMs,
+      heldMove: this.getHeldMove(),
+      awaitingBoardRestore: this.awaitingBoardRestore,
     };
+  }
+
+  private getHeldMove(): GameSyncSnapshot['heldMove'] {
+    if (this.phase !== 'YOUR_TURN') return null;
+    const uci = this.canceledPendingUci ?? this.canceledComboReplyUci;
+    const move = uci ? resolveUciMove(this.currentFen, uci) : null;
+    return move ? { move, reason: this.heldMoveReason } : null;
+  }
+
+  private clearBoardRestoreHold(): void {
+    this.awaitingBoardRestore = false;
+    this.boardRestoredSinceMs = null;
+  }
+
+  /**
+   * The player says the physical board matches the rewound position after a takeback
+   * (also called automatically once the camera sees it).
+   */
+  public confirmBoardRestored(): GameSyncOutputAction[] {
+    const actions: GameSyncOutputAction[] = [];
+    if (!this.awaitingBoardRestore) return actions;
+    this.clearBoardRestoreHold();
+    this.tracker.resetStability();
+    this.requestReferenceFrame(actions);
+    this.notifyStateChange();
+    return actions;
+  }
+
+  /**
+   * Compare the camera's piece read with the rewound position. The diff reference still shows the
+   * old position, so only absolute (neural) evidence counts here; without it the player confirms.
+   */
+  private observeBoardRestore(
+    observation: BoardObservation,
+    nowMs: number,
+    actions: GameSyncOutputAction[]
+  ): void {
+    const restored =
+      Boolean(observation.probs) &&
+      this.tracker.evaluateFrame({ ...observation, diffScores: undefined }).kind === 'STAY';
+    if (!restored) {
+      this.boardRestoredSinceMs = null;
+      return;
+    }
+    this.boardRestoredSinceMs ??= nowMs;
+    if (nowMs - this.boardRestoredSinceMs >= BOARD_RESTORE_STABLE_MS) {
+      actions.push(...this.confirmBoardRestored());
+    }
   }
 
   /* ==========================================================================
@@ -292,6 +357,8 @@ export class GameSyncStateMachine {
     this.currentFen = STARTING_FEN;
     this.moveHistory = [];
     this.clock = null;
+    this.clockUpdatedAtMs = null;
+    this.clearBoardRestoreHold();
     this.status = null;
     this.winner = undefined;
     this.pendingOutgoing = null;
@@ -374,6 +441,8 @@ export class GameSyncStateMachine {
     this.opponentRating = params.opponentRating;
     this.initialFen = initialFen;
     this.clock = params.clock ? { ...params.clock } : null;
+    this.clockUpdatedAtMs = params.clock ? nowMs : null;
+    this.clearBoardRestoreHold();
     this.status = 'started';
     this.winner = undefined;
     this.pendingOutgoing = null;
@@ -462,7 +531,10 @@ export class GameSyncStateMachine {
         if (this.phase === 'IDLE' || !this.gameId || event.gameId !== this.gameId) {
           return actions;
         }
-        if (event.clock) this.clock = { ...event.clock };
+        if (event.clock) {
+          this.clock = { ...event.clock };
+          this.clockUpdatedAtMs = nowMs;
+        }
         this.status = event.status;
         if (event.winner) this.winner = event.winner;
 
@@ -482,8 +554,23 @@ export class GameSyncStateMachine {
           }
         }
 
+        // A state sent just before the server saw our last move (e.g. a draw offer crossing it on
+        // the wire) is merely older, not a takeback: keep the optimistic move.
+        const isStaleBeforeOptimisticMove =
+          !prefixMatches &&
+          this.lastCommittedUci !== null &&
+          !this.pendingOpponent &&
+          !TERMINAL_STATUSES.has(event.status) &&
+          event.moves.length === knownCount - 1 &&
+          event.moves.every((m, i) => m.trim().toLowerCase() === knownUcis[i]);
+        if (isStaleBeforeOptimisticMove) {
+          this.notifyStateChange();
+          return actions;
+        }
+
         // Takeback or diverged move history: rebuild authoritatively from initialFen + event.moves
         if (!prefixMatches) {
+          const wasTakeback = event.moves.length < knownCount;
           const rebuilt: MoveDetail[] = [];
           let fenCursor = this.initialFen;
           for (const uci of event.moves) {
@@ -523,7 +610,22 @@ export class GameSyncStateMachine {
               turn === this.playerColor ? 'YOUR_TURN' : 'WAITING_OPPONENT_ONLINE',
               actions
             );
-            this.requestReferenceFrame(actions);
+            // The physical board still shows the retracted moves. Do not anchor a reference or
+            // detect moves until it matches again, or the retracted move would be re-sent.
+            this.awaitingBoardRestore = true;
+            this.boardRestoredSinceMs = null;
+            this.needsReferenceRefresh = false;
+            this.emitAudio(
+              {
+                type: 'GAME_EVENT',
+                text: wasTakeback
+                  ? 'Takeback. Set the board back to match the screen.'
+                  : 'The game changed online. Set the board to match the screen.',
+                priority: 'high',
+                timestamp: nowMs,
+              },
+              actions
+            );
           }
 
           this.notifyStateChange();
@@ -609,6 +711,7 @@ export class GameSyncStateMachine {
               ) {
                 this.transitionTo('WAITING_OPPONENT_ONLINE', actions);
               }
+              this.clearBoardRestoreHold();
               this.requestReferenceFrame(actions);
             }
           }
@@ -655,6 +758,9 @@ export class GameSyncStateMachine {
           // poison ClassicalDiffEngine. Clear any pending post-move refresh flag as well.
           this.needsReferenceRefresh = false;
           if (this.phase !== 'TIME_SCRAMBLE') {
+            // The refused move is still on the board: hold it instead of re-sending it forever.
+            this.canceledPendingUci = normalizedRejectedUci;
+            this.heldMoveReason = 'rejected';
             this.transitionTo('YOUR_TURN', actions);
           }
         }
@@ -730,6 +836,15 @@ export class GameSyncStateMachine {
       engineId: observation.engineId,
     };
 
+    if (
+      this.awaitingBoardRestore &&
+      (this.phase === 'YOUR_TURN' || this.phase === 'WAITING_OPPONENT_ONLINE')
+    ) {
+      this.observeBoardRestore(observation, nowMs, actions);
+      this.notifyStateChange();
+      return actions;
+    }
+
     switch (this.phase) {
       case 'YOUR_TURN': {
         // After a combo PENDING_SEND was manually canceled or switched to another reply,
@@ -783,8 +898,15 @@ export class GameSyncStateMachine {
 
         if (this.canceledPendingUci !== null) {
           if (evaluation.kind === 'STAY') {
-            // Board is back to the reference position: the cancel is resolved.
-            this.canceledPendingUci = null;
+            // Board is back to the reference position: the cancel is resolved. After a rejection
+            // the reference may already contain the refused move, so a flat diff proves nothing;
+            // require the pieces themselves to read as the pre-move position.
+            if (
+              this.heldMoveReason === 'canceled' ||
+              neuralCleanlyMatchesFen(observation, this.currentFen)
+            ) {
+              this.canceledPendingUci = null;
+            }
           } else if (
             evaluation.kind === 'MOVE_CANDIDATE' &&
             evaluation.bestCandidate &&
@@ -849,6 +971,7 @@ export class GameSyncStateMachine {
 
         const motionThreshold = this.tracker.getConfig().motionThreshold;
         if (observation.isHandPresent || observation.motionScore > motionThreshold) {
+          this.pendingStaySinceMs = null;
           if (this.config.pauseUndoTimerOnHand) {
             this.pendingOutgoing.pausedByHand = true;
             this.pendingOutgoing.pausedByInvalidBoard = false;
@@ -888,6 +1011,7 @@ export class GameSyncStateMachine {
           // Player physically took back their own move (board back to S_1 = after opponent move)
           // Allowed for both local AND VLM pending moves!
           if (verify.kind === 'MATCH_EXPECTED' && !isPoisonedComboVlm) {
+            if (!this.isPendingStayConfirmed(nowMs)) break;
             const canceledMove = this.pendingOutgoing.move;
             this.pendingOutgoing = null;
             this.comboBaseFen = null;
@@ -915,6 +1039,8 @@ export class GameSyncStateMachine {
             );
             break;
           }
+
+          this.pendingStaySinceMs = null;
 
           // Player changed to a different legal reply during undo window -> return to YOUR_TURN
           // so the new reply must earn full outgoingStabilityMs instead of instant 0ms re-entry.
@@ -974,6 +1100,7 @@ export class GameSyncStateMachine {
             isFlatDiffPoisonedVlmMove(observation, this.currentFen, this.pendingOutgoing.move, true);
 
           if (evaluation.kind === 'STAY' && !isFlatDiffPoisonedStay) {
+            if (!this.isPendingStayConfirmed(nowMs)) break;
             const canceledMove = this.pendingOutgoing.move;
             this.pendingOutgoing = null;
             this.canceledPendingUci = null;
@@ -997,6 +1124,8 @@ export class GameSyncStateMachine {
             );
             break;
           }
+
+          this.pendingStaySinceMs = null;
 
           // Player changed board to a different legal move during undo window -> cancel old pending send
           if (
@@ -1233,12 +1362,16 @@ export class GameSyncStateMachine {
     const actions: GameSyncOutputAction[] = [];
 
     if (this.phase === 'PENDING_SEND' && this.pendingOutgoing) {
-      const maxStaleObservationMs = Math.max(this.config.undoWindowMs, 1500);
       const observationStale =
-        nowMs - this.lastPendingObservationAtMs > maxStaleObservationMs;
+        nowMs - this.lastPendingObservationAtMs > MAX_STALE_OBSERVATION_MS;
       this.pendingOutgoing.pausedByStaleCamera =
         observationStale && !this.pendingOutgoing.pausedByHand && !this.undoPausedByInvalidBoard;
-      if (this.pendingOutgoing.pausedByHand || this.undoPausedByInvalidBoard || observationStale) {
+      if (
+        this.pendingOutgoing.pausedByHand ||
+        this.undoPausedByInvalidBoard ||
+        this.pendingStaySinceMs !== null ||
+        observationStale
+      ) {
         this.lastUndoTickMs = nowMs;
       } else {
         const delta = Math.max(0, nowMs - this.lastUndoTickMs);
@@ -1418,6 +1551,12 @@ export class GameSyncStateMachine {
         actions,
       };
     }
+    if (this.awaitingBoardRestore) {
+      return {
+        result: { ok: false, error: 'Waiting for the board to be set back after a takeback.' },
+        actions,
+      };
+    }
 
     const chess = new Chess(this.currentFen);
     if (chess.turn() !== this.playerColor) {
@@ -1462,8 +1601,15 @@ export class GameSyncStateMachine {
 
   /**
    * Cancel an active PENDING_SEND manually (e.g. tap "Cancel" button on HUD).
+   *
+   * By default the canceled move is held back while it still stands on the board. Pass
+   * `holdMove: false` when the cancel was not the player's decision (e.g. the camera stopped), so
+   * the same move is picked up again as soon as the board is visible.
    */
-  public cancelPendingSend(nowMs = Date.now()): GameSyncOutputAction[] {
+  public cancelPendingSend(
+    nowMs = Date.now(),
+    { holdMove = true }: { holdMove?: boolean } = {}
+  ): GameSyncOutputAction[] {
     const actions: GameSyncOutputAction[] = [];
     if (this.phase === 'PENDING_SEND' && this.pendingOutgoing) {
       const move = this.pendingOutgoing.move;
@@ -1475,19 +1621,20 @@ export class GameSyncStateMachine {
       this.candidateMove = null;
       this.stabilityProgress = 0;
       this.tracker.resetStability();
+      this.heldMoveReason = 'canceled';
       if (wasCombo) {
         // Do NOT snapshot the physical board right now: the player's canceled reply piece is
         // still sitting at S_2. Preserve comboBaseFen/comboOpponentMove and remember the
         // canceled UCI so YOUR_TURN waits for S_1 verification (MATCH_EXPECTED) before
         // anchoring a fresh reference frame (or accepts a different reply move after stability).
-        this.canceledComboReplyUci = move.uci;
+        this.canceledComboReplyUci = holdMove ? move.uci : null;
       } else {
         this.comboBaseFen = null;
         this.comboOpponentMove = null;
         this.canceledComboReplyUci = null;
         // The piece is usually still on the target square: remember the canceled move so the
         // tracker's next stable MOVE_CANDIDATE for it is not auto-sent again.
-        this.canceledPendingUci = move.uci;
+        this.canceledPendingUci = holdMove ? move.uci : null;
       }
       this.transitionTo('YOUR_TURN', actions);
       this.emitAudio(
@@ -1521,6 +1668,7 @@ export class GameSyncStateMachine {
     }
 
     // Cancel pending outgoing CV detection
+    this.clearBoardRestoreHold();
     this.pendingOutgoing = null;
     this.comboBaseFen = null;
     this.comboOpponentMove = null;
@@ -1647,6 +1795,19 @@ export class GameSyncStateMachine {
    * Internal State Transition Helpers
    * ======================================================================== */
 
+  /**
+   * One noisy frame that looks like the pre-move position must not cancel a good move. Pauses the
+   * countdown while the player seems to be taking the piece back, and confirms after a short streak.
+   */
+  private isPendingStayConfirmed(nowMs: number): boolean {
+    this.lastUndoTickMs = nowMs;
+    this.lastPendingObservationAtMs = nowMs;
+    this.pendingStaySinceMs ??= nowMs;
+    if (nowMs - this.pendingStaySinceMs < PENDING_STAY_CANCEL_MS) return false;
+    this.pendingStaySinceMs = null;
+    return true;
+  }
+
   private handlePendingInvalidBoard(
     nowMs: number,
     actions: GameSyncOutputAction[]
@@ -1708,6 +1869,7 @@ export class GameSyncStateMachine {
     this.undoAccumulatedMs = 0;
     this.lastUndoTickMs = nowMs;
     this.lastPendingObservationAtMs = nowMs;
+    this.pendingStaySinceMs = null;
     this.undoPausedByInvalidBoard = false;
     this.undoInvalidBoardSinceMs = null;
     this.canceledPendingUci = null;
@@ -1734,6 +1896,7 @@ export class GameSyncStateMachine {
     actions: GameSyncOutputAction[],
     stayInTimeScramble = false
   ): void {
+    this.clearBoardRestoreHold();
     this.lastCommittedBeforeFen = this.currentFen;
     this.lastCommittedUci = move.uci;
     this.currentFen = move.fenAfter;
@@ -1809,6 +1972,7 @@ export class GameSyncStateMachine {
     actions: GameSyncOutputAction[]
   ): void {
     // An opponent move arriving confirms our previous move is settled on the server
+    this.clearBoardRestoreHold();
     this.lastCommittedBeforeFen = null;
     this.lastCommittedUci = null;
     this.canceledComboReplyUci = null;
@@ -2017,6 +2181,7 @@ export class GameSyncStateMachine {
   ): void {
     this.status = status;
     this.winner = winner;
+    this.clearBoardRestoreHold();
     this.pendingOutgoing = null;
     this.comboBaseFen = null;
     this.comboOpponentMove = null;

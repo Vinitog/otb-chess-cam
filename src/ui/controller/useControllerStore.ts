@@ -10,7 +10,6 @@ import type {
 import { GameSyncStateMachine } from '../../core/gameSyncStateMachine.ts';
 import {
   AudioFeedbackManager,
-  DEFAULT_AUDIO_SETTINGS,
   type AudioEventLogEntry,
   type AudioFeedbackSettings,
   type SpeechDiagnostics,
@@ -57,7 +56,10 @@ import {
   DEFAULT_NEURAL_PROGRESS,
   type AiVisionLastResult,
   type BoardSetupCheckState,
+  DEFAULT_OPPONENT_STATUS,
+  type GameNotice,
   type Maia3UiSettings,
+  type OpponentStatus,
   type PlatformId,
   type VisionInvocationLogEntry,
   type WakeLockSentinelLike,
@@ -68,6 +70,7 @@ import {
   loadSavedAiVisionSettings,
   loadSavedInvocationLog,
   loadSavedShadowLog,
+  loadUserPreferences,
 } from './persistence.ts';
 
 
@@ -81,15 +84,20 @@ import {
  * - `setters`: stable React state setters + the stable mirror-writing wrappers
  */
 export function useControllerStore() {
+  // Saved player preferences seed the singletons and state below (read once per mount)
+  const [savedPreferences] = useState(loadUserPreferences);
+
   // Core singleton instances (stable across renders)
   const stateMachineRef = useRef<GameSyncStateMachine | null>(null);
   if (!stateMachineRef.current) {
-    stateMachineRef.current = new GameSyncStateMachine({ repeatOpponentMoveMs: 10_000 });
+    stateMachineRef.current = new GameSyncStateMachine({
+      repeatOpponentMoveMs: savedPreferences.repeatIntervalMs,
+    });
   }
 
   const audioManagerRef = useRef<AudioFeedbackManager | null>(null);
   const audioDisposedRef = useRef<boolean>(false);
-  const audioSettingsRef = useRef<AudioFeedbackSettings>({ ...DEFAULT_AUDIO_SETTINGS });
+  const audioSettingsRef = useRef<AudioFeedbackSettings>(savedPreferences.audio);
   const visionLatencyTrackerRef = useRef<VisionLatencyTracker | null>(null);
   if (!visionLatencyTrackerRef.current) {
     visionLatencyTrackerRef.current = new VisionLatencyTracker();
@@ -111,8 +119,8 @@ export function useControllerStore() {
   const maiaAdapterRef = useRef<Maia3PlatformAdapter | null>(null);
   if (!maiaAdapterRef.current) {
     maiaAdapterRef.current = new Maia3PlatformAdapter({
-      maiaElo: 1000,
-      playerElo: 1000,
+      maiaElo: savedPreferences.maia.maiaElo,
+      playerElo: savedPreferences.maia.playerElo,
       modelTier: '23m',
       temperature: DEFAULT_MAIA3_TEMPERATURE,
       allowHeuristicFallback: false,
@@ -165,26 +173,35 @@ export function useControllerStore() {
   const [snapshot, setSnapshot] = useState<GameSyncSnapshot>(() =>
     stateMachineRef.current!.getSnapshot()
   );
-  const [repeatIntervalMs, setRepeatIntervalMsState] = useState<number>(10_000);
+  const [repeatIntervalMs, setRepeatIntervalMsState] = useState<number>(
+    savedPreferences.repeatIntervalMs
+  );
   const [repeatCountdownMs, setRepeatCountdownMs] = useState<number>(0);
   const [timeScrambleDismissedGameId, setTimeScrambleDismissedGameId] = useState<string | null>(
     null
   );
 
   // Platform state
-  const [platformId, setPlatformIdState] = useState<PlatformId>('maia3');
-  const platformIdRef = useRef<PlatformId>('maia3');
+  const [platformId, setPlatformIdState] = useState<PlatformId>(savedPreferences.platformId);
+  const platformIdRef = useRef<PlatformId>(savedPreferences.platformId);
   const [platformConnected, setPlatformConnected] = useState<boolean>(false);
-  const [platformStatusText, setPlatformStatusText] = useState<string>('Maia-3 23M');
+  const [platformStatusText, setPlatformStatusText] = useState<string>(
+    savedPreferences.platformId === 'maia3' ? 'Maia-3 23M' : 'Sign in to Lichess to play online'
+  );
   const [platformError, setPlatformError] = useState<string | null>(null);
   const [isSeeking, setIsSeeking] = useState<boolean>(false);
+  const [opponentStatus, setOpponentStatusState] =
+    useState<OpponentStatus>(DEFAULT_OPPONENT_STATUS);
+  const opponentStatusRef = useRef<OpponentStatus>(DEFAULT_OPPONENT_STATUS);
+  const setOpponentStatus = useCallback((next: OpponentStatus) => {
+    opponentStatusRef.current = next;
+    setOpponentStatusState(next);
+  }, []);
+  const [gameNotice, setGameNotice] = useState<GameNotice | null>(null);
+  const [botMoveFailed, setBotMoveFailed] = useState<boolean>(false);
 
   // Maia-3 state (locked to 23M ONNX model, calibrated human sampling temperature=1.0)
-  const [maiaSettings, setMaiaSettings] = useState<Maia3UiSettings>({
-    maiaElo: 1000,
-    playerElo: 1000,
-    temperature: DEFAULT_MAIA3_TEMPERATURE,
-  });
+  const [maiaSettings, setMaiaSettings] = useState<Maia3UiSettings>(savedPreferences.maia);
   const [maiaLoadProgress, setMaiaLoadProgress] = useState<Maia3LoadProgress>(() =>
     maiaAdapterRef.current!.getLoadProgress()
   );
@@ -205,9 +222,7 @@ export function useControllerStore() {
 
   // Audio state
   const [audioUnlocked, setAudioUnlocked] = useState<boolean>(false);
-  const [audioSettings, setAudioSettings] = useState<AudioFeedbackSettings>(() => ({
-    ...DEFAULT_AUDIO_SETTINGS,
-  }));
+  const [audioSettings, setAudioSettings] = useState<AudioFeedbackSettings>(savedPreferences.audio);
   const [audioLog, setAudioLog] = useState<AudioEventLogEntry[]>([]);
   const [ttsDiagnostics, setTtsDiagnostics] = useState<SpeechDiagnostics | null>(() =>
     audioManagerRef.current?.getSpeechDiagnostics() ?? null
@@ -242,7 +257,9 @@ export function useControllerStore() {
   // WakeLock state
   const wakeLockSupported =
     typeof navigator !== 'undefined' && 'wakeLock' in navigator && Boolean(navigator.wakeLock);
-  const [wakeLockEnabled, setWakeLockEnabled] = useState<boolean>(true);
+  const [wakeLockEnabled, setWakeLockEnabled] = useState<boolean>(
+    savedPreferences.wakeLockEnabled
+  );
   const [wakeLockActive, setWakeLockActive] = useState<boolean>(false);
 
   // Vision engine state (defaults to fused Hybrid: Classical Diff + MobileNetV4 v5 LiteRT WASM)
@@ -493,6 +510,7 @@ export function useControllerStore() {
       lastRejectedMoveRef,
       preCommitRefRef,
       platformIdRef,
+      opponentStatusRef,
       engineIdRef,
       cornersRef,
       isBoardCalibratedRef,
@@ -547,6 +565,9 @@ export function useControllerStore() {
       platformStatusText,
       platformError,
       isSeeking,
+      opponentStatus,
+      gameNotice,
+      botMoveFailed,
       maiaSettings,
       maiaLoadProgress,
       maiaEval,
@@ -609,6 +630,9 @@ export function useControllerStore() {
       setPlatformStatusText,
       setPlatformError,
       setIsSeeking,
+      setOpponentStatus,
+      setGameNotice,
+      setBotMoveFailed,
       setMaiaSettings,
       setMaiaLoadProgress,
       setMaiaEval,

@@ -52,6 +52,7 @@ export function WelcomeModal({
   const closingProgrammaticallyRef = useRef<boolean>(false);
   const titleId = useId();
   const onCloseRef = useRef(onClose);
+  const confirmRef = useRef<HTMLButtonElement | null>(null);
   const onUserDismissRef = useRef(onUserDismiss);
   onCloseRef.current = onClose;
   onUserDismissRef.current = onUserDismiss;
@@ -67,6 +68,8 @@ export function WelcomeModal({
         if (typeof dialog.showModal === 'function') {
           try {
             dialog.showModal();
+            // showModal() focuses the first control, the close button; React drops `autofocus`
+            confirmRef.current?.focus({ preventScroll: true });
           } catch {
             dialog.setAttribute('open', '');
           }
@@ -235,7 +238,7 @@ export function WelcomeModal({
           <button
             type="submit"
             value="confirm"
-            autoFocus
+            ref={confirmRef}
             className="btn btn-primary btn-lg full-width"
             onClick={() => onUserDismissRef.current?.()}
           >

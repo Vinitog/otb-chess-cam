@@ -145,6 +145,7 @@ describe('GameSyncStateMachine — Hands-free outgoing move & 1.5s physical undo
 
     // Hand clears and board is back to STARTING_FEN (S_curr) -> SEND_CANCELED!
     sm.onObservation(obs(4400, STARTING_FEN));
+    sm.onObservation(obs(4700, STARTING_FEN));
     expect(sm.getSnapshot().phase).toBe('YOUR_TURN');
     expect(sm.getSnapshot().pendingOutgoing).toBeNull();
     expect(submitted).toEqual([]);
@@ -628,6 +629,7 @@ describe('GameSyncStateMachine — Calm repeats & fast back-to-back play', () =>
 
     // If user takes back d4 during undo window (board returns to post-Nf6 position S_1):
     sm.onObservation(obs(2900, nf6.fenAfter));
+    sm.onObservation(obs(3200, nf6.fenAfter));
     expect(sm.getSnapshot().phase).toBe('YOUR_TURN');
     expect(sm.getSnapshot().currentFen).toBe(nf6.fenAfter);
     expect(submitted).toEqual([]);
@@ -807,6 +809,7 @@ describe('GameSyncStateMachine — Calm repeats & fast back-to-back play', () =>
 
     // Hand clears and remaining 1000ms elapses -> commits cleanly with REQUEST_REFERENCE_FRAME
     sm.onObservation(uncertainMovedObs(4100, { isHandPresent: false }));
+    sm.onObservation(uncertainMovedObs(4600, { isHandPresent: false }));
     const commitActions = sm.tick(5200);
     expect(sm.getSnapshot().phase).toBe('WAITING_OPPONENT_ONLINE');
     expect(submitted).toEqual(['d6e7']);
@@ -826,7 +829,8 @@ describe('GameSyncStateMachine — Calm repeats & fast back-to-back play', () =>
       nowMs: 0,
     });
     expect(smUndo.startPendingSendFromVlm('d6e7', 1000).result.ok).toBe(true);
-    const undoActions = smUndo.onObservation(obs(1400, fen));
+    smUndo.onObservation(obs(1400, fen));
+    const undoActions = smUndo.onObservation(obs(1700, fen));
     expect(smUndo.getSnapshot().phase).toBe('YOUR_TURN');
     expect(smUndo.getSnapshot().pendingOutgoing).toBeNull();
     expect(submittedUndo).toHaveLength(0);
@@ -1045,7 +1049,8 @@ describe('GameSyncStateMachine — Adversarial review regressions (C3/M2, C5, M1
       'f1c4',
     ]);
 
-    // Takeback shortens event.moves -> rebuilds from initialFen, clears pendingOpponent, requests ref frame
+    // Takeback shortens event.moves -> rebuilds from initialFen, clears pendingOpponent, and waits for the
+    // physical board to be rewound before anchoring a reference frame
     const tbActions = sm.onPlatformEvent(
       {
         type: 'gameState',
@@ -1058,7 +1063,8 @@ describe('GameSyncStateMachine — Adversarial review regressions (C3/M2, C5, M1
     expect(sm.getSnapshot().phase).toBe('YOUR_TURN');
     expect(sm.getSnapshot().pendingOpponent).toBeNull();
     expect(sm.getSnapshot().moveHistory.map((m) => m.uci)).toEqual(['e2e4', 'e7e5']);
-    expect(tbActions.some((a) => a.type === 'REQUEST_REFERENCE_FRAME')).toBe(true);
+    expect(tbActions.some((a) => a.type === 'REQUEST_REFERENCE_FRAME')).toBe(false);
+    expect(sm.getSnapshot().awaitingBoardRestore).toBe(true);
 
     // Terminal gameState while pendingOpponent active flushes opponent move into moveHistory
     sm.submitManualMove('g1f3', 600);
@@ -1210,10 +1216,9 @@ describe('GameSyncStateMachine — Adversarial review regressions (C3/M2, C5, M1
     );
     smUndo.startGame({ gameId: 'g-flat-diff-undo', playerColor: 'w', nowMs: 0 });
     expect(smUndo.startPendingSendFromVlm('d2d4', 1000).result.ok).toBe(true);
-    smUndo.onObservation({
-      ...obs(1400, STARTING_FEN),
-      diffScores: flatDiffs,
-    });
+    for (const t of [1400, 1700]) {
+      smUndo.onObservation({ ...obs(t, STARTING_FEN), diffScores: flatDiffs });
+    }
     expect(smUndo.getSnapshot().phase).toBe('YOUR_TURN');
     expect(submitted2).toEqual([]);
 
@@ -1489,3 +1494,138 @@ describe('GameSyncStateMachine — Adversarial review regressions (C3/M2, C5, M1
   });
 });
 
+
+describe('GameSyncStateMachine — held moves, takebacks and noisy frames', () => {
+  const e4 = resolveUciMove(STARTING_FEN, 'e2e4')!;
+  const start = () => {
+    const submitted: string[] = [];
+    const cues: AudioCue[] = [];
+    const sm = new GameSyncStateMachine(
+      {},
+      { onSubmitMove: (uci) => submitted.push(uci), onAudioCue: (cue) => cues.push(cue) }
+    );
+    sm.startGame({ gameId: 'g', playerColor: 'w', nowMs: 0 });
+    return { sm, submitted, cues };
+  };
+  /** Feed the same board every 100 ms over (from, to]. */
+  const hold = (sm: GameSyncStateMachine, fen: string, from: number, to: number) => {
+    for (let t = from; t <= to; t += 100) {
+      sm.onObservation(obs(t, fen));
+      sm.tick(t + 50);
+    }
+  };
+
+  it('does not re-send a refused move that is still standing on the board', () => {
+    const { sm, submitted } = start();
+    hold(sm, e4.fenAfter, 100, 3000);
+    expect(submitted).toEqual(['e2e4']);
+    sm.onPlatformEvent({ type: 'moveRejected', gameId: 'g', uci: 'e2e4', reason: 'offline' }, 3100);
+    expect(sm.getSnapshot().heldMove).toMatchObject({ reason: 'rejected', move: { uci: 'e2e4' } });
+
+    hold(sm, e4.fenAfter, 3200, 15_000);
+    expect(submitted).toEqual(['e2e4']);
+    expect(sm.getSnapshot().phase).toBe('YOUR_TURN');
+
+    // The player can retry explicitly
+    expect(sm.submitManualMove('e2e4', 15_100).result.ok).toBe(true);
+    expect(submitted).toEqual(['e2e4', 'e2e4']);
+    expect(sm.getSnapshot().heldMove).toBeNull();
+  });
+
+  it('exposes a canceled move as held, but re-detects it when the camera dropped out', () => {
+    const canceled = start();
+    hold(canceled.sm, e4.fenAfter, 100, 1200);
+    canceled.sm.cancelPendingSend(1300);
+    expect(canceled.sm.getSnapshot().heldMove?.reason).toBe('canceled');
+    hold(canceled.sm, STARTING_FEN, 1400, 1600);
+    expect(canceled.sm.getSnapshot().heldMove).toBeNull();
+
+    const dropped = start();
+    hold(dropped.sm, e4.fenAfter, 100, 1200);
+    dropped.sm.cancelPendingSend(1300, { holdMove: false });
+    expect(dropped.sm.getSnapshot().heldMove).toBeNull();
+    hold(dropped.sm, e4.fenAfter, 5000, 8000);
+    expect(dropped.submitted).toEqual(['e2e4']);
+  });
+
+  it('waits for the board to be set back after a takeback instead of replaying the old move', () => {
+    const { sm, submitted, cues } = start();
+    hold(sm, e4.fenAfter, 100, 3000);
+    sm.onPlatformEvent({ type: 'gameState', gameId: 'g', moves: ['e2e4'], status: 'started' }, 3000);
+    const actions = sm.onPlatformEvent(
+      { type: 'gameState', gameId: 'g', moves: [], status: 'started' },
+      3100
+    );
+    expect(actions.some((a) => a.type === 'REQUEST_REFERENCE_FRAME')).toBe(false);
+    expect(cues.at(-1)?.text).toMatch(/^Takeback/);
+    expect(sm.getSnapshot()).toMatchObject({ phase: 'YOUR_TURN', awaitingBoardRestore: true });
+
+    hold(sm, e4.fenAfter, 3200, 10_000);
+    expect(submitted).toEqual(['e2e4']);
+    expect(sm.startPendingSendFromVlm('e2e4', 10_050).result.ok).toBe(false);
+
+    hold(sm, STARTING_FEN, 10_100, 11_000);
+    expect(sm.getSnapshot().awaitingBoardRestore).toBe(false);
+    expect(sm.getSnapshot().needsReferenceRefresh).toBe(true);
+    hold(sm, resolveUciMove(STARTING_FEN, 'd2d4')!.fenAfter, 11_100, 14_000);
+    expect(submitted).toEqual(['e2e4', 'd2d4']);
+  });
+
+  it('lets the player confirm a restored board by hand when the camera cannot read pieces', () => {
+    const { sm } = start();
+    sm.submitManualMove('e2e4', 100);
+    sm.onPlatformEvent({ type: 'gameState', gameId: 'g', moves: ['e2e4'], status: 'started' }, 200);
+    sm.onPlatformEvent({ type: 'gameState', gameId: 'g', moves: [], status: 'started' }, 300);
+    for (let t = 400; t < 3000; t += 100) {
+      sm.onObservation(obs(t, STARTING_FEN, { probs: undefined, diffScores: new Array(64).fill(0) }));
+    }
+    expect(sm.getSnapshot().awaitingBoardRestore).toBe(true);
+    const actions = sm.confirmBoardRestored();
+    expect(actions.some((a) => a.type === 'REQUEST_REFERENCE_FRAME')).toBe(true);
+    expect(sm.getSnapshot().awaitingBoardRestore).toBe(false);
+  });
+
+  it('keeps an optimistic move when an older gameState crosses it on the wire', () => {
+    const { sm } = start();
+    sm.submitManualMove('e2e4', 100);
+    sm.onPlatformEvent(
+      { type: 'gameState', gameId: 'g', moves: [], status: 'started', drawOfferBy: 'b' },
+      150
+    );
+    expect(sm.getSnapshot()).toMatchObject({
+      phase: 'WAITING_OPPONENT_ONLINE',
+      currentFen: e4.fenAfter,
+      awaitingBoardRestore: false,
+    });
+  });
+
+  it('does not cancel a pending send on one noisy frame that looks like the old position', () => {
+    const { sm, submitted, cues } = start();
+    hold(sm, e4.fenAfter, 100, 1500);
+    expect(sm.getSnapshot().phase).toBe('PENDING_SEND');
+    sm.onObservation(obs(1600, STARTING_FEN));
+    hold(sm, e4.fenAfter, 1700, 3000);
+    expect(submitted).toEqual(['e2e4']);
+    expect(cues.some((c) => c.type === 'SEND_CANCELED')).toBe(false);
+  });
+
+  it('never sends a move on the strength of a frozen camera', () => {
+    const { sm, submitted } = start();
+    hold(sm, e4.fenAfter, 100, 1100);
+    expect(sm.getSnapshot().phase).toBe('PENDING_SEND');
+    for (let t = 1200; t < 9000; t += 100) sm.tick(t);
+    expect(submitted).toEqual([]);
+    expect(sm.getSnapshot().pendingOutgoing?.pausedByStaleCamera).toBe(true);
+  });
+
+  it('timestamps platform clocks so the UI can count down between moves', () => {
+    const sm = new GameSyncStateMachine();
+    sm.startGame({ gameId: 'g', playerColor: 'w', clock: { wtimeMs: 60_000, btimeMs: 60_000 }, nowMs: 5 });
+    expect(sm.getSnapshot().clockUpdatedAtMs).toBe(5);
+    sm.onPlatformEvent(
+      { type: 'gameState', gameId: 'g', moves: [], status: 'started', clock: { wtimeMs: 9, btimeMs: 9 } },
+      77
+    );
+    expect(sm.getSnapshot().clockUpdatedAtMs).toBe(77);
+  });
+});

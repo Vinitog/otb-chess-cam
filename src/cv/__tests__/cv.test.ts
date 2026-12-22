@@ -1808,8 +1808,18 @@ describe('Adversarial Review Hardening (CV, Homography, Neural, Hybrid)', () => 
     );
     expect(runSpy).toHaveBeenCalledTimes(2);
 
+    // Every frame in between stays without a BEFORE reference, not only the ones the model reads...
+    classical.clearReferenceFrame();
+    for (let t = 1685; t < 6000; t += 85) {
+      await hybrid.processFrameLike(startFrame, makeCtx({ timestamp: t, corners }));
+      expect(classical.hasReferenceFrame()).toBe(false);
+    }
+    // ...but a board the model can never read must not block the game forever
+    for (let t = 6200; t < 7500; t += 85) {
+      await hybrid.processFrameLike(startFrame, makeCtx({ timestamp: t, corners }));
+    }
+    expect(classical.hasReferenceFrame()).toBe(true);
+
     await hybrid.dispose();
   });
 });
-
-

@@ -733,6 +733,15 @@ export class LegalMoveTracker {
     // 3. Neural engine proposes a legal move
     if (probRaw.kind === 'MOVE_CANDIDATE' && probRaw.bestCandidate) {
       // Disagreement on two different legal moves -> never guess; escalate to Hydrogen
+      // (a physical diff cannot tell which piece a pawn became: trust the neural read for that)
+      const probMove = probRaw.bestCandidate.move;
+      const diffMove = diffRaw.bestCandidate?.move;
+      const differsOnlyByPromotionPiece =
+        diffRaw.kind === 'MOVE_CANDIDATE' &&
+        Boolean(probMove.promotion && diffMove?.promotion) &&
+        probMove.from === diffMove?.from &&
+        probMove.to === diffMove?.to;
+      if (differsOnlyByPromotionPiece) return probRaw;
       if (diffRaw.kind === 'MOVE_CANDIDATE') {
         return {
           kind: 'AMBIGUOUS',

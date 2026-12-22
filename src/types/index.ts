@@ -313,7 +313,8 @@ export interface PlatformAdapter {
   submitMove(uci: string): Promise<void>;
   resign(): Promise<void>;
   abort(): Promise<void>;
-  offerDraw(): Promise<void>;
+  /** Offer (or accept) a draw. A local bot answers at once: resolves to whether it accepted. */
+  offerDraw(): Promise<boolean | void>;
   /** Subscribe to platform events. Returns an unsubscribe function. */
   onEvent(cb: PlatformEventCallback): () => void;
 }
@@ -590,6 +591,18 @@ export interface GameSyncSnapshot {
   > | null;
   /** True if TIME_SCRAMBLE manual override mode is currently active. */
   isTimeScramble: boolean;
+  /** Wall-clock time the platform last reported `clock` (anchor for local countdown display). */
+  clockUpdatedAtMs?: number | null;
+  /**
+   * A move that is still standing on the board but was deliberately NOT sent: the player
+   * canceled it, or the platform refused it. It will not be auto-sent again.
+   */
+  heldMove?: { move: MoveDetail; reason: 'canceled' | 'rejected' } | null;
+  /**
+   * True after a takeback / history rewrite while the physical board still shows the old
+   * position. Move detection is paused until the board matches `currentFen` again.
+   */
+  awaitingBoardRestore?: boolean;
 }
 
 export type GameSyncOutputAction =

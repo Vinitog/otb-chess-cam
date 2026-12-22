@@ -513,7 +513,8 @@ export async function clearNeuralModelCache(url = CHESSCAM_MODEL_V5_URL): Promis
   }
 }
 
-const MODEL_FETCH_TIMEOUT_MS = 60_000;
+/** Give up when no bytes arrive for this long (a slow but moving download may take minutes). */
+const MODEL_FETCH_TIMEOUT_MS = 45_000;
 
 /**
  * Verify downloaded or cached TFLite model bytes:
@@ -571,10 +572,13 @@ async function fetchModelBytesWithProgress(
 ): Promise<Uint8Array> {
   const controller = new AbortController();
   let timedOut = false;
-  const timeoutId = setTimeout(() => {
-    timedOut = true;
-    controller.abort(new Error(`Neural model download timed out after ${Math.round(timeoutMs / 1000)}s`));
-  }, timeoutMs);
+  const timeoutMessage = `Neural model download stalled for ${Math.round(timeoutMs / 1000)}s`;
+  const startStallTimer = () =>
+    setTimeout(() => {
+      timedOut = true;
+      controller.abort(new Error(timeoutMessage));
+    }, timeoutMs);
+  let timeoutId = startStallTimer();
 
   let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
   try {
@@ -600,6 +604,8 @@ async function fetchModelBytesWithProgress(
       const { done, value } = await reader.read();
       if (done) break;
       if (value) {
+        clearTimeout(timeoutId);
+        timeoutId = startStallTimer();
         chunks.push(value);
         loaded += value.byteLength;
         onProgress?.(loaded, Math.max(totalBytes, loaded));
@@ -622,7 +628,7 @@ async function fetchModelBytesWithProgress(
       }
     }
     if (timedOut) {
-      throw new Error(`Neural model download timed out after ${Math.round(timeoutMs / 1000)}s`);
+      throw new Error(timeoutMessage);
     }
     throw err;
   } finally {

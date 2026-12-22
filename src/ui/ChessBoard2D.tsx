@@ -316,6 +316,13 @@ const PIECE_ARIA_LABELS: Readonly<Record<PieceClassId, string>> = {
   [PieceClassIndex.bK]: 'Black King',
 };
 
+const PROMOTION_CHOICES = [
+  { piece: 'q', label: 'queen', white: PieceClassIndex.wQ, black: PieceClassIndex.bQ },
+  { piece: 'n', label: 'knight', white: PieceClassIndex.wN, black: PieceClassIndex.bN },
+  { piece: 'r', label: 'rook', white: PieceClassIndex.wR, black: PieceClassIndex.bR },
+  { piece: 'b', label: 'bishop', white: PieceClassIndex.wB, black: PieceClassIndex.bB },
+] as const;
+
 const ARROW_COLOR_MAP: Record<BoardArrow['color'], string> = {
   amber: '#f59e0b',
   cyan: '#38bdf8',
@@ -347,6 +354,8 @@ export function ChessBoard2D({
   interactionHint,
 }: ChessBoard2DProps) {
   const [selectedSquare, setSelectedSquare] = useState<SquareName | null>(null);
+  /** Destination awaiting a promotion piece choice. */
+  const [promotionSquare, setPromotionSquare] = useState<SquareName | null>(null);
   const [glideState, setGlideState] = useState<GlideTransitionState>(() => ({
     prevFen: fen,
     prevOrientation: orientation,
@@ -356,7 +365,17 @@ export function ChessBoard2D({
 
   useEffect(() => {
     setSelectedSquare(null);
+    setPromotionSquare(null);
   }, [fen, interactive]);
+
+  useEffect(() => {
+    if (!promotionSquare) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setPromotionSquare(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [promotionSquare]);
 
   if (glideState.prevFen !== fen || glideState.prevOrientation !== orientation) {
     const nextGlides =
@@ -394,10 +413,7 @@ export function ChessBoard2D({
     if (!activeSelectedSquare) return map;
     for (const m of legalMoves) {
       if (m.from === activeSelectedSquare) {
-        // Prefer Queen promotion as default click target
-        if (!map.has(m.to) || m.promotion === 'q') {
-          map.set(m.to, m);
-        }
+        if (!map.has(m.to)) map.set(m.to, m);
       }
     }
     return map;
@@ -415,6 +431,10 @@ export function ChessBoard2D({
 
     if (activeSelectedSquare && legalTargets.has(sq)) {
       const move = legalTargets.get(sq)!;
+      if (move.promotion) {
+        setPromotionSquare(sq);
+        return;
+      }
       setSelectedSquare(null);
       onMoveUci(move.uci);
       return;
@@ -512,6 +532,23 @@ export function ChessBoard2D({
       return null;
     }
   }, [arrow, orientation]);
+
+  // Choices run from the promotion square back toward the player, queen first
+  const promotionPicker = useMemo(() => {
+    if (!promotionSquare || !activeSelectedSquare) return null;
+    const { row, col } = squareToVisualPos(promotionSquare, orientation);
+    const isWhite = promotionSquare.endsWith('8');
+    const options = PROMOTION_CHOICES.flatMap((choice) => {
+      const move = legalMoves.find(
+        (m) =>
+          m.from === activeSelectedSquare && m.to === promotionSquare && m.promotion === choice.piece
+      );
+      return move
+        ? [{ uci: move.uci, label: choice.label, pieceId: isWhite ? choice.white : choice.black }]
+        : [];
+    });
+    return { col, fromTop: row === 0, options };
+  }, [promotionSquare, activeSelectedSquare, legalMoves, orientation]);
 
   const spotlightActive = spotlightMismatch && mismatchSet.size > 0;
   const themeClass = `board-theme-${boardTheme}`;
@@ -660,6 +697,38 @@ export function ChessBoard2D({
               fillOpacity="0.94"
             />
           </svg>
+        )}
+
+        {promotionPicker && (
+          <div
+            className="promotion-scrim"
+            role="dialog"
+            aria-label="Choose promotion piece"
+            onClick={() => setPromotionSquare(null)}
+          >
+            <div
+              className={`promotion-column ${promotionPicker.fromTop ? 'from-top' : 'from-bottom'}`}
+              style={{ left: `${promotionPicker.col * 12.5}%` }}
+            >
+              {promotionPicker.options.map((opt, i) => (
+                <button
+                  key={opt.uci}
+                  type="button"
+                  className="promotion-choice"
+                  autoFocus={i === 0}
+                  aria-label={`Promote to ${opt.label}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setPromotionSquare(null);
+                    setSelectedSquare(null);
+                    onMoveUci?.(opt.uci);
+                  }}
+                >
+                  <PieceSvg pieceId={opt.pieceId} />
+                </button>
+              ))}
+            </div>
+          </div>
         )}
       </div>
 

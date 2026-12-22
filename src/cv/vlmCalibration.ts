@@ -4262,7 +4262,8 @@ export function summarizeShadowComparisons(
  * ========================================================================== */
 
 const DEFAULT_HEALTH_TIMEOUT_MS = 10_000;
-const DEFAULT_VISION_PROXY_TIMEOUT_MS = 45_000;
+/** Must outlast the proxy's own 48 s deadline plus overhead, or paid answers are thrown away. */
+const DEFAULT_VISION_PROXY_TIMEOUT_MS = 52_000;
 
 function createLinkedAbortTimeout(
   timeoutMs: number,

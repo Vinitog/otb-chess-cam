@@ -243,6 +243,18 @@ describe('LegalMoveTracker — Probabilistic (64x13) mode', () => {
     expect(nRes.isStable).toBe(true);
   });
 
+  it('accepts an underpromotion in hybrid mode: the diff only knows that a pawn promoted', () => {
+    const fen = '8/4P2k/8/8/8/8/8/4K3 w - - 0 1';
+    const tracker = new LegalMoveTracker(fen, { stabilityMs: 300 });
+    const promoN = resolveUciMove(fen, 'e7e8n')!;
+    const diffScores = new Array<number>(64).fill(0.02);
+    diffScores[squareToIndex('e7')] = 0.9;
+    diffScores[squareToIndex('e8')] = 0.9;
+    const res = tracker.evaluateFrame({ ...makeProbObs(100, probsFromFen(promoN.fenAfter)), diffScores });
+    expect(res.kind).toBe('MOVE_CANDIDATE');
+    expect(res.bestCandidate?.move.uci).toBe('e7e8n');
+  });
+
   it('verifies opponent castling in both king-first and rook-first orders and flags mismatches', () => {
     const prevFen = 'r3k2r/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1';
     const expected = resolveUciMove(prevFen, 'e8g8')!;

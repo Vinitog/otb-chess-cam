@@ -1,4 +1,4 @@
-const CACHE_NAME = 'otb-chess-cam-v10';
+const CACHE_NAME = 'otb-chess-cam-v11';
 const ASSET_CACHE_NAME = 'otb-chess-cam-assets-v1';
 const APP_SHELL = ['/', '/index.html', '/manifest.webmanifest', '/icon.svg'];
 const PRESERVED_CACHES = new Set([

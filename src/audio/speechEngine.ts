@@ -155,6 +155,9 @@ export const DEFAULT_AUDIO_SETTINGS: AudioFeedbackSettings = {
   volume: 0.9,
 };
 
+/** After falling back to the system voice, try the selected voice again after this long. */
+const VOICE_FALLBACK_RETRY_MS = 3 * 60_000;
+
 const PRIORITY_RANK: Record<AudioCuePriority, number> = {
   low: 1,
   normal: 2,
@@ -299,6 +302,7 @@ export class AudioFeedbackManager implements AudioCueHandler {
   private alternateVoice: SpeechSynthesisVoiceLike | null = null;
   /** 0 = selectedVoice, 1 = OS untouched default (voice=null, lang=''), 2 = alternate English voice */
   private voiceFallbackStage = 0;
+  private voiceFallbackAtMs = 0;
   private avoidExplicitVoice = false;
   private lastSpeechError: string | null = null;
   private lastSpeechErrorAtMs = 0;
@@ -866,6 +870,16 @@ export class AudioFeedbackManager implements AudioCueHandler {
       }
     }
 
+    // A TTS hiccup must not cost the player their chosen voice and speed for the rest of the session.
+    if (
+      this.voiceFallbackStage !== 0 &&
+      !retriedWithDefaultVoice &&
+      Date.now() - this.voiceFallbackAtMs >= VOICE_FALLBACK_RETRY_MS
+    ) {
+      this.voiceFallbackStage = 0;
+      this.avoidExplicitVoice = false;
+    }
+
     if (!this.selectedVoice && this.voiceFallbackStage === 0) {
       this.refreshVoice();
     }
@@ -965,6 +979,7 @@ export class AudioFeedbackManager implements AudioCueHandler {
       });
       if (willRetryWithFallback && nextStage !== null) {
         this.voiceFallbackStage = nextStage;
+        this.voiceFallbackAtMs = Date.now();
         this.avoidExplicitVoice = nextStage === 1;
         this.speakInternal(trimmed, { ...options, cancelPending: false }, true);
       }

@@ -168,6 +168,8 @@ export type Maia3RuntimePatch = Partial<
 interface PendingWorkerRequest<T = unknown> {
   resolve: (value: T) => void;
   reject: (err: Error) => void;
+  /** Restart the request's timeout because the worker reported progress. */
+  keepAlive?: () => void;
 }
 
 /* ============================================================================
@@ -227,6 +229,7 @@ export class Maia3PlatformAdapter implements PlatformAdapter {
 
   // Async turn control & latest Maia-3 telemetry
   private turnToken = 0;
+  private startSeq = 0;
   private thinkingTimerId: ReturnType<typeof setTimeout> | null = null;
   private lastEval: Maia3ValueEval | null = null;
   private lastTopMoves: Maia3ScoredMove[] = [];
@@ -543,6 +546,7 @@ export class Maia3PlatformAdapter implements PlatformAdapter {
     // Stop any previous game cleanly before starting a new one
     this.cancelPendingTurn();
     this.stopClockTicker();
+    const startSeq = ++this.startSeq;
 
     if (config.elo !== undefined) {
       this.maiaElo = clampMaia3Elo(config.elo);
@@ -556,6 +560,12 @@ export class Maia3PlatformAdapter implements PlatformAdapter {
       await this.connect();
     } else if (needsReload) {
       await this.preloadModel();
+    }
+    // The model can take a while to load; only the latest start request may create a game.
+    if (startSeq !== this.startSeq) {
+      throw Object.assign(new Error('Superseded by a newer game request.'), {
+        code: 'SUPERSEDED',
+      });
     }
 
     const initialFen =
@@ -716,6 +726,14 @@ export class Maia3PlatformAdapter implements PlatformAdapter {
     void this.scheduleMaiaMove();
   }
 
+  /** Ask Maia for its move again after a failed inference left the bot stuck on its turn. */
+  public retryTurn(): void {
+    if (!this.gameId || !this.chess || this.status !== 'started') return;
+    if (this.chess.turn() === this.playerColor) return;
+    this.cancelPendingTurn();
+    void this.scheduleMaiaMove();
+  }
+
   public async resign(): Promise<void> {
     if (!this.gameId || this.status !== 'started') return;
     const opponentColor: PlayerColor = this.playerColor === 'w' ? 'b' : 'w';
@@ -732,6 +750,7 @@ export class Maia3PlatformAdapter implements PlatformAdapter {
    * without emitting a gameOver event or disposing the loaded ONNX worker.
    */
   public stopGame(): void {
+    this.startSeq += 1;
     this.cancelPendingTurn();
     this.stopClockTicker();
     this.gameId = null;
@@ -744,8 +763,9 @@ export class Maia3PlatformAdapter implements PlatformAdapter {
     this.lastTopMoves = [];
   }
 
-  public async offerDraw(): Promise<void> {
-    if (!this.gameId || !this.chess || this.status !== 'started') return;
+  /** Offer Maia a draw. Resolves to whether it accepted. */
+  public async offerDraw(): Promise<boolean> {
+    if (!this.gameId || !this.chess || this.status !== 'started') return false;
 
     // Accept draw if position is drawable or Maia is not clearly winning
     const maiaColor: PlayerColor = this.playerColor === 'w' ? 'b' : 'w';
@@ -757,6 +777,7 @@ export class Maia3PlatformAdapter implements PlatformAdapter {
 
     if (maiaWinProb <= 0.55) {
       this.finishGame('draw', undefined, 'Draw agreed');
+      return true;
     } else {
       // Politely decline draw when Maia is clearly better
       this.emit({
@@ -768,6 +789,7 @@ export class Maia3PlatformAdapter implements PlatformAdapter {
         status: 'started',
         drawOfferBy: null,
       });
+      return false;
     }
   }
 
@@ -1234,6 +1256,9 @@ export class Maia3PlatformAdapter implements PlatformAdapter {
     if (!msg || typeof msg !== 'object') return;
 
     if (msg.type === 'progress') {
+      // A slow download that is still moving is not a hang: every progress message restarts the
+      // load timeout.
+      for (const pending of this.pendingRequests.values()) pending.keepAlive?.();
       this.updateLoadProgress(msg.progress);
       return;
     }
@@ -1282,7 +1307,22 @@ export class Maia3PlatformAdapter implements PlatformAdapter {
         }
       };
 
+      const startTimer = () => {
+        clearTimer();
+        if (!(effectiveTimeoutMs > 0 && Number.isFinite(effectiveTimeoutMs))) return;
+        timer = setTimeout(() => {
+          timer = null;
+          if (!this.pendingRequests.has(request.requestId)) return;
+          const timeoutMsg =
+            request.type === 'init'
+              ? `No progress for ${Math.round(effectiveTimeoutMs / 1000)}s. Check your connection and try again.`
+              : `Maia-3 worker ${request.type} request timed out after ${effectiveTimeoutMs}ms`;
+          this.handleWorkerCrash(worker, timeoutMsg);
+        }, effectiveTimeoutMs);
+      };
+
       this.pendingRequests.set(request.requestId, {
+        keepAlive: request.type === 'init' ? startTimer : undefined,
         resolve: (value: unknown) => {
           clearTimer();
           resolve(value as T);
@@ -1293,14 +1333,7 @@ export class Maia3PlatformAdapter implements PlatformAdapter {
         },
       });
 
-      if (effectiveTimeoutMs > 0 && Number.isFinite(effectiveTimeoutMs)) {
-        timer = setTimeout(() => {
-          timer = null;
-          if (!this.pendingRequests.has(request.requestId)) return;
-          const timeoutMsg = `Maia-3 worker ${request.type} request timed out after ${effectiveTimeoutMs}ms`;
-          this.handleWorkerCrash(worker, timeoutMsg);
-        }, effectiveTimeoutMs);
-      }
+      startTimer();
 
       try {
         worker.postMessage(request);

@@ -1,5 +1,6 @@
 import type {
   PlatformEvent,
+  PlayerColor,
 } from '../../types/index.ts';
 import {
   STARTING_FEN,
@@ -16,6 +17,7 @@ import {
 
 import {
   DEFAULT_BOARD_SETUP_CHECK,
+  DEFAULT_OPPONENT_STATUS,
   type PlatformId,
 } from './types.ts';
 
@@ -23,6 +25,67 @@ import type { ControllerCtx } from './context.ts';
 import type { GameSyncStateMachine } from '../../core/gameSyncStateMachine.ts';
 import type { Maia3PlatformAdapter } from '../../platform/maia3.ts';
 import type { LichessPlatformAdapter } from '../../platform/lichess.ts';
+
+/** Shown while a dropped Lichess stream is being reopened; cleared once it is back. */
+export const RECONNECTING_NOTICE = 'Connection interrupted. Reconnecting…';
+
+/**
+ * Mirror draw offers, takeback requests and "opponent left" into UI state, and say new ones aloud:
+ * the player is looking at the wooden board, not the phone.
+ */
+function trackOpponentStatus(ctx: ControllerCtx, event: PlatformEvent, playerColor: PlayerColor) {
+  const prev = ctx.opponentStatusRef.current;
+  let next = prev;
+  if (event.type === 'gameStart' || event.type === 'gameOver') {
+    next = DEFAULT_OPPONENT_STATUS;
+  } else if (event.type === 'gameState') {
+    const offersDraw = event.drawOfferBy != null && event.drawOfferBy !== playerColor;
+    next = {
+      ...prev,
+      offersDraw,
+      drawOfferSent: event.drawOfferBy === playerColor,
+      requestsTakeback: event.takebackOfferBy != null && event.takebackOfferBy !== playerColor,
+    };
+  } else if (event.type === 'opponentGone') {
+    next = {
+      ...prev,
+      gone: event.gone
+        ? {
+            claimAtMs:
+              event.claimWinInSeconds === undefined
+                ? null
+                : Date.now() + event.claimWinInSeconds * 1000,
+          }
+        : null,
+    };
+  }
+  if (
+    next.offersDraw === prev.offersDraw &&
+    next.requestsTakeback === prev.requestsTakeback &&
+    next.drawOfferSent === prev.drawOfferSent &&
+    next.gone === prev.gone
+  ) {
+    return;
+  }
+  ctx.setOpponentStatus(next);
+
+  const text =
+    next.offersDraw && !prev.offersDraw
+      ? 'Your opponent offers a draw.'
+      : next.requestsTakeback && !prev.requestsTakeback
+        ? 'Your opponent asks to take back a move.'
+        : next.gone && !prev.gone
+          ? 'Your opponent left the game.'
+          : null;
+  if (text) {
+    ctx.audioManagerRef.current?.playCue({
+      type: 'GAME_EVENT',
+      text,
+      priority: 'high',
+      timestamp: Date.now(),
+    });
+  }
+}
 
 /**
  * Apply one Maia-3 / Lichess platform event: connection + error UI, gameStart orientation/corners/reference anchoring and setup-check scheduling, adapter-derived state, then feed the state machine.
@@ -57,6 +120,9 @@ export function handlePlatformEvent(ctx: ControllerCtx, scope: { maia: Maia3Plat
     setPlatformStatusText,
     setPlatformError,
     setIsSeeking,
+    setPlatformIdState,
+    setBotMoveFailed,
+    setGameNotice,
     setMaiaEval,
     setMaiaTopMoves,
     setMaiaUsingFallback,
@@ -71,7 +137,25 @@ export function handlePlatformEvent(ctx: ControllerCtx, scope: { maia: Maia3Plat
   const { executeSyncActions, syncSnapshot, speakSystemError } = ctx.ports;
   const { maia, lichess, sm } = scope;
 
+  // An online game the player asked for (seek, challenge, invite) can start after they wandered off
+  // to the other tab. Follow it rather than leaving them absent from a running game.
+  if (
+    source === 'lichess' &&
+    platformIdRef.current !== 'lichess' &&
+    event.type === 'gameStart' &&
+    sm.getSnapshot().phase === 'IDLE'
+  ) {
+    maia.stopGame();
+    platformIdRef.current = 'lichess';
+    setPlatformIdState('lichess');
+    setPlatformConnected(true);
+  }
   if (source !== platformIdRef.current) return;
+
+  if (event.type === 'gameState' || event.type === 'gameStart' || event.type === 'gameOver') {
+    setBotMoveFailed(false);
+  }
+  if (event.type === 'gameStart') setGameNotice(null);
 
   if (event.type === 'connected') {
     setPlatformConnected(true);
@@ -96,7 +180,13 @@ export function handlePlatformEvent(ctx: ControllerCtx, scope: { maia: Maia3Plat
         setPlatformError(event.message);
         speakSystemError(`Maia 3 model could not load. ${event.message}`, 'high');
       }
+    } else if (event.code?.endsWith('_RECONNECTING')) {
+      // Self-healing hiccup: show it, but do not read a technical message aloud mid-game
+      setPlatformError(RECONNECTING_NOTICE);
     } else {
+      if (event.code === 'MAIA3_INFERENCE_FAILED' || event.code === 'MAIA3_ILLEGAL_OUTPUT') {
+        setBotMoveFailed(true);
+      }
       setPlatformError(event.message);
       speakSystemError(event.message, 'urgent');
     }
@@ -170,6 +260,9 @@ export function handlePlatformEvent(ctx: ControllerCtx, scope: { maia: Maia3Plat
         checkedAtMs: boardSetupCheckRef.current.checkedAtMs || Date.now(),
         source: boardSetupCheckRef.current.source ?? 'cached_precheck',
       });
+      // The pre-game check vouches for this game only: after a rematch the pieces are elsewhere.
+      verifiedSetupFingerprintRef.current = null;
+      verifiedSetupFrameRef.current = null;
     } else if (
       isBoardCalibratedRef.current &&
       aiVisionSettingsRef.current.autoEscalateOnUncertain &&
@@ -201,6 +294,7 @@ export function handlePlatformEvent(ctx: ControllerCtx, scope: { maia: Maia3Plat
   }
 
   const actions = sm.onPlatformEvent(event, Date.now());
+  trackOpponentStatus(ctx, event, sm.getSnapshot().playerColor);
   if (event.type === 'moveRejected') {
     const rolledSnap = sm.getSnapshot();
     if (

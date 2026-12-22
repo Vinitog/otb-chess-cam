@@ -249,6 +249,7 @@ export async function runStartSetupCheckImpl(
 
   // 3) Cloud VLM escalation (low reasoning effort -> ~3-5s)
   const triggerReason = `${baseReason}:${localCheck.reason}`;
+  const priorCheck = boardSetupCheckRef.current;
   aiVisionBusyRef.current = true;
   lastSetupCheckAtRef.current = Date.now();
   setAiVisionBusy('resync');
@@ -356,15 +357,23 @@ export async function runStartSetupCheckImpl(
           pendingStartSetupCheckGameIdRef.current = latestSnap.gameId;
         }
       } else {
-        setBoardSetupCheck(
-          isRecheck
-            ? {
-                ...boardSetupCheckRef.current,
-                status: 'mismatch',
-                checkedAtMs: Date.now(),
-              }
-            : DEFAULT_BOARD_SETUP_CHECK
-        );
+        if (isRecheck) {
+          // This view of the board could not be read. Remember it so the auto-recheck waits for the
+          // next physical change instead of paying for the same unreadable picture every 4 s.
+          setupMismatchFingerprintRef.current = boardFp;
+          setupRecheckChangedSinceMsRef.current = null;
+          setBoardSetupCheck({
+            ...boardSetupCheckRef.current,
+            status: 'mismatch',
+            hint:
+              priorCheck.status === 'mismatch' && priorCheck.hint
+                ? priorCheck.hint
+                : 'Could not see the whole board clearly.',
+            checkedAtMs: Date.now(),
+          });
+        } else {
+          setBoardSetupCheck(DEFAULT_BOARD_SETUP_CHECK);
+        }
         if (!isRecheck && isPreGame && pendingStartGameConfigRef.current) {
           maybeAutoLaunchPending();
         }

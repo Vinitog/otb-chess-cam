@@ -1179,3 +1179,116 @@ describe('Maia3PlatformAdapter hardening & recovery', () => {
 });
 
 
+
+describe('Maia3PlatformAdapter — slow downloads, double starts and stuck turns', () => {
+  const heuristic = async ({ fen }: { fen: string }) =>
+    selectHeuristicFallbackMove(fen, 1500, { rng: () => 0.5 });
+
+  it('does not time out while the model download keeps making progress', async () => {
+    vi.useFakeTimers();
+    try {
+      const spec = MAIA3_MODELS['23m'];
+      const worker = new MockMaia3Worker({
+        onInit: (req, emit) => {
+          let n = 0;
+          const timer = setInterval(() => {
+            n += 1;
+            if (n < 10) {
+              emit({
+                type: 'progress',
+                progress: {
+                  status: 'downloading',
+                  percent: n * 10,
+                  loadedBytes: n,
+                  totalBytes: spec.approxBytes,
+                  fromCache: false,
+                  modelTier: req.modelTier,
+                  provider: null,
+                },
+              });
+              return;
+            }
+            clearInterval(timer);
+            emit({
+              type: 'ready',
+              requestId: req.requestId,
+              modelTier: req.modelTier,
+              provider: 'wasm',
+              fromCache: false,
+            });
+          }, 80);
+        },
+      });
+      const adapter = new Maia3PlatformAdapter({ workerFactory: () => worker, initTimeoutMs: 100 });
+      const load = adapter.preloadModel('23m');
+      await vi.advanceTimersByTimeAsync(1000);
+      await load;
+      expect(adapter.getLoadProgress().status).toBe('ready');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('starts one game when Start is tapped twice while the model loads', async () => {
+    let finishLoad = () => {};
+    const worker = new MockMaia3Worker({
+      onInit: (req, emit) => {
+        finishLoad = () =>
+          emit({
+            type: 'ready',
+            requestId: req.requestId,
+            modelTier: req.modelTier,
+            provider: 'wasm',
+            fromCache: true,
+          });
+      },
+    });
+    const adapter = new Maia3PlatformAdapter({ workerFactory: () => worker });
+    const starts: PlatformEvent[] = [];
+    adapter.onEvent((e) => {
+      if (e.type === 'gameStart') starts.push(e);
+    });
+    const first = adapter.startGame({ mode: 'ai', color: 'white' }).catch((e: unknown) => e);
+    const second = adapter.startGame({ mode: 'ai', color: 'white' });
+    await Promise.resolve();
+    finishLoad();
+    expect(await first).toMatchObject({ code: 'SUPERSEDED' });
+    await second;
+    expect(starts).toHaveLength(1);
+    await adapter.disconnect();
+  });
+
+  it('can retry its move after a failed inference', async () => {
+    let fail = true;
+    const adapter = new Maia3PlatformAdapter({
+      predictor: async (params) => {
+        if (fail) throw new Error('boom');
+        return heuristic(params);
+      },
+      thinkingDelayMs: 0,
+    });
+    const events: PlatformEvent[] = [];
+    adapter.onEvent((e) => events.push(e));
+    await adapter.startGame({ mode: 'ai', color: 'black' });
+    await vi.waitFor(() =>
+      expect(events.some((e) => e.type === 'error' && e.code === 'MAIA3_INFERENCE_FAILED')).toBe(true)
+    );
+    expect(adapter.getMoves()).toEqual([]);
+    fail = false;
+    adapter.retryTurn();
+    await vi.waitFor(() => expect(adapter.getMoves()).toHaveLength(1));
+    // Now it is the player's turn: retrying must not make Maia move for them
+    adapter.retryTurn();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(adapter.getMoves()).toHaveLength(1);
+    await adapter.disconnect();
+  });
+
+  it('tells the caller whether a draw offer was accepted', async () => {
+    const adapter = new Maia3PlatformAdapter({ predictor: heuristic, thinkingDelayMs: 0 });
+    await adapter.startGame({ mode: 'ai', color: 'white' });
+    expect(await adapter.offerDraw()).toBe(true);
+    expect(await adapter.offerDraw()).toBe(false);
+    await adapter.disconnect();
+  });
+});

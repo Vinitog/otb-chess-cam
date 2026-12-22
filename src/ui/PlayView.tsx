@@ -8,8 +8,6 @@ import {
   ChevronUp,
   Clock,
   Copy,
-  Download,
-  ExternalLink,
   Flag,
   Globe,
   Hand,
@@ -50,7 +48,6 @@ import {
   buildLichessOpenUrl,
   buildPgnFileName,
   buildShareText,
-  CHESS_COM_ANALYSIS_URL,
   copyText,
   downloadTextFile,
   parseFriendInviteUrl,
@@ -59,10 +56,16 @@ import {
 } from './gameExport.ts';
 import {
   computeMaterialDifference,
-  formatGameStatus,
   formatMoveNumberPrefix,
   type CapturedPieceType,
 } from './materialUtils.ts';
+import { ConfirmSheet } from './ConfirmSheet.tsx';
+import { GameOverCard, VictoryConfetti } from './GameOverCard.tsx';
+import { MovesPanel } from './MovesPanel.tsx';
+import { findOpeningName } from './openings.ts';
+import { NoticeToast, OpponentRequests } from './OpponentRequests.tsx';
+import { intBetween, oneOf, usePersistentState } from './usePersistentState.ts';
+import { RECONNECTING_NOTICE } from './controller/platformEvents.ts';
 import type { BackLayer } from './backNavigation.ts';
 import type { OtbGameController } from './useOtbGameController.ts';
 
@@ -76,6 +79,13 @@ interface ScopedStartConfig {
   platformId: OtbGameController['platformId'];
   config: StartGameConfig;
 }
+
+type ColorChoice = 'white' | 'random' | 'black';
+const isColorChoice = oneOf<ColorChoice>('white', 'random', 'black');
+const isLichessMode = oneOf<'seek' | 'ai' | 'challenge'>('seek', 'ai', 'challenge');
+
+/** Time per half-move when a finished game replays itself. */
+const REPLAY_STEP_MS = 850;
 
 const PENDING_FRIEND_INVITE_KEY = 'overboard_pending_friend_invite_v1';
 
@@ -153,20 +163,20 @@ function readAndClearPendingFriendInvite(): FriendInviteParams | null {
   return null;
 }
 
-function describeEloPersona(elo: number): { tag: string; desc: string } {
+function describeEloPersona(elo: number): { glyph: string; tag: string; desc: string } {
   if (elo < 900) {
-    return { tag: 'Learning Partner', desc: 'Forgiving openings with occasional human oversights' };
+    return { glyph: '♟', tag: 'Learning Partner', desc: 'Forgiving openings with occasional human oversights' };
   }
   if (elo < 1200) {
-    return { tag: 'Casual Club', desc: 'Natural human openings & everyday tactics (Recommended)' };
+    return { glyph: '♞', tag: 'Casual Club', desc: 'Natural human openings & everyday tactics (Recommended)' };
   }
   if (elo < 1550) {
-    return { tag: 'Club Player', desc: 'Solid development, practical traps & active piece play' };
+    return { glyph: '♝', tag: 'Club Player', desc: 'Solid development, practical traps & active piece play' };
   }
   if (elo < 1900) {
-    return { tag: 'Tournament', desc: 'Sharp tactical calculation & patient endgame technique' };
+    return { glyph: '♜', tag: 'Tournament', desc: 'Sharp tactical calculation & patient endgame technique' };
   }
-  return { tag: 'Master', desc: 'Deep positional pressure with punishing precision' };
+  return { glyph: '♛', tag: 'Master', desc: 'Deep positional pressure with punishing precision' };
 }
 
 function moveToGhostPiece(move: MoveDetail): BoardGhostMove {
@@ -300,15 +310,43 @@ export function PlayView({
   const { snapshot } = controller;
 
   // Pre-game setup state
-  const [botColor, setBotColor] = useState<'white' | 'random' | 'black'>('white');
-  const [botTcIdx, setBotTcIdx] = useState<number>(1); // 15+10
-  const [lichessMode, setLichessMode] = useState<'seek' | 'ai' | 'challenge'>('seek');
+  const [botColor, setBotColor] = usePersistentState('overboard_bot_color', 'white', isColorChoice);
+  const [botTcIdx, setBotTcIdx] = usePersistentState(
+    'overboard_bot_clock',
+    1, // 15+10
+    intBetween(0, BOT_TIME_PRESETS.length - 1)
+  );
+  const [lichessMode, setLichessMode] = usePersistentState(
+    'overboard_lichess_mode',
+    'seek',
+    isLichessMode
+  );
   const [lichessRated, setLichessRated] = useState<boolean>(false);
-  const [lichessColor, setLichessColor] = useState<'white' | 'random' | 'black'>('random');
-  const [lichessSeekIdx, setLichessSeekIdx] = useState<number>(1);
-  const [lichessAiLevel, setLichessAiLevel] = useState<number>(3);
-  const [lichessAiTcIdx, setLichessAiTcIdx] = useState<number>(2);
-  const [lichessFriendTcIdx, setLichessFriendTcIdx] = useState<number>(1); // 15+10
+  const [lichessColor, setLichessColor] = usePersistentState(
+    'overboard_lichess_color',
+    'random',
+    isColorChoice
+  );
+  const [lichessSeekIdx, setLichessSeekIdx] = usePersistentState(
+    'overboard_lichess_seek_clock',
+    1,
+    intBetween(0, 2)
+  );
+  const [lichessAiLevel, setLichessAiLevel] = usePersistentState(
+    'overboard_lichess_ai_level',
+    3,
+    intBetween(1, 8)
+  );
+  const [lichessAiTcIdx, setLichessAiTcIdx] = usePersistentState(
+    'overboard_lichess_ai_clock',
+    2,
+    intBetween(0, LICHESS_AI_PRESETS.length - 1)
+  );
+  const [lichessFriendTcIdx, setLichessFriendTcIdx] = usePersistentState(
+    'overboard_lichess_friend_clock',
+    1, // 15+10
+    intBetween(0, LICHESS_FRIEND_PRESETS.length - 1)
+  );
   const [lichessFriend, setLichessFriend] = useState<string>('');
   const [showTokenInput, setShowTokenInput] = useState<boolean>(false);
   const [preGameCameraCollapsed, setPreGameCameraCollapsed] = useState<boolean>(false);
@@ -359,7 +397,7 @@ export function PlayView({
         // Ignore storage errors
       }
     }
-  }, [controller]);
+  }, [controller, setLichessColor, setLichessFriendTcIdx, setLichessMode]);
 
   // Clear saved invite once Lichess is connected and pre-filled
   useEffect(() => {
@@ -387,7 +425,11 @@ export function PlayView({
   const [showCameraModal, setShowCameraModal] = useState<boolean>(false);
   const [modalManualAdjust, setModalManualAdjust] = useState<boolean>(false);
   const [showMoreDrawer, setShowMoreDrawer] = useState<boolean>(false);
-  const [showMovesList, setShowMovesList] = useState<boolean>(false);
+  const [showResignConfirm, setShowResignConfirm] = useState<boolean>(false);
+  const [isStarting, setIsStarting] = useState<boolean>(false);
+  /** Half-moves shown on the board while looking back; null = live position. */
+  const [reviewPly, setReviewPly] = useState<number | null>(null);
+  const [replaying, setReplaying] = useState<boolean>(false);
   const [showLeaveGameConfirm, setShowLeaveGameConfirm] = useState<boolean>(false);
   /** Short-lived confirmation for export actions ("pgn", "id", "shared", "invite", ...). */
   const [exportFlash, setExportFlash] = useState<string | null>(null);
@@ -415,7 +457,6 @@ export function PlayView({
       setShowCameraModal(false);
       setModalManualAdjust(false);
       setShowLeaveGameConfirm(false);
-      setShowMovesList(false);
     } else {
       pendingAutoStartRef.current = null;
       setPendingAutoStartConfig(null);
@@ -428,8 +469,67 @@ export function PlayView({
   useEffect(() => {
     if (!isGameActive) {
       setShowMoreDrawer(false);
+      setShowResignConfirm(false);
     }
   }, [isGameActive]);
+
+  // Looking back never hides something new: any change in the game returns to the live board
+  const plyCount = snapshot.moveHistory.length;
+  const pendingOpponentUci = snapshot.pendingOpponent?.move.uci ?? null;
+  useEffect(() => {
+    setReviewPly(null);
+    setReplaying(false);
+  }, [plyCount, pendingOpponentUci, snapshot.gameId, snapshot.phase]);
+
+  useEffect(() => {
+    if (!replaying) return;
+    const timer = setTimeout(() => {
+      const next = (reviewPly ?? 0) + 1;
+      if (next >= plyCount) {
+        setReviewPly(null);
+        setReplaying(false);
+      } else {
+        setReviewPly(next);
+      }
+    }, REPLAY_STEP_MS);
+    return () => clearTimeout(timer);
+  }, [replaying, reviewPly, plyCount]);
+
+  const handleReview = (ply: number | null) => {
+    setReplaying(false);
+    setReviewPly(ply);
+  };
+
+  const handleToggleReplay = () => {
+    if (replaying) {
+      setReplaying(false);
+      return;
+    }
+    if (reviewPly === null) setReviewPly(0);
+    setReplaying(true);
+  };
+
+  // Arrow keys step through a finished game
+  const canStepWithKeys =
+    snapshot.phase === 'GAME_OVER' && plyCount > 0 && !showCameraModal && !showLeaveGameConfirm;
+  useEffect(() => {
+    if (!canStepWithKeys) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+      const field = 'input, select, textarea, dialog, [role="dialog"]';
+      if (e.target instanceof Element && e.target.closest(field)) return;
+      e.preventDefault();
+      setReplaying(false);
+      setReviewPly((prev) => {
+        const next = (prev ?? plyCount) + (e.key === 'ArrowLeft' ? -1 : 1);
+        return next >= plyCount ? null : Math.max(0, next);
+      });
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [canStepWithKeys, plyCount]);
+
+  const openingName = useMemo(() => findOpeningName(snapshot.moveHistory), [snapshot.moveHistory]);
 
   useEffect(() => {
     if (
@@ -471,11 +571,13 @@ export function PlayView({
 
   // Escape key closes PlayView modals cleanly
   useEffect(() => {
-    if (!showCameraModal && !showLeaveGameConfirm) return;
+    if (!showCameraModal && !showLeaveGameConfirm && !showResignConfirm) return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
       if (showLeaveGameConfirm) {
         setShowLeaveGameConfirm(false);
+      } else if (showResignConfirm) {
+        setShowResignConfirm(false);
       } else if (modalManualAdjust) {
         setModalManualAdjust(false);
       } else if (showCameraModal) {
@@ -484,7 +586,7 @@ export function PlayView({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [showCameraModal, showLeaveGameConfirm, modalManualAdjust]);
+  }, [showCameraModal, showLeaveGameConfirm, showResignConfirm, modalManualAdjust]);
 
   // Auto-dismiss non-error, non-actionable transient AI sync feedback after 3.8s
   const rawAiSyncResult = controller.aiVisionLastResult;
@@ -599,6 +701,13 @@ export function PlayView({
         }
       }
 
+      if (showResignConfirm) {
+        layers.push({
+          id: 'resign-confirm',
+          onBack: () => setShowResignConfirm(false),
+        });
+      }
+
       if (showLeaveGameConfirm) {
         layers.push({
           id: 'leave-game-confirm',
@@ -625,6 +734,7 @@ export function PlayView({
     showMoreDrawer,
     showCameraModal,
     modalManualAdjust,
+    showResignConfirm,
     showLeaveGameConfirm,
   ]);
 
@@ -636,9 +746,16 @@ export function PlayView({
     }
   }, [snapshot.currentFen]);
 
+  const isReviewing = reviewPly !== null && reviewPly < plyCount;
+  const shownFen = isReviewing
+    ? reviewPly === 0
+      ? snapshot.moveHistory[0].fenBefore
+      : snapshot.moveHistory[reviewPly - 1].fenAfter
+    : snapshot.currentFen;
+
   const materialDiff = useMemo(
-    () => computeMaterialDifference(snapshot.currentFen),
-    [snapshot.currentFen]
+    () => computeMaterialDifference(shownFen),
+    [shownFen]
   );
 
   const playerIsWhite = snapshot.playerColor === 'w';
@@ -700,9 +817,9 @@ export function PlayView({
   );
 
   const lastMove = useMemo(() => {
-    const last = snapshot.moveHistory[snapshot.moveHistory.length - 1];
+    const last = snapshot.moveHistory[(isReviewing ? reviewPly : plyCount) - 1];
     return last ? { from: last.from, to: last.to } : null;
-  }, [snapshot.moveHistory]);
+  }, [snapshot.moveHistory, isReviewing, reviewPly, plyCount]);
 
   const pendingMoveSquares = useMemo(() => {
     if (snapshot.pendingOpponent) {
@@ -720,16 +837,9 @@ export function PlayView({
     return null;
   }, [snapshot.pendingOpponent, snapshot.pendingOutgoing]);
 
-  const opponentClockMs = snapshot.clock
-    ? playerIsWhite
-      ? snapshot.clock.btimeMs
-      : snapshot.clock.wtimeMs
-    : null;
-  const playerClockMs = snapshot.clock
-    ? playerIsWhite
-      ? snapshot.clock.wtimeMs
-      : snapshot.clock.btimeMs
-    : null;
+  const clock = controller.liveClock;
+  const opponentClockMs = clock ? (playerIsWhite ? clock.btimeMs : clock.wtimeMs) : null;
+  const playerClockMs = clock ? (playerIsWhite ? clock.wtimeMs : clock.btimeMs) : null;
 
   const opponentTurnActive =
     isGameActive &&
@@ -784,22 +894,11 @@ export function PlayView({
     flashExport('download');
   };
 
-  /** Chess.com has no deep-link import: copy the PGN, then open its analysis board to paste. */
-  const handleOpenChessCom = () => {
-    void handleCopyPgn();
+  /** Start once: the button stays busy while the bot engine loads or Lichess answers. */
+  const runStart = (config: StartGameConfig) => {
+    setIsStarting(true);
+    void controller.startGame(config).finally(() => setIsStarting(false));
   };
-
-  const movePairs = useMemo(() => {
-    const pairs: Array<{ num: number; white?: string; black?: string }> = [];
-    for (let i = 0; i < snapshot.moveHistory.length; i += 2) {
-      pairs.push({
-        num: Math.floor(i / 2) + 1,
-        white: snapshot.moveHistory[i]?.san,
-        black: snapshot.moveHistory[i + 1]?.san,
-      });
-    }
-    return pairs;
-  }, [snapshot.moveHistory]);
 
   const launchOrQueueGame = (
     platformId: OtbGameController['platformId'],
@@ -824,7 +923,7 @@ export function PlayView({
     }
     pendingAutoStartRef.current = null;
     setPendingAutoStartConfig(null);
-    void controller.startGame(config);
+    runStart(config);
   };
 
   const handlePreGameAutoLocked = () => {
@@ -842,7 +941,7 @@ export function PlayView({
       pendingAutoStartRef.current = null;
       setPendingAutoStartConfig(null);
       if (queued.platformId === platformIdRef.current) {
-        void controller.startGame(queued.config);
+        runStart(queued.config);
         return;
       }
     }
@@ -953,7 +1052,7 @@ export function PlayView({
   const handleRematch = () => {
     const last = lastStartConfigRef.current;
     if (last && last.platformId === controller.platformId) {
-      void controller.startGame(last.config);
+      runStart(last.config);
     } else {
       controller.resetGame();
     }
@@ -963,6 +1062,7 @@ export function PlayView({
     ? Math.max(0, Math.min(100, (snapshot.pendingOutgoing.remainingUndoMs / 1500) * 100))
     : 0;
   const isHandDetected = Boolean(snapshot.lastObservation?.isHandPresent);
+  const isReconnecting = controller.platformError === RECONNECTING_NOTICE;
   const maiaPersona = describeEloPersona(controller.maiaSettings.maiaElo);
 
   /* ============================================================================
@@ -1124,7 +1224,10 @@ export function PlayView({
           </div>
 
           {controller.platformError && (
-            <div className="inline-alert alert-rose">
+            <div
+              className={`inline-alert ${isReconnecting ? 'alert-amber' : 'alert-rose'}`}
+              role="alert"
+            >
               <span>{controller.platformError}</span>
               <button
                 type="button"
@@ -1143,7 +1246,7 @@ export function PlayView({
                 <div className="slider-label-line">
                   <label htmlFor="bot-elo-slider">Maia Strength</label>
                   <span className="mono-badge">
-                    {controller.maiaSettings.maiaElo} Elo · {maiaPersona.tag}
+                    {controller.maiaSettings.maiaElo} Elo
                   </span>
                 </div>
                 <input
@@ -1157,7 +1260,15 @@ export function PlayView({
                     controller.updateMaiaSettings({ maiaElo: Number(e.target.value) })
                   }
                 />
-                <small className="field-hint">{maiaPersona.desc}</small>
+                <div className="persona-card">
+                  <span key={maiaPersona.glyph} className="persona-glyph" aria-hidden="true">
+                    {maiaPersona.glyph}
+                  </span>
+                  <span>
+                    <strong>{maiaPersona.tag}</strong>
+                    <small>{maiaPersona.desc}</small>
+                  </span>
+                </div>
               </div>
 
               <div className="two-col">
@@ -1236,11 +1347,16 @@ export function PlayView({
               <button
                 type="button"
                 className="btn btn-primary btn-lg full-width"
+                disabled={isStarting}
                 onClick={handleStartBot}
               >
                 <Play size={17} />{' '}
                 {pendingAutoStartConfig
                   ? 'Aligning Board to Start…'
+                  : isStarting && controller.maiaLoadProgress.status !== 'ready'
+                    ? `Getting Maia Ready… ${Math.round(controller.maiaLoadProgress.percent)}%`
+                    : isStarting
+                      ? 'Starting…'
                   : controller.maiaLoadProgress.status === 'downloading'
                     ? 'Start Game (Preparing bot…)'
                     : `Play Maia ${controller.maiaSettings.maiaElo}`}
@@ -1623,6 +1739,7 @@ export function PlayView({
                       type="button"
                       className="btn btn-primary btn-lg full-width"
                       disabled={
+                        isStarting ||
                         controller.lichessRateLimitSec > 0 ||
                         (lichessMode === 'challenge' && !lichessFriend.trim())
                       }
@@ -1631,9 +1748,11 @@ export function PlayView({
                       <Play size={17} />{' '}
                       {pendingAutoStartConfig
                         ? 'Aligning Board to Start…'
-                        : lichessMode === 'challenge'
-                          ? 'Send Friend Challenge'
-                          : 'Start Lichess Game'}
+                        : isStarting
+                          ? 'Contacting Lichess…'
+                          : lichessMode === 'challenge'
+                            ? 'Send Friend Challenge'
+                            : 'Start Lichess Game'}
                     </button>
                   )}
                 </>
@@ -1651,6 +1770,9 @@ export function PlayView({
     (snapshot.phase === 'YOUR_TURN' ||
       snapshot.phase === 'AWAITING_OPPONENT_EXECUTION' ||
       snapshot.phase === 'MISMATCH_RECOVERY');
+
+  const heldMove = snapshot.phase === 'YOUR_TURN' ? (snapshot.heldMove ?? null) : null;
+  const restoringBoard = Boolean(snapshot.awaitingBoardRestore) && isGameActive;
 
   const bannerGroup =
     isCameraShiftBanner
@@ -1709,23 +1831,8 @@ export function PlayView({
    * ========================================================================== */
   return (
     <div className={`flow-container flow-play ${auraClass}`}>
-      {playerWon && (
-        <div className="victory-confetti" aria-hidden="true">
-          {Array.from({ length: 14 }).map((_, i) => (
-            <span
-              key={i}
-              className="confetti-piece"
-              style={{
-                left: `${5 + i * 7}%`,
-                backgroundColor: ['#fbbf24', '#34d399', '#38bdf8', '#f472b6'][i % 4],
-                borderRadius: i % 2 === 0 ? '999px' : '2px',
-                animationDuration: `${1.8 + (i % 4) * 0.35}s`,
-                animationDelay: `${(i % 5) * 0.22}s`,
-              }}
-            />
-          ))}
-        </div>
-      )}
+      {playerWon && <VictoryConfetti key={snapshot.gameId} />}
+      <NoticeToast controller={controller} />
 
       <div className="play-desktop-grid">
         {/* ==================== HUD & CONTROLS COLUMN (first in DOM for mobile a11y) ==================== */}
@@ -1781,6 +1888,8 @@ export function PlayView({
                   </div>
                 </div>
               )}
+
+            {isGameActive && <OpponentRequests controller={controller} />}
 
             {/* Auto-offered Continue on Device prompt when player clock < 60s */}
             {controller.shouldOfferTimeScramble && (
@@ -1917,7 +2026,58 @@ export function PlayView({
                 );
               })()}
 
-              {!isCameraShiftBanner && snapshot.phase === 'YOUR_TURN' && (
+              {restoringBoard && (
+                <div key={`restore-${plyCount}`} className="state-banner banner-amber banner-enter">
+                  <div className="banner-eyebrow">
+                    <span>
+                      <Undo2 size={14} /> MOVE TAKEN BACK
+                    </span>
+                  </div>
+                  <div className="banner-headline">Set your board to match the screen</div>
+                  <div className="banner-actions">
+                    <button
+                      type="button"
+                      className="btn btn-amber-solid"
+                      onClick={controller.confirmBoardRestored}
+                    >
+                      <CheckCircle2 size={16} /> Board Restored
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {!isCameraShiftBanner && !restoringBoard && heldMove && (
+                <div
+                  key={`held-${heldMove.move.uci}`}
+                  className="state-banner banner-amber banner-enter"
+                >
+                  <div className="banner-eyebrow">
+                    <span>
+                      <Hand size={14} /> {heldMove.move.san} NOT SENT
+                    </span>
+                  </div>
+                  <div className="banner-headline">
+                    {heldMove.reason === 'rejected'
+                      ? `${heldMove.move.san} was refused. Take it back, or try again`
+                      : 'Put the piece back and play another move'}
+                  </div>
+                  <div className="banner-actions">
+                    <button
+                      type="button"
+                      className="btn btn-outline-light"
+                      onClick={() => controller.submitManualBoardMove(heldMove.move.uci)}
+                    >
+                      <CheckCircle2 size={16} /> Send {heldMove.move.san}{' '}
+                      {heldMove.reason === 'rejected' ? 'Again' : 'After All'}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {!isCameraShiftBanner &&
+                !restoringBoard &&
+                !heldMove &&
+                snapshot.phase === 'YOUR_TURN' && (
                 <div key={bannerKey} className="state-banner banner-emerald banner-enter">
                   <div className="banner-eyebrow">
                     <span>YOUR TURN</span>
@@ -2118,8 +2278,8 @@ export function PlayView({
                   </div>
                   <div className="banner-headline">
                     {currentTurn === snapshot.playerColor
-                      ? 'Tap a piece and destination square on screen'
-                      : 'Waiting for opponent...'}
+                      ? 'Tap a piece, then where it goes'
+                      : `Waiting for ${snapshot.opponentName ?? 'opponent'}…`}
                   </div>
                   <div className="banner-actions">
                     <button
@@ -2133,139 +2293,91 @@ export function PlayView({
                 </div>
               )}
 
-              {snapshot.phase === 'WAITING_OPPONENT_ONLINE' && (
+              {controller.botMoveFailed && isGameActive && (
+                <div key="bot-failed" className="state-banner banner-rose banner-enter" role="alert">
+                  <div className="banner-eyebrow">
+                    <span>
+                      <AlertTriangle size={14} /> BOT NEEDS A NUDGE
+                    </span>
+                  </div>
+                  <div className="banner-headline">Maia could not finish its move</div>
+                  <div className="banner-actions">
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={controller.retryBotMove}
+                    >
+                      <RefreshCw size={16} /> Try Again
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {!restoringBoard &&
+                !controller.botMoveFailed &&
+                snapshot.phase === 'WAITING_OPPONENT_ONLINE' && (
                 <div key={bannerKey} className="state-banner banner-indigo banner-enter">
                   <div className="banner-eyebrow">
                     <span>OPPONENT THINKING</span>
                   </div>
                   <div className="banner-headline">
-                    Waiting for {snapshot.opponentName ?? 'Opponent'}...
+                    Waiting for {snapshot.opponentName ?? 'opponent'}…
                   </div>
                 </div>
               )}
 
               {snapshot.phase === 'GAME_OVER' && (
-                <div
+                <GameOverCard
                   key={bannerKey}
-                  className={`state-banner banner-neutral banner-enter ${
-                    playerWon ? 'banner-victory' : ''
-                  }`}
+                  snapshot={snapshot}
+                  openingName={openingName}
+                  lichessOpen={lichessOpen}
+                  exportFlash={exportFlash}
+                  onShare={() => void handleShareGame()}
+                  onCopyPgn={() => void handleCopyPgn()}
+                  onDownloadPgn={handleDownloadPgn}
+                  onCopyGameId={() => void handleCopyGameId()}
                 >
-                  <div className="banner-eyebrow">
-                    <span>GAME OVER</span>
-                    <span>{formatGameStatus(snapshot.status)}</span>
-                  </div>
-                  <div className="banner-headline">
-                    {playerWon
-                      ? 'You Won!'
-                      : snapshot.winner
-                        ? 'Opponent Won'
-                        : snapshot.status === 'aborted'
-                          ? 'Game Aborted'
-                          : snapshot.status === 'noStart'
-                            ? 'Game Not Started'
-                            : 'Game Drawn'}
-                  </div>
-                  <div className="banner-actions">
-                    {controller.isSeeking ? (
-                      <button
-                        type="button"
-                        className="btn btn-rose"
-                        onClick={controller.lichessCancelSeek}
-                      >
-                        Cancel Match Search...
-                      </button>
-                    ) : hasRematchConfig ? (
-                      <>
-                        <button
-                          type="button"
-                          className="btn btn-primary"
-                          disabled={
-                            controller.platformId === 'lichess' && controller.lichessRateLimitSec > 0
-                          }
-                          onClick={handleRematch}
-                        >
-                          <RotateCcw size={15} /> Rematch
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-secondary"
-                          onClick={controller.resetGame}
-                        >
-                          New Setup
-                        </button>
-                      </>
-                    ) : (
+                  {controller.isSeeking ? (
+                    <button
+                      type="button"
+                      className="btn btn-rose"
+                      onClick={controller.lichessCancelSeek}
+                    >
+                      Cancel Match Search...
+                    </button>
+                  ) : hasRematchConfig ? (
+                    <>
                       <button
                         type="button"
                         className="btn btn-primary"
-                        onClick={controller.resetGame}
+                        disabled={
+                          isStarting ||
+                            (controller.platformId === 'lichess' &&
+                              controller.lichessRateLimitSec > 0)
+                        }
+                        onClick={handleRematch}
                       >
-                        <RotateCcw size={15} /> New Setup
+                        <RotateCcw size={15} /> Rematch
                       </button>
-                    )}
-                  </div>
-                  {snapshot.gameId && (
-                    <div className="game-id-row">
-                      <span className="field-label">Game ID</span>
-                      <code className="game-id-code" title={snapshot.gameId}>
-                        {snapshot.gameId}
-                      </code>
                       <button
                         type="button"
-                        className="btn btn-ghost btn-xs"
-                        onClick={() => void handleCopyGameId()}
+                        className="btn btn-secondary"
+                        onClick={controller.resetGame}
                       >
-                        <Copy size={13} /> {exportFlash === 'id' ? 'Copied!' : 'Copy'}
+                        New Setup
                       </button>
-                    </div>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={controller.resetGame}
+                    >
+                      <RotateCcw size={15} /> New Setup
+                    </button>
                   )}
-                  <div className="banner-actions">
-                    <button
-                      type="button"
-                      className="btn btn-ghost btn-sm"
-                      onClick={() => void handleShareGame()}
-                    >
-                      <Share2 size={14} />{' '}
-                      {exportFlash === 'shared'
-                        ? 'Shared!'
-                        : exportFlash === 'copied'
-                          ? 'Copied to share!'
-                          : 'Share'}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-ghost btn-sm"
-                      onClick={() => void handleCopyPgn()}
-                    >
-                      <Copy size={14} />{' '}
-                      {copiedPgn ? 'Copied PGN!' : exportFlash === 'copy-failed' ? 'Copy failed' : 'Copy PGN'}
-                    </button>
-                    <button type="button" className="btn btn-ghost btn-sm" onClick={handleDownloadPgn}>
-                      <Download size={14} /> {exportFlash === 'download' ? 'Saved!' : 'Download PGN'}
-                    </button>
-                    <a
-                      href={lichessOpen.url}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="btn btn-ghost btn-sm"
-                      onClick={lichessOpen.needsPaste ? () => void handleCopyPgn() : undefined}
-                      title={lichessOpen.needsPaste ? 'Copies the PGN, then paste it on Lichess' : undefined}
-                    >
-                      <ExternalLink size={14} /> Open in Lichess
-                    </a>
-                    <a
-                      href={CHESS_COM_ANALYSIS_URL}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="btn btn-ghost btn-sm"
-                      onClick={handleOpenChessCom}
-                      title="Copies the PGN, then paste it into Chess.com analysis"
-                    >
-                      <ExternalLink size={14} /> Open in Chess.com
-                    </a>
-                  </div>
-                </div>
+                </GameOverCard>
               )}
             </div>
           </div>
@@ -2273,7 +2385,10 @@ export function PlayView({
           <div className="play-hud-controls">
             {/* Platform Error Strip (surfaces Rematch / Resign / Draw / Abort errors) */}
             {controller.platformError && (
-              <div className="inline-alert alert-rose" role="alert">
+              <div
+                className={`inline-alert ${isReconnecting ? 'alert-amber' : 'alert-rose'}`}
+                role="alert"
+              >
                 <span>{controller.platformError}</span>
                 <button
                   type="button"
@@ -2341,23 +2456,25 @@ export function PlayView({
             {/* Compact Mid-Game Action Bar */}
             {isGameActive && (
               <div className="game-action-bar">
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-sm"
-                  disabled={!controller.cameraActive || controller.aiVisionBusy !== null}
-                  onClick={() =>
-                    void controller.aiResyncBoard({
-                      alsoRecalibrate: !controller.isBoardCalibrated,
-                    })
-                  }
-                >
-                  <Sparkles size={14} />{' '}
-                  {controller.aiVisionBusy === 'escalate'
-                    ? 'Checking…'
-                    : controller.aiVisionBusy
-                      ? 'Scanning…'
-                      : 'Re-scan Board'}
-                </button>
+                {snapshot.phase !== 'TIME_SCRAMBLE' && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    disabled={!controller.cameraActive || controller.aiVisionBusy !== null}
+                    onClick={() =>
+                      void controller.aiResyncBoard({
+                        alsoRecalibrate: !controller.isBoardCalibrated,
+                      })
+                    }
+                  >
+                    <Sparkles size={14} />{' '}
+                    {controller.aiVisionBusy === 'escalate'
+                      ? 'Checking…'
+                      : controller.aiVisionBusy
+                        ? 'Scanning…'
+                        : 'Re-scan Board'}
+                  </button>
+                )}
 
                 <button
                   type="button"
@@ -2367,21 +2484,13 @@ export function PlayView({
                   <Camera size={14} /> Camera
                 </button>
 
-                {snapshot.phase !== 'TIME_SCRAMBLE' ? (
+                {snapshot.phase !== 'TIME_SCRAMBLE' && (
                   <button
                     type="button"
                     className="btn btn-ghost btn-sm"
                     onClick={controller.enterTimeScramble}
                   >
                     <Smartphone size={14} /> Continue on Device
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    className="btn btn-secondary btn-sm"
-                    onClick={controller.exitTimeScramble}
-                  >
-                    <Camera size={14} /> Use Camera
                   </button>
                 )}
 
@@ -2409,9 +2518,11 @@ export function PlayView({
                         type="button"
                         className="btn btn-ghost btn-sm"
                         tabIndex={showMoreDrawer ? 0 : -1}
+                        disabled={controller.opponentStatus.drawOfferSent}
                         onClick={() => void controller.offerDraw()}
                       >
-                        <Handshake size={14} /> Offer Draw
+                        <Handshake size={14} />{' '}
+                        {controller.opponentStatus.drawOfferSent ? 'Draw Offered' : 'Offer Draw'}
                       </button>
                       {snapshot.moveHistory.length + (snapshot.pendingOpponent ? 1 : 0) < 2 ? (
                         <button
@@ -2427,7 +2538,7 @@ export function PlayView({
                           type="button"
                           className="btn btn-rose-outline btn-sm"
                           tabIndex={showMoreDrawer ? 0 : -1}
-                          onClick={() => void controller.resignGame()}
+                          onClick={() => setShowResignConfirm(true)}
                         >
                           <Flag size={14} /> Resign
                         </button>
@@ -2503,7 +2614,7 @@ export function PlayView({
 
         {/* ==================== BOARD & CLOCKS COLUMN ==================== */}
         <div className="play-board-col">
-          <div className="board-stage">
+          <div className={`board-stage ${isReviewing ? 'is-reviewing' : ''}`}>
             <div className={`clock-strip ${opponentTurnActive ? 'is-active' : ''}`}>
               <div className="player-meta">
                 <span className={`color-dot ${playerIsWhite ? 'dot-black' : 'dot-white'}`} />
@@ -2528,34 +2639,27 @@ export function PlayView({
                   />
                 </div>
               </div>
-              <div
-                className={`clock-readout ${
-                  opponentClockMs !== null && opponentClockMs < 60_000 ? 'low-time' : ''
-                }`}
-              >
-                <Clock size={14} />
-                <span>{formatClockMs(opponentClockMs)}</span>
-              </div>
+              {opponentClockMs !== null && (
+                <div className={`clock-readout ${isGameActive && opponentClockMs < 60_000 ? 'low-time' : ''}`}>
+                  <Clock size={14} />
+                  <span>{formatClockMs(opponentClockMs)}</span>
+                </div>
+              )}
             </div>
 
             <ChessBoard2D
-              fen={snapshot.currentFen}
+              fen={shownFen}
               orientation={boardOrientation}
               boardTheme={boardTheme}
-              interactive={canTapBoard}
+              interactive={canTapBoard && !isReviewing}
               legalMoves={controller.legalMoves}
               onMoveUci={handleBoardMoveUci}
-              arrow={activeArrow}
-              ghostMove={opponentGhostMove}
+              arrow={isReviewing ? null : activeArrow}
+              ghostMove={isReviewing ? null : opponentGhostMove}
               lastMove={lastMove}
-              pendingMove={pendingMoveSquares}
-              mismatchSquares={snapshot.mismatch?.wrongSquares}
+              pendingMove={isReviewing ? null : pendingMoveSquares}
+              mismatchSquares={isReviewing ? undefined : snapshot.mismatch?.wrongSquares}
               spotlightMismatch={snapshot.phase === 'MISMATCH_RECOVERY'}
-              interactionHint={
-                snapshot.phase === 'TIME_SCRAMBLE'
-                  ? 'Tap a piece and destination square to move immediately.'
-                  : undefined
-              }
             />
 
             <div className={`clock-strip ${playerTurnActive ? 'is-active' : ''}`}>
@@ -2572,58 +2676,23 @@ export function PlayView({
                   />
                 </div>
               </div>
-              <div
-                className={`clock-readout ${
-                  playerClockMs !== null && playerClockMs < 60_000 ? 'low-time' : ''
-                }`}
-              >
-                <Clock size={14} />
-                <span>{formatClockMs(playerClockMs)}</span>
-              </div>
+              {playerClockMs !== null && (
+                <div className={`clock-readout ${isGameActive && playerClockMs < 60_000 ? 'low-time' : ''}`}>
+                  <Clock size={14} />
+                  <span>{formatClockMs(playerClockMs)}</span>
+                </div>
+              )}
             </div>
 
-            {/* Collapsible Game Moves List Directly Below Board (Collapsed by Default) */}
-            <div className="board-moves-drawer">
-              <button
-                type="button"
-                className="board-moves-toggle"
-                aria-expanded={showMovesList}
-                onClick={() => setShowMovesList((v) => !v)}
-              >
-                <span>
-                  Moves <span className="board-moves-count">({snapshot.moveHistory.length})</span>
-                </span>
-                <span className="board-moves-toggle-right">
-                  {showMovesList ? 'Hide' : 'Show'}{' '}
-                  {showMovesList ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
-                </span>
-              </button>
-              <div
-                className={`drawer-collapse board-moves-collapse ${showMovesList ? 'is-open' : ''}`}
-                aria-hidden={!showMovesList}
-              >
-                <div className="drawer-collapse-inner">
-                  <div className="board-moves-body">
-                    {movePairs.length === 0 ? (
-                      <span className="muted-sm">No moves played yet.</span>
-                    ) : (
-                      <div className="moves-compact-list">
-                        {movePairs.map((pair, idx) => (
-                          <span
-                            key={pair.num}
-                            className={`move-pair-chip ${idx === movePairs.length - 1 ? 'is-latest' : ''}`}
-                          >
-                            <span className="move-pair-num">{pair.num}.</span>{' '}
-                            {pair.white ?? ''}
-                            {pair.black ? ` ${pair.black}` : ''}
-                          </span>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                </div>
-              </div>
-            </div>
+            <MovesPanel
+              moves={snapshot.moveHistory}
+              openingName={openingName}
+              reviewPly={reviewPly}
+              onReview={handleReview}
+              showControls={snapshot.phase === 'GAME_OVER'}
+              autoPlaying={replaying}
+              onToggleAutoPlay={handleToggleReplay}
+            />
           </div>
         </div>
       </div>
@@ -2678,59 +2747,35 @@ export function PlayView({
 
       {/* Back-button guard while an active game is in progress */}
       {showLeaveGameConfirm && (
-        <div
-          className="modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-label="Leave current game"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) setShowLeaveGameConfirm(false);
+        <ConfirmSheet
+          title="Leave Current Game?"
+          cancelLabel="Stay in Game"
+          confirmLabel="Return to Home"
+          onCancel={() => setShowLeaveGameConfirm(false)}
+          onConfirm={() => {
+            setShowLeaveGameConfirm(false);
+            controller.resetGame();
           }}
         >
-          <div className="modal-sheet">
-            <div className="modal-header">
-              <div className="panel-title-row">
-                <AlertTriangle size={16} className="text-amber" />
-                <h3>Leave Current Game?</h3>
-              </div>
-              <button
-                type="button"
-                className="icon-btn"
-                onClick={() => setShowLeaveGameConfirm(false)}
-                aria-label="Stay in game"
-              >
-                <X size={18} />
-              </button>
-            </div>
-            <div className="modal-body stack-md">
-              <p className="muted-sm">
-                Return to the home screen?{' '}
-                {controller.platformId === 'lichess'
-                  ? 'Your Lichess game stays active online and can be resumed from the home screen.'
-                  : 'This will end the current bot game session.'}
-              </p>
-              <div className="btn-row">
-                <button
-                  type="button"
-                  className="btn btn-secondary"
-                  onClick={() => setShowLeaveGameConfirm(false)}
-                >
-                  Stay in Game
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-rose"
-                  onClick={() => {
-                    setShowLeaveGameConfirm(false);
-                    controller.resetGame();
-                  }}
-                >
-                  Return to Home
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
+          {controller.platformId === 'lichess'
+            ? 'Your Lichess game stays active online and can be resumed from the home screen.'
+            : 'This will end the current bot game.'}
+        </ConfirmSheet>
+      )}
+
+      {showResignConfirm && (
+        <ConfirmSheet
+          title="Resign This Game?"
+          cancelLabel="Keep Playing"
+          confirmLabel="Resign"
+          onCancel={() => setShowResignConfirm(false)}
+          onConfirm={() => {
+            setShowResignConfirm(false);
+            void controller.resignGame();
+          }}
+        >
+          {snapshot.opponentName ?? 'Your opponent'} will be awarded the win.
+        </ConfirmSheet>
       )}
     </div>
   );

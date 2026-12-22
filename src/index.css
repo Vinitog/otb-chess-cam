@@ -1823,25 +1823,6 @@ a.btn {
   color: var(--purple);
 }
 
-.moves-compact-list {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.35rem;
-  max-height: 120px;
-  overflow-y: auto;
-}
-
-.move-pair-chip {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-variant-numeric: tabular-nums;
-  font-size: 0.78rem;
-  padding: 0.2rem 0.48rem;
-  border-radius: 6px;
-  background: var(--bg-surface-2);
-  color: var(--text-secondary);
-  border: 1px solid var(--border-subtle);
-}
-
 .caption-feed {
   display: flex;
   flex-direction: column;
@@ -2610,12 +2591,14 @@ dialog.welcome-dialog::backdrop {
 
 .settings-voice-test-row {
   display: flex;
-  justify-content: flex-start;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.65rem;
 }
 
 .theme-swatch-grid {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(4, 1fr);
   gap: 0.5rem;
 }
 
@@ -2956,7 +2939,8 @@ dialog.welcome-dialog::backdrop {
 
   .play-desktop-grid {
     display: grid;
-    grid-template-columns: minmax(0, 520px) minmax(300px, 420px);
+    /* Board plus clocks, moves and replay buttons fit the window height */
+    grid-template-columns: clamp(340px, calc(100dvh - 350px), 620px) minmax(300px, 420px);
     justify-content: center;
     align-items: start;
     gap: 1.25rem;
@@ -2986,6 +2970,11 @@ dialog.welcome-dialog::backdrop {
   .play-hud-top,
   .play-hud-controls {
     order: 0;
+  }
+
+  .game-action-bar {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
   }
 }
 
@@ -3327,93 +3316,459 @@ dialog.welcome-dialog::backdrop {
   filter: drop-shadow(0 0 2px rgba(0, 0, 0, 0.45));
 }
 
-/* Collapsible Game Moves Drawer Directly Below Board */
-.board-moves-drawer {
-  border-radius: 12px;
-  border: 1px solid var(--border-subtle);
-  background: rgba(15, 23, 42, 0.78);
-  overflow: hidden;
+/* Muted helper text under a control */
+.field-hint {
+  font-size: 0.76rem;
+  line-height: 1.4;
+  color: var(--text-muted);
 }
 
-.board-moves-toggle {
-  width: 100%;
+/* Bot personality: the piece grows with the rating */
+.persona-card {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.6rem 0.75rem;
+  border-radius: var(--radius-md);
+  background: linear-gradient(120deg, rgba(56, 189, 248, 0.1), rgba(16, 185, 129, 0.06));
+  border: 1px solid rgba(56, 189, 248, 0.22);
+}
+
+.persona-glyph {
+  display: grid;
+  place-items: center;
+  width: 42px;
+  height: 42px;
+  flex-shrink: 0;
+  font-size: 1.75rem;
+  line-height: 1;
+  border-radius: 12px;
+  background: var(--sq-dark);
+  color: #fff;
+  text-shadow: 0 2px 4px rgba(0, 0, 0, 0.4);
+  animation: persona-pop 320ms var(--ease-spring) both;
+}
+
+.persona-card strong,
+.persona-card small {
+  display: block;
+}
+
+.persona-card strong {
+  font-size: 0.88rem;
+}
+
+.persona-card small {
+  font-size: 0.76rem;
+  line-height: 1.35;
+  color: var(--text-muted);
+}
+
+@keyframes persona-pop {
+  from {
+    transform: translateY(8px) rotate(-10deg) scale(0.7);
+    opacity: 0;
+  }
+}
+
+/* Opponent requests: draw, takeback, left the game */
+.request-card {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.65rem 0.75rem;
+  padding: 0.8rem 0.9rem;
+  border-radius: var(--radius-lg);
+  border: 1.5px solid rgba(129, 140, 248, 0.6);
+  background: linear-gradient(135deg, rgba(99, 102, 241, 0.32), rgba(30, 27, 75, 0.7));
+  box-shadow: var(--shadow-card);
+}
+
+.request-card.banner-enter,
+.game-over-card.banner-enter {
+  animation: banner-enter 260ms var(--ease-spring) both;
+}
+
+.request-icon {
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  color: #e0e7ff;
+  background: rgba(129, 140, 248, 0.3);
+}
+
+.request-text {
+  flex: 1 1 10rem;
+  min-width: 0;
+  font-size: 1rem;
+  line-height: 1.3;
+}
+
+div.request-text > * {
+  display: block;
+}
+
+.request-actions {
+  display: flex;
+  flex: 1 1 100%;
+  gap: 0.5rem;
+}
+
+.request-actions .btn {
+  flex: 1;
+}
+
+/* Short feedback line */
+.notice-toast {
+  position: fixed;
+  left: 50%;
+  bottom: calc(1rem + env(safe-area-inset-bottom, 0px));
+  z-index: 70;
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  width: max-content;
+  max-width: calc(100vw - 2rem);
+  padding: 0.2rem 0.3rem 0.2rem 1rem;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: rgba(26, 34, 52, 0.96);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+  font-size: 0.9rem;
+  font-weight: 600;
+  transform: translateX(-50%);
+  animation: toast-in 280ms var(--ease-spring) both;
+}
+
+@keyframes toast-in {
+  from {
+    opacity: 0;
+    transform: translate(-50%, 16px);
+  }
+}
+
+.confirm-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.6rem;
+}
+
+/* Score sheet and replay under the board */
+.moves-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  padding: 0.5rem 0.75rem 0.55rem;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+}
+
+.moves-panel-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0.55rem 0.8rem;
-  background: transparent;
-  border: 0;
-  color: var(--text-secondary);
-  font-size: 0.8rem;
-  font-weight: 700;
-  cursor: pointer;
-  transition: color 140ms ease, background 140ms ease;
+  gap: 0.5rem;
+  min-height: 24px;
+  font-size: 0.78rem;
 }
 
-.board-moves-toggle:hover {
-  color: var(--text-primary);
-  background: rgba(30, 41, 59, 0.45);
-}
-
-.board-moves-count {
-  color: var(--text-muted);
-  font-weight: 600;
-}
-
-.board-moves-toggle-right {
+.opening-name {
   display: inline-flex;
   align-items: center;
-  gap: 0.25rem;
-  font-size: 0.74rem;
+  gap: 0.35rem;
+  min-width: 0;
+  font-weight: 700;
+  color: var(--text-secondary);
+}
+
+.opening-name svg {
+  flex-shrink: 0;
+  color: var(--amber);
+}
+
+.moves-count {
+  flex-shrink: 0;
   color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
 }
 
-.board-moves-collapse {
-  margin-top: 0;
+.moves-strip {
+  position: relative;
+  display: flex;
+  gap: 0.15rem;
+  margin: 0 -0.35rem;
+  padding: 2px 0.35rem;
+  overflow-x: auto;
+  scrollbar-width: none;
 }
 
-.board-moves-body {
-  padding: 0.55rem 0.8rem 0.7rem;
-  border-top: 1px solid rgba(148, 163, 184, 0.14);
-  max-height: 132px;
-  overflow-y: auto;
+.moves-strip::-webkit-scrollbar {
+  display: none;
 }
 
-.move-pair-chip.is-latest {
-  background: rgba(56, 189, 248, 0.16);
-  border-color: rgba(56, 189, 248, 0.42);
+.move-chip {
+  flex-shrink: 0;
+  min-height: 34px;
+  padding: 0 0.5rem;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 0.86rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.move-chip:hover {
+  background: var(--bg-surface-3);
+}
+
+.move-chip.is-current {
+  background: var(--cyan-soft);
+  box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.5);
   color: #e0f2fe;
 }
 
-.move-pair-num {
-  opacity: 0.65;
+.move-chip-num {
+  margin-right: 0.25rem;
+  color: var(--text-muted);
+  font-weight: 500;
 }
 
-/* Victory Confetti Particles */
-.victory-confetti {
+.replay-controls {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.35rem;
+}
+
+.replay-controls .btn {
+  min-width: 104px;
+}
+
+/* Looking back at an earlier position */
+.board-stage.is-reviewing .chessboard-grid {
+  border-color: var(--cyan);
+  box-shadow: 0 0 0 3px var(--cyan-soft), 0 14px 36px rgba(0, 0, 0, 0.58);
+}
+
+/* Promotion picker: opens on the promotion square, one square per piece */
+.promotion-scrim {
   position: absolute;
   inset: 0;
+  z-index: 12;
+  background: rgba(5, 7, 12, 0.55);
+}
+
+.promotion-column {
+  position: absolute;
+  display: flex;
+  width: 12.5%;
+  height: 50%;
+  overflow: hidden;
+  border-radius: 8px;
+  background: #e8edf5;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.6);
+  animation: promotion-open 200ms var(--ease-spring) both;
+}
+
+.promotion-column.from-top {
+  top: 0;
+  flex-direction: column;
+  transform-origin: top;
+}
+
+.promotion-column.from-bottom {
+  bottom: 0;
+  flex-direction: column-reverse;
+  transform-origin: bottom;
+}
+
+@keyframes promotion-open {
+  from {
+    opacity: 0;
+    transform: scaleY(0.5);
+  }
+}
+
+.promotion-choice {
+  display: grid;
+  flex: 1;
+  min-height: 0;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+.promotion-choice:hover,
+.promotion-choice:focus-visible {
+  background: rgba(56, 189, 248, 0.45);
+}
+
+/* Game over */
+.game-over-card {
+  --result: var(--indigo);
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+  padding: 1.15rem;
+  border-radius: 20px;
+  border: 1.5px solid color-mix(in srgb, var(--result) 55%, transparent);
+  background: radial-gradient(
+      120% 90% at 0% 0%,
+      color-mix(in srgb, var(--result) 30%, transparent),
+      transparent 70%
+    ),
+    var(--bg-surface);
+  box-shadow: var(--shadow-card);
+}
+
+.game-over-card.is-win {
+  --result: #fbbf24;
+}
+
+.game-over-card.is-loss {
+  --result: #94a3b8;
+}
+
+.game-over-card.is-draw {
+  --result: var(--cyan);
+}
+
+.game-over-hero {
+  display: flex;
+  align-items: center;
+  gap: 0.9rem;
+}
+
+.game-over-hero h2 {
+  margin: 0;
+  font-size: 1.6rem;
+  line-height: 1.15;
+  letter-spacing: -0.02em;
+}
+
+.game-over-hero p {
+  margin: 0.2rem 0 0;
+  color: var(--text-secondary);
+}
+
+.game-over-emblem {
+  display: grid;
+  place-items: center;
+  width: 60px;
+  height: 60px;
+  flex-shrink: 0;
+  border-radius: 18px;
+  color: #0b101b;
+  background: var(--result);
+  box-shadow: 0 8px 24px color-mix(in srgb, var(--result) 35%, transparent);
+  animation: emblem-pop 520ms var(--ease-spring) 80ms both;
+}
+
+@keyframes emblem-pop {
+  from {
+    opacity: 0;
+    transform: scale(0.4) rotate(-18deg);
+  }
+}
+
+.game-over-facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.game-over-facts li {
+  padding: 0.22rem 0.6rem;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.14);
+  color: var(--text-secondary);
+  font-size: 0.78rem;
+  font-weight: 600;
+}
+
+.game-over-facts li.is-opening {
+  background: color-mix(in srgb, var(--result) 20%, transparent);
+  color: var(--text-primary);
+}
+
+.game-over-actions,
+.game-over-secondary {
+  display: flex;
+  gap: 0.5rem;
+}
+
+.game-over-actions > *,
+.game-over-secondary > * {
+  flex: 1;
+}
+
+.game-over-export {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.5rem;
+}
+
+/* One confetti burst across the whole screen */
+.victory-confetti {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
   overflow: hidden;
   pointer-events: none;
-  z-index: 20;
 }
 
 .confetti-piece {
   position: absolute;
-  top: -10px;
-  width: 7px;
-  height: 7px;
-  animation: confetti-fall 2.2s linear infinite;
+  top: -40px;
+  width: 9px;
+  height: 14px;
+  border-radius: 2px;
+  opacity: 0;
+  animation: confetti-fall 3s cubic-bezier(0.3, 0.2, 0.7, 1) both;
+}
+
+.confetti-piece.is-glyph {
+  width: auto;
+  height: auto;
+  font-size: 1.6rem;
+  line-height: 1;
+}
+
+.confetti-piece:nth-child(odd) {
+  --drift: 34px;
 }
 
 @keyframes confetti-fall {
   0% {
-    transform: translateY(-10px) rotate(0deg);
-    opacity: 0.95;
+    transform: translate(0, 0) rotate(0deg);
+    opacity: 1;
+  }
+  75% {
+    opacity: 1;
   }
   100% {
-    transform: translateY(280px) rotate(360deg);
+    transform: translate(var(--drift, -34px), 105vh) rotate(540deg);
     opacity: 0;
+  }
+}
+
+@media (max-width: 360px) {
+  .theme-swatch-grid {
+    grid-template-columns: repeat(2, 1fr);
   }
 }
 
@@ -3454,7 +3809,13 @@ dialog.welcome-dialog::backdrop {
   .scan-line-sweep::after,
   .camera-stage.is-locking,
   .camera-lock-badge,
-  .step-highlight-pulse {
+  .step-highlight-pulse,
+  .request-card.banner-enter,
+  .game-over-card.banner-enter,
+  .game-over-emblem,
+  .notice-toast,
+  .persona-glyph,
+  .promotion-column {
     animation: none !important;
   }
 

@@ -119,6 +119,7 @@ export function handleFrameObservation(ctx: ControllerCtx, scope: { cancelled: b
     (requiresDiffForRef ? obs.diffScores != null : obs.diffScores != null || obs.probs != null);
   if (
     shouldCaptureRef &&
+    !currentSnap.awaitingBoardRestore &&
     isStillCleanFrame &&
     hasConfidentBoardRead &&
     currentSnap.gameId === reqGameId &&
@@ -310,6 +311,9 @@ export function handleFrameObservation(ctx: ControllerCtx, scope: { cancelled: b
     pendingVlmCommitRef.current = null;
   }
   setSnapshot(nextSnap);
+  // After a takeback the board is expected to disagree with currentFen until it is set back:
+  // nothing to escalate or recalibrate.
+  if (nextSnap.awaitingBoardRestore) return;
 
   // Kick off one-shot automatic board setup verification on the first clean frame of a new game
   // (fallback for resumed games or when game started bypassing pre-game check)

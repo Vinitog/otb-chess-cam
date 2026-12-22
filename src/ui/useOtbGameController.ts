@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef } from 'react';
+import { useCallback, useEffect, useMemo, useReducer, useRef } from 'react';
 import type {
   AudioCue,
   BoardCorners,
@@ -69,11 +69,15 @@ import { runAiVisionTaskImpl } from './controller/aiVisionTask.ts';
 import { runStartSetupCheckImpl } from './controller/setupCheck.ts';
 import { runAiDisambiguateImpl } from './controller/disambiguate.ts';
 import { handleFrameObservation } from './controller/frameLoop.ts';
-import { handlePlatformEvent as applyPlatformEvent } from './controller/platformEvents.ts';
+import {
+  RECONNECTING_NOTICE,
+  handlePlatformEvent as applyPlatformEvent,
+} from './controller/platformEvents.ts';
 import { runSyncTick } from './controller/tickLoop.ts';
 import {
   DEFAULT_BOARD_SETUP_CHECK,
   DEFAULT_NEURAL_PROGRESS,
+  DEFAULT_OPPONENT_STATUS,
   type Maia3UiSettings,
   type OtbGameController,
   type PlatformId,
@@ -81,7 +85,21 @@ import {
 import {
   AI_SHADOW_LOG_STORAGE_KEY,
   AI_VISION_SETTINGS_STORAGE_KEY,
+  saveUserPreferences,
 } from './controller/persistence.ts';
+import {
+  advanceClockAnchor,
+  getRunningClockColor,
+  readClock,
+  type ClockAnchor,
+} from './liveClock.ts';
+import type { LichessPlatformAdapter } from '../platform/lichess.ts';
+
+/** Spoken low-time warnings, most urgent first. */
+const LOW_TIME_WARNINGS = [
+  { atMs: 10_000, text: 'Ten seconds left.' },
+  { atMs: 60_000, text: 'One minute left.' },
+];
 
 export type {
   AiVisionLastResult,
@@ -114,6 +132,8 @@ export type {
  *  10. unmount cleanup
  *  11. periodic AI scheduler
  *  12. game log context + end-of-game summary (controller/gameSummary.ts)
+ *  13. re-render while a Lichess clock runs (liveClock.ts)
+ *  14. spoken low-time warnings
  * The only known load-bearing pair is 1 -> 4 (Maia preload starts before the progress
  * subscription); the rest are kept in place deliberately.
  */
@@ -146,6 +166,7 @@ export function useOtbGameController(): OtbGameController {
     cornerEpochRef,
     preCommitRefRef,
     platformIdRef,
+    opponentStatusRef,
     engineIdRef,
     cornersRef,
     isBoardCalibratedRef,
@@ -201,6 +222,9 @@ export function useOtbGameController(): OtbGameController {
     maiaEval,
     maiaTopMoves,
     maiaUsingFallback,
+    opponentStatus,
+    gameNotice,
+    botMoveFailed,
     lichessAuthenticated,
     lichessAccount,
     lichessOngoingGames,
@@ -258,6 +282,9 @@ export function useOtbGameController(): OtbGameController {
     setPlatformStatusText,
     setPlatformError,
     setIsSeeking,
+    setOpponentStatus,
+    setGameNotice,
+    setBotMoveFailed,
     setMaiaSettings,
     setMaiaLoadProgress,
     setMaiaEval,
@@ -353,6 +380,21 @@ export function useOtbGameController(): OtbGameController {
       eng.setReferenceFrame?.(refImg, refFen);
     }
   }, []);
+
+  /**
+   * Give a freshly selected engine its BEFORE picture. Reuse the one already verified for this
+   * position when there is one: the live board may already show a move that is not registered yet.
+   */
+  const adoptReferenceFrame = useCallback(
+    (eng: BoardVisionEngine | null) => {
+      const hasReference =
+        referenceFrameImageDataRef.current !== null &&
+        referenceFrameFenRef.current === stateMachineRef.current?.getSnapshot().currentFen;
+      reprojectReferenceFrameIfValid(eng);
+      captureRefNextFrameRef.current = !hasReference;
+    },
+    [reprojectReferenceFrameIfValid]
+  );
 
   /**
    * Execute every GameSyncOutputAction emitted by GameSyncStateMachine.
@@ -542,6 +584,9 @@ export function useOtbGameController(): OtbGameController {
         }
         if (platformIdRef.current === 'lichess') {
           setPlatformStatusText(ev.message);
+          if (ev.status === 'connected') {
+            setPlatformError((prev) => (prev === RECONNECTING_NOTICE ? null : prev));
+          }
         }
       } else if (
         ev.type === 'challengeCanceled' ||
@@ -769,7 +814,9 @@ export function useOtbGameController(): OtbGameController {
 
       const sm = stateMachineRef.current!;
       const snap = sm.getSnapshot();
-      const shouldCaptureRef = captureRefNextFrameRef.current || snap.needsReferenceRefresh;
+      const shouldCaptureRef = 
+        !snap.awaitingBoardRestore &&
+        (captureRefNextFrameRef.current || snap.needsReferenceRefresh);
 
       const frameCtx = {
         timestamp: Date.now(),
@@ -839,7 +886,7 @@ export function useOtbGameController(): OtbGameController {
     // Never let a PENDING_SEND countdown blindly commit after the camera stopped or disconnected.
     const sm = stateMachineRef.current;
     if (sm && sm.getSnapshot().phase === 'PENDING_SEND') {
-      const actions = sm.cancelPendingSend();
+      const actions = sm.cancelPendingSend(Date.now(), { holdMove: false });
       if (actions.length > 0) executeSyncActions(actions);
       syncSnapshot();
     }
@@ -1105,7 +1152,7 @@ export function useOtbGameController(): OtbGameController {
 
         visionEngineRef.current = candidateEngine;
         visionEngineDisposedRef.current = false;
-        captureRefNextFrameRef.current = true;
+        adoptReferenceFrame(candidateEngine);
         setEngineReady(true);
       } catch (err) {
         if (reqId !== engineSwitchReqIdRef.current) {
@@ -1134,7 +1181,7 @@ export function useOtbGameController(): OtbGameController {
             }
             visionEngineRef.current = fallback;
             visionEngineDisposedRef.current = false;
-            captureRefNextFrameRef.current = true;
+            adoptReferenceFrame(fallback);
             engineIdRef.current = 'classical-diff';
             setEngineId('classical-diff');
             setEngineError(`${msg} — switched to Classical Diff.`);
@@ -1154,7 +1201,7 @@ export function useOtbGameController(): OtbGameController {
         }
       }
     },
-    [speakSystemError]
+    [adoptReferenceFrame, speakSystemError]
   );
 
   const clearNeuralCache = useCallback(async () => {
@@ -1588,8 +1635,13 @@ export function useOtbGameController(): OtbGameController {
       lichessAdapterRef.current?.cancelSeek();
       setIsSeeking(false);
     }
+    if (platformIdRef.current !== id) {
+      // A start queued behind the board check belongs to the tab it was made on
+      setPendingStartGameConfig(null);
+    }
     platformIdRef.current = id;
     setPlatformIdState(id);
+    saveUserPreferences({ platformId: id });
     setPlatformError(null);
     if (id === 'maia3') {
       setPlatformConnected(true);
@@ -1628,7 +1680,7 @@ export function useOtbGameController(): OtbGameController {
         setPlatformStatusText('Sign in to Lichess to play online');
       }
     }
-  }, [lichessAccount]);
+  }, [lichessAccount, setPendingStartGameConfig]);
 
   const updateMaiaSettings = useCallback((patch: Partial<Maia3UiSettings>) => {
     setMaiaSettings((prev) => {
@@ -1644,6 +1696,7 @@ export function useOtbGameController(): OtbGameController {
         allowHeuristicFallback: false,
         temperature: next.temperature,
       });
+      saveUserPreferences({ maia: next });
       return next;
     });
   }, []);
@@ -1977,21 +2030,70 @@ export function useOtbGameController(): OtbGameController {
     }
   }, [getActivePlatform, speakSystemError]);
 
+  /** Say something and show it briefly on screen. */
+  const announceNotice = useCallback((text: string) => {
+    setGameNotice({ id: Date.now(), text });
+    audioManagerRef.current?.playCue({
+      type: 'GAME_EVENT',
+      text,
+      priority: 'normal',
+      timestamp: Date.now(),
+    });
+  }, []);
+
   const offerDraw = useCallback(async () => {
     try {
-      await getActivePlatform().offerDraw();
-      audioManagerRef.current!.playCue({
-        type: 'GAME_EVENT',
-        text: 'Draw offer sent.',
-        priority: 'normal',
-        timestamp: Date.now(),
-      });
+      const accepted = await getActivePlatform().offerDraw();
+      // An accepted draw ends the game, and the result announces itself
+      if (accepted === true) return;
+      announceNotice(accepted === false ? 'Maia declines the draw.' : 'Draw offer sent.');
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setPlatformError(msg);
       speakSystemError(msg, 'high');
     }
-  }, [getActivePlatform, speakSystemError]);
+  }, [announceNotice, getActivePlatform, speakSystemError]);
+
+  /** Run one Lichess game action, surfacing a failure instead of swallowing it. */
+  const runLichessAction = useCallback(
+    async (action: (lichess: LichessPlatformAdapter) => Promise<void>) => {
+      try {
+        await action(lichessAdapterRef.current!);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setPlatformError(msg);
+        speakSystemError(msg, 'high');
+      }
+    },
+    [speakSystemError]
+  );
+
+  const respondToDraw = useCallback(
+    async (accept: boolean) => {
+      setOpponentStatus({ ...opponentStatusRef.current, offersDraw: false });
+      await runLichessAction((l) => (accept ? l.offerDraw() : l.declineDraw()));
+    },
+    [runLichessAction, setOpponentStatus]
+  );
+
+  const respondToTakeback = useCallback(
+    async (accept: boolean) => {
+      setOpponentStatus({ ...opponentStatusRef.current, requestsTakeback: false });
+      await runLichessAction((l) => (accept ? l.acceptTakeback() : l.declineTakeback()));
+    },
+    [runLichessAction, setOpponentStatus]
+  );
+
+  const claimVictory = useCallback(
+    () => runLichessAction((l) => l.claimVictory()),
+    [runLichessAction]
+  );
+
+  const retryBotMove = useCallback(() => {
+    setBotMoveFailed(false);
+    setPlatformError(null);
+    maiaAdapterRef.current?.retryTurn();
+  }, []);
 
   const resetGame = useCallback(() => {
     // Stop any running local bot clock/turn and detach any active Lichess game stream
@@ -2010,6 +2112,9 @@ export function useOtbGameController(): OtbGameController {
     setMaiaTopMoves([]);
     setIsSeeking(false);
     setPlatformError(null);
+    setOpponentStatus(DEFAULT_OPPONENT_STATUS);
+    setGameNotice(null);
+    setBotMoveFailed(false);
     captureRefNextFrameRef.current = false;
     preCommitRefRef.current = null;
     referenceFrameImageDataRef.current = null;
@@ -2036,7 +2141,13 @@ export function useOtbGameController(): OtbGameController {
     setBoardSetupCheck(DEFAULT_BOARD_SETUP_CHECK);
     setAiVisionError(null);
     setAiVisionLastResult((prev) => (prev?.mode === 'calibrate' ? prev : null));
-  }, [executeSyncActions, setBoardSetupCheck, setPendingStartGameConfig, syncSnapshot]);
+  }, [
+    executeSyncActions,
+    setBoardSetupCheck,
+    setOpponentStatus,
+    setPendingStartGameConfig,
+    syncSnapshot,
+  ]);
 
   // Manual sync & voice controls
   const repeatOpponentAnnouncement = useCallback(() => {
@@ -2107,6 +2218,15 @@ export function useOtbGameController(): OtbGameController {
     syncSnapshot();
   }, [captureCurrentFrameImageData, executeSyncActions, syncSnapshot, unlockAudio]);
 
+  const confirmBoardRestored = useCallback(() => {
+    void unlockAudio();
+    const cleanNow = !lastObservationRef.current?.isHandPresent
+      ? captureCurrentFrameImageData()
+      : null;
+    executeSyncActions(stateMachineRef.current!.confirmBoardRestored(), cleanNow);
+    syncSnapshot();
+  }, [captureCurrentFrameImageData, executeSyncActions, syncSnapshot, unlockAudio]);
+
   const cancelPendingSend = useCallback(() => {
     void unlockAudio();
     pendingVlmCommitRef.current = null;
@@ -2159,12 +2279,14 @@ export function useOtbGameController(): OtbGameController {
     const updated = audioManagerRef.current!.updateSettings(patch);
     audioSettingsRef.current = updated;
     setAudioSettings(updated);
+    saveUserPreferences({ audio: updated });
   }, []);
 
   const setRepeatIntervalMs = useCallback((ms: number) => {
     const normalized = ms <= 0 ? 0 : Math.min(30_000, Math.max(5000, Math.round(ms)));
     setRepeatIntervalMsState(normalized);
     stateMachineRef.current!.updateConfig({ repeatOpponentMoveMs: normalized });
+    saveUserPreferences({ repeatIntervalMs: normalized });
     if (normalized === 0) {
       setRepeatCountdownMs(0);
     }
@@ -2238,6 +2360,7 @@ export function useOtbGameController(): OtbGameController {
   const toggleWakeLock = useCallback(async () => {
     const next = !wakeLockEnabled;
     setWakeLockEnabled(next);
+    saveUserPreferences({ wakeLockEnabled: next });
     if (next) {
       await acquireWakeLock();
     } else {
@@ -2268,13 +2391,26 @@ export function useOtbGameController(): OtbGameController {
     }
   }, [snapshot.currentFen]);
 
+  // Lichess only reports clocks once per move, so count down locally in between.
+  // (Maia's local clock already ticks by itself.)
+  const clockAnchorRef = useRef<ClockAnchor | null>(null);
+  const isClockRunning =
+    isGameActive && platformId === 'lichess' && getRunningClockColor(snapshot) !== null;
+  const [, renderClockTick] = useReducer((n: number) => n + 1, 0);
+  let liveClock = snapshot.clock;
+  if (platformId === 'lichess') {
+    const nowMs = Date.now();
+    clockAnchorRef.current = advanceClockAnchor(clockAnchorRef.current, snapshot, nowMs);
+    if (clockAnchorRef.current) liveClock = readClock(clockAnchorRef.current, nowMs);
+  }
+
   // Auto-offer Time Scramble banner when player clock < 60s
   const playerRemainingMs =
-    snapshot.clock === null
+    liveClock === null
       ? null
       : snapshot.playerColor === 'w'
-        ? snapshot.clock.wtimeMs
-        : snapshot.clock.btimeMs;
+        ? liveClock.wtimeMs
+        : liveClock.btimeMs;
 
   const shouldOfferTimeScramble = Boolean(
     isGameActive &&
@@ -2326,6 +2462,35 @@ export function useOtbGameController(): OtbGameController {
       );
     }
   }, [snapshot, platformId, engineId]);
+
+  // 13. Re-render while a Lichess clock is running so the countdown stays live.
+  useEffect(() => {
+    if (!isClockRunning) return;
+    const timer = window.setInterval(renderClockTick, 200);
+    return () => window.clearInterval(timer);
+  }, [isClockRunning]);
+
+  // 14. Say "one minute" / "ten seconds" once each: nobody watches a phone clock mid-game.
+  const lastPlayerRemainingRef = useRef<{ gameId: string | null; ms: number } | null>(null);
+  useEffect(() => {
+    const prev = lastPlayerRemainingRef.current;
+    lastPlayerRemainingRef.current =
+      playerRemainingMs === null ? null : { gameId: snapshot.gameId, ms: playerRemainingMs };
+    if (!prev || playerRemainingMs === null || prev.gameId !== snapshot.gameId || !isGameActive) {
+      return;
+    }
+    const warning = LOW_TIME_WARNINGS.find(
+      (w) => prev.ms > w.atMs && playerRemainingMs <= w.atMs && playerRemainingMs > 0
+    );
+    if (warning) {
+      audioManagerRef.current?.playCue({
+        type: 'GAME_EVENT',
+        text: warning.text,
+        priority: 'high',
+        timestamp: Date.now(),
+      });
+    }
+  }, [playerRemainingMs, snapshot.gameId, isGameActive]);
 
   // Late-bound cross-domain ports for the extracted orchestration functions (ADR-001 §4.1).
   // Refreshed every render; read only at call time, never placed in dependency arrays.
@@ -2385,6 +2550,16 @@ export function useOtbGameController(): OtbGameController {
     resignGame,
     abortGame,
     offerDraw,
+    opponentStatus,
+    respondToDraw,
+    respondToTakeback,
+    claimVictory,
+    gameNotice,
+    clearGameNotice: () => setGameNotice(null),
+    botMoveFailed,
+    retryBotMove,
+    liveClock,
+    confirmBoardRestored,
     resetGame,
     repeatOpponentAnnouncement,
     confirmOpponentPlacedManually,

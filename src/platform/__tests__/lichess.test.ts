@@ -2000,3 +2000,136 @@ describe('LichessPlatformAdapter hardening & edge cases', () => {
   });
 });
 
+
+/* ============================================================================
+ * Friend challenge keep-alive, reconnect status and untimed games
+ * ========================================================================== */
+
+describe('LichessPlatformAdapter — challenges that wait, streams that recover', () => {
+  function setup(extra: (url: URL, init?: RequestInit) => Response | null = () => null) {
+    const events = createControlledStream();
+    const challenge = createControlledStream();
+    let challengeBody = '';
+    const fetchFn: typeof fetch = async (input, init) => {
+      const url = new URL(typeof input === 'string' ? input : input.toString());
+      const custom = extra(url, init);
+      if (custom) return custom;
+      if (url.pathname === '/api/account') return jsonResponse({ id: 'alice', username: 'Alice' });
+      if (url.pathname === '/api/stream/event') return streamResponse(events.stream);
+      if (url.pathname === '/api/challenge/Bob') {
+        challengeBody = String(init?.body);
+        return streamResponse(challenge.stream);
+      }
+      if (url.pathname.endsWith('/cancel')) return jsonResponse({ ok: true });
+      return jsonResponse({}, 404);
+    };
+    const adapter = new LichessPlatformAdapter({ fetchFn, storage: new MemoryStorage() });
+    return { adapter, events, challenge, body: () => new URLSearchParams(challengeBody) };
+  }
+  const invite = {
+    mode: 'challenge',
+    opponentUsername: 'Bob',
+    timeControl: { initialSeconds: 900, incrementSeconds: 10, rated: false },
+  } as const;
+
+  it('keeps a friend challenge open until it is resolved, and reports when it lapses', async () => {
+    const { adapter, events, challenge, body } = setup();
+    await adapter.connect({ token: 't' });
+    const outcome = adapter.startGame(invite).catch((err: unknown) => err);
+    await flushAsync();
+    challenge.pushJsonLine({ id: 'c1', destUser: { id: 'bob', name: 'Bob' } });
+    await flushAsync();
+
+    expect(body().get('keepAliveStream')).toBe('true');
+    expect(adapter.getOutgoingChallenges().map((c) => c.id)).toEqual(['c1']);
+    expect(challenge.isCanceled()).toBe(false);
+
+    events.pushJsonLine({ type: 'challengeCanceled', challenge: { id: 'c1', destUser: { name: 'Bob' } } });
+    await flushAsync();
+    expect(await outcome).toMatchObject({ code: 'CHALLENGE_EXPIRED' });
+    expect(challenge.isCanceled()).toBe(true);
+    await adapter.disconnect();
+  });
+
+  it('treats the echo of our own cancel as a user cancel, not an expiry', async () => {
+    let echo = () => {};
+    const { adapter, events, challenge } = setup((url) => {
+      if (url.pathname.endsWith('/cancel')) echo();
+      return null;
+    });
+    echo = () => events.pushJsonLine({ type: 'challengeCanceled', challenge: { id: 'c1' } });
+    await adapter.connect({ token: 't' });
+    const outcome = adapter.startGame(invite).catch((err: unknown) => err);
+    await flushAsync();
+    challenge.pushJsonLine({ id: 'c1' });
+    await flushAsync();
+    await adapter.cancelChallenge('c1');
+    expect(await outcome).toMatchObject({ code: 'CHALLENGE_CANCELED' });
+    expect(challenge.isCanceled()).toBe(true);
+    await adapter.disconnect();
+  });
+
+  it('announces when a dropped event stream is back', async () => {
+    const second = createControlledStream();
+    let opens = 0;
+    const events = createControlledStream();
+    const fetchFn: typeof fetch = async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/api/account') return jsonResponse({ id: 'alice', username: 'Alice' });
+      if (url.pathname === '/api/stream/event') {
+        opens += 1;
+        return streamResponse(opens === 1 ? events.stream : second.stream);
+      }
+      return jsonResponse({}, 404);
+    };
+    const adapter = new LichessPlatformAdapter({
+      fetchFn,
+      storage: new MemoryStorage(),
+      sleep: async () => {},
+    });
+    const statuses: string[] = [];
+    adapter.onLichessEvent((e) => {
+      if (e.type === 'status') statuses.push(e.status);
+    });
+    await adapter.connect({ token: 't' });
+    statuses.length = 0;
+    events.error(new Error('network down'));
+    await flushAsync(6);
+    expect(opens).toBe(2);
+    expect(statuses).toEqual(['reconnecting', 'connected']);
+    await adapter.disconnect();
+  });
+
+  it('reports no clock for an untimed game', async () => {
+    const game = createControlledStream();
+    const { adapter } = setup((url) =>
+      url.pathname === '/api/board/game/stream/g1' ? streamResponse(game.stream) : null
+    );
+    const seen: PlatformEvent[] = [];
+    adapter.onEvent((e) => seen.push(e));
+    await adapter.connect({ token: 't' });
+    await adapter.reconnectToOngoingGame('g1');
+    game.pushJsonLine({
+      type: 'gameFull',
+      id: 'g1',
+      variant: { key: 'standard' },
+      white: { id: 'alice', name: 'Alice' },
+      black: { id: 'bob', name: 'Bob' },
+      initialFen: 'startpos',
+      state: {
+        type: 'gameState',
+        moves: '',
+        wtime: 2147483647,
+        btime: 2147483647,
+        winc: 0,
+        binc: 0,
+        status: 'started',
+      },
+    });
+    await flushAsync();
+    const start = seen.find((e) => e.type === 'gameStart');
+    expect(start).toBeDefined();
+    expect(start && 'clock' in start ? start.clock : null).toBeUndefined();
+    await adapter.disconnect();
+  });
+});

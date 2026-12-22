@@ -58,6 +58,9 @@ export const LICHESS_RECOMMENDED_TIME_CONTROLS: ReadonlyArray<{
   { label: '30+20 Classical', config: { initialSeconds: 1800, incrementSeconds: 20, rated: false } },
 ];
 
+/** Lichess sends 2147483647 ms for both sides when a game has no clock. */
+const UNLIMITED_CLOCK_MS = 2_147_483_647;
+
 const TERMINAL_GAME_STATUSES = new Set<GameStatus>([
   'aborted',
   'mate',
@@ -847,6 +850,9 @@ export class LichessPlatformAdapter implements PlatformAdapter {
   private ongoingGames = new Map<string, LichessOngoingGame>();
   private incomingChallenges = new Map<string, LichessChallengeInfo>();
   private outgoingChallenges = new Map<string, LichessChallengeInfo>();
+  /** Open "keep this challenge alive" responses, by challenge id. */
+  private challengeKeepAlives = new Map<string, AbortController>();
+  private cancelingChallengeIds = new Set<string>();
   private acceptedChallengeIds = new Set<string>();
   private detachedGameIds = new Set<string>();
 
@@ -1326,6 +1332,7 @@ export class LichessPlatformAdapter implements PlatformAdapter {
 
     this.closeGameStream();
     this.closeEventStream();
+    for (const id of [...this.challengeKeepAlives.keys()]) this.releaseChallengeKeepAlive(id);
 
     const loops: Promise<void>[] = [];
     if (this.eventStreamLoopPromise) loops.push(this.eventStreamLoopPromise);
@@ -1484,6 +1491,13 @@ export class LichessPlatformAdapter implements PlatformAdapter {
               );
             }
 
+            if (attempt > 0) {
+              this.emitRich({
+                type: 'status',
+                status: 'connected',
+                message: 'Reconnected to Lichess',
+              });
+            }
             attempt = 0;
             if (!initialSettled) {
               settleInitial();
@@ -1580,7 +1594,13 @@ export class LichessPlatformAdapter implements PlatformAdapter {
     return false;
   }
 
+  private releaseChallengeKeepAlive(challengeId: string): void {
+    this.challengeKeepAlives.get(challengeId)?.abort();
+    this.challengeKeepAlives.delete(challengeId);
+  }
+
   private syncActiveChallengeIdAfterRemove(removedId: string): void {
+    this.releaseChallengeKeepAlive(removedId);
     if (this.activeChallengeId === removedId) {
       this.activeChallengeId = this.outgoingChallenges.keys().next().value ?? null;
     }
@@ -1764,7 +1784,13 @@ export class LichessPlatformAdapter implements PlatformAdapter {
             this.pendingStartWaiter = null;
             this.syncActiveChallengeIdAfterRemove(msg.challenge.id);
             waiter.reject(
-              new LichessApiError('Challenge was canceled.', 0, 'CHALLENGE_CANCELED')
+              this.cancelingChallengeIds.has(msg.challenge.id)
+                ? new LichessApiError('Challenge canceled by user.', 0, 'CHALLENGE_CANCELED')
+                : new LichessApiError(
+                    `${msg.challenge.destUser?.name ?? 'Your friend'} did not pick up the challenge in time. Send it again when they are online.`,
+                    0,
+                    'CHALLENGE_EXPIRED'
+                  )
             );
           }
         }
@@ -1948,6 +1974,14 @@ export class LichessPlatformAdapter implements PlatformAdapter {
               throw err;
             }
 
+            if (attempt > 0) {
+              this.emitRich({
+                type: 'status',
+                status: 'connected',
+                message: 'Reconnected to Lichess',
+                gameId,
+              });
+            }
             attempt = 0;
 
             let gameStreamTerminal = false;
@@ -2245,6 +2279,8 @@ export class LichessPlatformAdapter implements PlatformAdapter {
     fallbackIncMs?: number
   ): GameClock | undefined {
     if (state.wtime === undefined || state.btime === undefined) return undefined;
+    // Untimed games report INT_MAX (~25 days) rather than omitting the clock.
+    if (state.wtime >= UNLIMITED_CLOCK_MS && state.btime >= UNLIMITED_CLOCK_MS) return undefined;
     return {
       wtimeMs: state.wtime,
       btimeMs: state.btime,
@@ -2559,7 +2595,11 @@ export class LichessPlatformAdapter implements PlatformAdapter {
     if (config.initialFen && config.initialFen !== 'startpos') {
       params.set('fen', config.initialFen);
     }
+    // Real-time challenges expire after ~20 s unless this response stays open, which is rarely
+    // long enough for a friend to notice. Hold the stream until the challenge is resolved.
+    params.set('keepAliveStream', 'true');
 
+    const keepAlive = new AbortController();
     const data = await this.enqueueRequest(async () => {
       const res = await this.authorizedFetch(
         `/api/challenge/${encodeURIComponent(username)}`,
@@ -2572,14 +2612,12 @@ export class LichessPlatformAdapter implements PlatformAdapter {
           body: params.toString(),
         }
       );
-      return (await res.json()) as {
-        id?: string;
-        challenge?: LichessChallengeInfo;
-      };
+      return this.readChallengeAndKeepAlive(res, keepAlive);
     });
 
     const challengeId = data.challenge?.id ?? data.id;
     if (!challengeId) {
+      keepAlive.abort();
       throw new LichessApiError(
         'Lichess challenge response missing challenge id.',
         500,
@@ -2610,6 +2648,8 @@ export class LichessPlatformAdapter implements PlatformAdapter {
             }
           : { type: 'unlimited' }),
     };
+
+    this.challengeKeepAlives.set(challengeId, keepAlive);
 
     // If the game already appeared on /api/stream/event before this line ran, attach immediately
     // without inserting a stale outgoing challenge or emitting challenge_sent.
@@ -2647,9 +2687,48 @@ export class LichessPlatformAdapter implements PlatformAdapter {
     return { gameId };
   }
 
+  /**
+   * Read the challenge from the first NDJSON line, then keep draining in the background so the
+   * connection (and therefore the challenge) stays alive until `keepAlive` is aborted.
+   */
+  private async readChallengeAndKeepAlive(
+    res: Response,
+    keepAlive: AbortController
+  ): Promise<{ id?: string; challenge?: LichessChallengeInfo }> {
+    type ChallengeResponse = { id?: string; challenge?: LichessChallengeInfo };
+    if (!res.body) return (await res.json()) as ChallengeResponse;
+
+    const lines = parseNdjsonStream<ChallengeResponse>(res.body, { signal: keepAlive.signal });
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    if (this.requestTimeoutMs > 0) {
+      timer = setTimeout(() => keepAlive.abort(), this.requestTimeoutMs);
+    }
+    const first = await lines.next();
+    if (timer !== null) clearTimeout(timer);
+    void (async () => {
+      try {
+        while (!(await lines.next()).done) {
+          // Remaining lines only report how the challenge ended; the event stream does too.
+        }
+      } catch {
+        // A dropped keep-alive just lets the challenge expire, which the event stream reports.
+      }
+    })();
+    return first.value ?? {};
+  }
+
   public async cancelChallenge(challengeId?: string): Promise<void> {
     const targetId = challengeId ?? this.activeChallengeId;
     if (!targetId) return;
+    this.cancelingChallengeIds.add(targetId);
+    try {
+      await this.cancelChallengeById(targetId);
+    } finally {
+      this.cancelingChallengeIds.delete(targetId);
+    }
+  }
+
+  private async cancelChallengeById(targetId: string): Promise<void> {
 
     const cleanupLocal = () => {
       const canceledChallenge =

@@ -29,6 +29,9 @@ export interface HybridVisionEngineOptions {
   onProgress?: (progress: NeuralDownloadProgress) => void;
 }
 
+/** Longest time a covered-looking board may delay capturing a new BEFORE reference. */
+const OCCLUDED_REFERENCE_MAX_HOLD_MS = 5000;
+
 /**
  * Fused Hybrid Vision Engine: runs `ClassicalDiffEngine` (~2-4 ms, 0 MB, instant startup)
  * alongside `NeuralWasmEngine` (`chesscam-mobilenetv4-320-v5-cal-fp16.tflite`, 21.8 MB cached).
@@ -225,6 +228,18 @@ export class HybridVisionEngine implements BoardVisionEngine {
   }
 
   private lowConfidenceCooldownUntilMs = 0;
+  /**
+   * Since when a new BEFORE reference has been refused because the board looks covered. Kept until
+   * the next clear read, so a board the model never reads well is only held up once.
+   */
+  private occludedReferenceSinceMs: number | null = null;
+
+  private isRefusingOccludedReference(nowMs: number): boolean {
+    return (
+      this.occludedReferenceSinceMs !== null &&
+      nowMs - this.occludedReferenceSinceMs < OCCLUDED_REFERENCE_MAX_HOLD_MS
+    );
+  }
 
   async processFrame(imageData: ImageData, ctx: VisionFrameContext): Promise<BoardObservation> {
     return this.processFrameLike(imageData, ctx);
@@ -300,11 +315,24 @@ export class HybridVisionEngine implements BoardVisionEngine {
         // never keep a freshly captured BEFORE reference from this occluded frame, and throttle
         // retries so a motionless hovering hand cannot spin WASM back-to-back at 100% CPU.
         if (ctx.captureReference || !classicalHadRef) {
-          this.classical.clearReferenceFrame();
+          this.occludedReferenceSinceMs ??= ctx.timestamp;
+          if (this.isRefusingOccludedReference(ctx.timestamp)) {
+            this.classical.clearReferenceFrame();
+          }
         }
         this.neuralDirty = true;
         this.lowConfidenceCooldownUntilMs = ctx.timestamp + 450;
+      } else if (
+        !classicalHadRef &&
+        ctx.timestamp < this.lowConfidenceCooldownUntilMs &&
+        this.isRefusingOccludedReference(ctx.timestamp)
+      ) {
+        // Between throttled neural retries the cached read says nothing about this frame, and
+        // Classical Diff has just captured the still-covered board again.
+        this.classical.clearReferenceFrame();
+        return { ...classicalObs, probs: null, diffScores: null, confidence: 0, engineId: this.id };
       } else if (isFreshNeural && motionScore <= 0.1) {
+        this.occludedReferenceSinceMs = null;
         this.neuralDirty = false;
         this.lowConfidenceCooldownUntilMs = 0;
         if (classicalObs.diffScores && classicalObs.diffScores.length === 64) {

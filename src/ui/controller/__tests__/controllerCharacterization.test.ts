@@ -413,3 +413,108 @@ describe('handlePlatformEvent', () => {
     expect(f.ctx.setBoardOrientation).toHaveBeenCalledWith('black');
   });
 });
+
+describe('handlePlatformEvent — opponent requests, reconnects and rematches', () => {
+  const scope = (f: Fakes) => ({
+    maia: {
+      getEval: () => null,
+      getTopMoves: () => [],
+      isUsingFallback: () => false,
+      stopGame: vi.fn(),
+    } as never,
+    lichess: {
+      getOngoingGames: () => [],
+      getIncomingChallenges: () => [],
+      getOutgoingChallenges: () => [],
+    } as never,
+    sm: f.sm as never,
+  });
+  const lichessCtx = (patch: Partial<GameSyncSnapshot> = {}) => {
+    const f = makeCtx(snapshot(patch));
+    f.ctx.platformIdRef.current = 'lichess';
+    return f;
+  };
+  const state = (patch: object) =>
+    ({ type: 'gameState', gameId: 'g1', moves: [], status: 'started', ...patch }) as PlatformEvent;
+
+  it('raises a draw offer once, by voice and on screen, and drops it when withdrawn', () => {
+    const f = lichessCtx();
+    handlePlatformEvent(f.ctx, scope(f), 'lichess', state({ drawOfferBy: 'b' }));
+    handlePlatformEvent(f.ctx, scope(f), 'lichess', state({ drawOfferBy: 'b' }));
+    expect(f.ctx.opponentStatusRef.current.offersDraw).toBe(true);
+    expect(f.audio.playCue).toHaveBeenCalledTimes(1);
+    expect(f.audio.playCue.mock.calls[0][0].text).toBe('Your opponent offers a draw.');
+    handlePlatformEvent(f.ctx, scope(f), 'lichess', state({ drawOfferBy: null }));
+    expect(f.ctx.opponentStatusRef.current.offersDraw).toBe(false);
+  });
+
+  it("does not mistake the player's own offer for the opponent's", () => {
+    const f = lichessCtx();
+    handlePlatformEvent(f.ctx, scope(f), 'lichess', state({ drawOfferBy: 'w' }));
+    expect(f.ctx.opponentStatusRef.current).toMatchObject({ offersDraw: false, drawOfferSent: true });
+    expect(f.audio.playCue).not.toHaveBeenCalled();
+  });
+
+  it('tracks an opponent who left, and when the win can be claimed', () => {
+    const f = lichessCtx();
+    const before = Date.now();
+    handlePlatformEvent(f.ctx, scope(f), 'lichess', {
+      type: 'opponentGone',
+      gameId: 'g1',
+      gone: true,
+      claimWinInSeconds: 30,
+    });
+    const claimAtMs = f.ctx.opponentStatusRef.current.gone?.claimAtMs ?? 0;
+    expect(claimAtMs).toBeGreaterThanOrEqual(before + 30_000);
+    handlePlatformEvent(f.ctx, scope(f), 'lichess', { type: 'opponentGone', gameId: 'g1', gone: false });
+    expect(f.ctx.opponentStatusRef.current.gone).toBeNull();
+  });
+
+  it('shows a reconnect without reading a technical error aloud', () => {
+    const f = lichessCtx();
+    handlePlatformEvent(f.ctx, scope(f), 'lichess', {
+      type: 'error',
+      code: 'GAME_STREAM_RECONNECTING',
+      message: 'Game stream abc interrupted: TypeError',
+    });
+    expect(f.ctx.setPlatformError).toHaveBeenCalledWith(expect.stringContaining('Reconnecting'));
+    expect(f.ctx.ports.speakSystemError).not.toHaveBeenCalled();
+  });
+
+  it('follows an online game that starts while the player is on the bot tab', () => {
+    const f = makeCtx(snapshot({ phase: 'IDLE', gameId: null }));
+    f.ctx.platformIdRef.current = 'maia3';
+    handlePlatformEvent(f.ctx, scope(f), 'lichess', {
+      type: 'gameStart',
+      gameId: 'online',
+      playerColor: 'w',
+      initialFen: 'startpos',
+      opponentName: 'Bob',
+      moves: [],
+    });
+    expect(f.ctx.platformIdRef.current).toBe('lichess');
+    expect(f.sm.onPlatformEvent).toHaveBeenCalledTimes(1);
+  });
+
+  it('uses a pre-game board check for one game only, so a rematch is checked again', () => {
+    const f = makeCtx(snapshot({ phase: 'IDLE', gameId: null }));
+    const start = (gameId: string) =>
+      handlePlatformEvent(f.ctx, scope(f), 'maia3', {
+        type: 'gameStart',
+        gameId,
+        playerColor: 'w',
+        initialFen: 'startpos',
+        opponentName: 'Maia',
+        moves: [],
+      });
+    f.ctx.platformIdRef.current = 'maia3';
+    f.ctx.isBoardCalibratedRef.current = true;
+    f.ctx.verifiedSetupFingerprintRef.current = new Float32Array(64);
+    f.ctx.verifiedSetupFrameRef.current = fakeImage(4);
+    f.ctx.boardSetupCheckRef.current = { ...f.ctx.boardSetupCheckRef.current, status: 'ok' };
+    start('first');
+    expect(f.ctx.boardSetupCheckRef.current.status).toBe('ok');
+    start('rematch');
+    expect(f.ctx.boardSetupCheckRef.current).toMatchObject({ status: 'checking', gameId: 'rematch' });
+  });
+});

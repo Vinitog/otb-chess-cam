@@ -1,4 +1,4 @@
-# OTB Chess Cam
+# Overboard (OTB Chess Cam)
 
 A mobile-first, dark-OLED Progressive Web App (PWA) for playing online chess (**Lichess Board API**) and human-like local practice games (**Maia-3 ONNX**) on a real physical chessboard using your phone or laptop camera — with **hands-free voice callouts**, **physical move verification**, **mismatch recovery**, and a **pluggable Computer Vision Lab**.
 
@@ -38,40 +38,37 @@ Mobile browsers only grant `navigator.mediaDevices.getUserMedia` over **HTTPS** 
 
 ---
 
-## 2. Zero-Hardware Dry Run (Try It Immediately)
+## 2. Playing a Game
 
-You do **not** need a physical chessboard, tripod, or Lichess account to test the complete game & voice loop:
+1. **Point the camera at the board.** Tap **Turn On Camera** with all four corners in view. The grid locks by itself when the picture is still; **Adjust Corners** sets it by hand.
+2. **Pick an opponent.** Choose **Play Bot** (Maia, a human-like bot from 600 to 2600 Elo, running on the device) or **Play on Lichess** (quick match, Stockfish, or a friend). Colour, clock and level are remembered.
+3. **Move your piece.** Overboard shows `Sending e4` for 1.5 seconds. Put the piece back in that time to cancel. A canceled move is not sent again unless you ask for it.
+4. **Listen for the reply.** The opponent's move is spoken and shown as an arrow. Play it on your board and wait for the chime.
 
-1. **Simulated Camera Dry-Run (Default Engine):**
-   - Open the **Play** tab — `Simulated Camera (Dry-Run)` is selected by default.
-   - Under **Setup → Opponent**, keep **Maia-3 Practice** selected (with **Offline Heuristic Fallback** enabled if you are offline or want instant zero-download play, or click **Preload** to download the 10.8 MB `Maia-3 5M` ONNX model).
-   - Click **Start Maia-3 Practice Game** (tap anywhere first or hit **Unlock Audio** in the top bar for voice callouts & chimes).
-   - Tap squares on the 2D board (or pick a move in the **Simulated Camera Dry-Run Dock**) to simulate moving a physical piece. Watch the ~1s settle → **1.5s physical undo window** (`Sending e4... move piece back to cancel`) → commit!
-   - When Maia-3 replies, the app locks outgoing moves and announces the move aloud (`Opponent played: e7 → e5`). Use the dry-run buttons to test:
-     - **Place Opponent Move Correctly** → confirmation chime & unlocks your turn.
-     - **Place Opponent on WRONG Square** → triggers `MISMATCH_RECOVERY` with targeted square hints.
-     - **Half-Complete Castling** → tests partial-castle guidance (`Move rook h8 to f8`).
-     - **Hold Hand in Frame** / **Put Piece Back (Undo)** → pauses or cancels the 1.5s undo window.
-2. **CV Lab Synthetic Generator:**
-   - Open the **CV Lab** tab, keep **Synthetic Generator** selected (`Start Position`, `1. e4`, `2. Nf3`, `Kingside Castling O-O`), adjust **Perspective Tilt** and **Brightness Shift**, and click **Run Benchmark** to compare `Classical Diff` and `Neural WASM` side-by-side.
+During a game:
+
+- **Continue on Device** plays by tapping the screen, with a picker for promotion pieces. It is offered when you have less than 60 seconds left.
+- **Draw offers, takeback requests and an opponent who left** appear as cards above the board and are spoken aloud. After a takeback the camera waits until your board matches the screen.
+- **Tap any move** under the board to look at that position. After the game, use the replay buttons or the arrow keys.
+
+### Without a chessboard
+
+Lock the camera on anything with **Adjust Corners**, start a game, and tap **Continue on Device**. The developer **CV Lab** (tap the version line in Settings five times) runs the vision engines on synthetic boards, the live camera or an uploaded file.
 
 ---
 
 ## 3. Connecting Lichess (Board API)
 
-Open **Play → Setup → Opponent → Lichess Board API**:
+Open **Play on Lichess**:
 
-- **Personal Access Token (fastest for personal use):**
-  1. Generate a token at `https://lichess.org/account/oauth/token` with scopes: `board:play`, `challenge:read`, `challenge:write`.
-  2. Paste the `lip_...` token into the PAT field and click **Connect**.
-- **OAuth 2.0 PKCE:**
-  - Enter a client ID (e.g., `otb-chess-cam`) and click **OAuth Login**. The PWA handles the `?code=...&state=...` redirect callback automatically on return.
+- **Sign in with Lichess** uses OAuth 2.0 PKCE. The app handles the redirect back.
+- **Personal Access Token:** generate one at `https://lichess.org/account/oauth/token` with the scopes `board:play`, `challenge:read` and `challenge:write`, then paste the `lip_...` token.
 
 ### Official Lichess Board API Rules Enforced
 - **Human accounts only** (`BOT`-flagged accounts are rejected by Lichess's Board API).
 - **Public seeks (`POST /api/board/seek`)** only permit **Rapid (8m+ estimated duration), Classical, and Correspondence** time controls (`10+5`, `15+10`, `20+0`, `30+0`). Blitz and Bullet are intentionally disabled for public seeks; use **Lichess AI (Level 1–8)** or **Friend Challenge** if you want faster controls.
 - **Sequential move queue & HTTP 429 guard:** Move requests serialize 1-at-a-time and enforce a strict 60-second cooldown on HTTP `429`.
-- **Time Scramble escape hatch:** When your clock drops below **60 seconds**, the HUD offers a one-tap switch to **Time Scramble** mode so you can tap moves directly on the 2D board without camera locks.
+- **Time Scramble escape hatch:** When your clock drops below **60 seconds**, the HUD offers a one-tap switch to **Time Scramble** mode (**Continue on Device**) so you can tap moves directly on the 2D board without camera locks.
 
 ---
 
@@ -121,11 +118,12 @@ otb-chess-cam/
 │   │   ├── legalMoveTracker.ts # Probabilistic (64x13) & diff (64) legal move & castling scorer
 │   │   └── gameSyncStateMachine.ts # Deterministic OTB sync, 1.5s undo, opponent lock & mismatch recovery
 │   ├── cv/
-│   │   ├── wakeOnMotion.ts     # Illumination-compensated stillness & hand-in-frame gate
-│   │   ├── homography.ts       # DLT/IRLS homography warp + pre-game lighting/glare diagnostics
+│   │   ├── hybridVisionEngine.ts  # Default engine: fuses the classical and neural engines
 │   │   ├── classicalDiffEngine.ts # 0 MB 4-corner warp + luma/chroma/Sobel diff engine
-│   │   ├── neuralWasmEngine.ts # On-device MobileNetV4-320 LiteRT.js WASM engine (cached in IDB/Cache)
-│   │   └── simulatedEngine.ts  # Camera-less dry-run engine (moves, mistakes, partial castle, hand)
+│   │   ├── neuralWasmEngine.ts    # On-device MobileNetV4-320 LiteRT.js WASM engine (cached)
+│   │   ├── wakeOnMotion.ts        # Illumination-compensated stillness & hand-in-frame gate
+│   │   ├── homography.ts          # DLT/IRLS homography warp + lighting/glare diagnostics
+│   │   └── vlmCalibration.ts      # Client for the optional cloud vision proxy (functions/)
 │   ├── platform/
 │   │   ├── maia3Codec.ts       # Maia-3 4352-move vocabulary codec, Black mirroring, legal masking
 │   │   ├── maia3.worker.ts     # Off-main-thread ONNX Runtime Web Worker (+ iOS Safari WASM fix)
@@ -136,15 +134,20 @@ otb-chess-cam/
 │   │   ├── moveAnnouncer.ts    # Spaced algebraic TTS phrasing ("g 8 to f 6") + mismatch hints
 │   │   └── speechEngine.ts     # AudioFeedbackManager (iOS unlock, queue hygiene, live caption log)
 │   └── ui/
-│       ├── useOtbGameController.ts # Unified app controller hook (camera, tick loop, WakeLock, OAuth)
-│       ├── PlayView.tsx        # Glanceable HUD banners, 2D board, clocks, Dry-Run Dock, captions
-│       ├── ChessBoard2D.tsx    # Interactive vector-SVG chessboard with arrows & mismatch highlights
-│       ├── SetupPanel.tsx      # Maia-3 / Lichess / CV Engine / Audio settings drawer
-│       ├── CalibrateView.tsx   # Touch-draggable 4-corner quad, 8x8 grid, glare meter, 8x8 heatmap
-│       ├── CvLabView.tsx       # Side-by-side CV benchmark workbench (Synthetic / Camera / Upload)
-│       └── cameraUtils.ts      # Track-stop-before-switch camera helper & synthetic board renderer
-└── docs/
-    └── PRIOR_ART_AND_LESSONS.md # 2020–2026 OTB CV & e-board prior-art analysis & UX failure mitigations
+│       ├── useOtbGameController.ts # App controller hook (see docs/ADR-001)
+│       ├── controller/         # Its parts: frame loop, platform events, setup check, persistence
+│       ├── PlayView.tsx        # Setup flow, status banners, board, clocks and game controls
+│       ├── ChessBoard2D.tsx    # Vector-SVG chessboard: arrows, mismatch highlights, promotion picker
+│       ├── MovesPanel.tsx      # Score sheet, opening name and game replay
+│       ├── GameOverCard.tsx    # Result, rematch, sharing and export
+│       ├── OpponentRequests.tsx # Draw offers, takebacks, opponent left, short notices
+│       ├── openings.ts         # Offline opening names, matched by position
+│       ├── liveClock.ts        # Counts the running clock down between server updates
+│       ├── CameraAlignCard.tsx # Camera preview, automatic lock and manual corners
+│       ├── SettingsModal.tsx   # Voice, board theme, engine and AI vision settings
+│       └── CvLabView.tsx       # Side-by-side CV benchmark workbench
+├── functions/                  # Firebase Functions: vision proxy, debug capture, client log
+└── docs/                       # Architecture decisions, audits and research
 ```
 
 For the full engineering research behind the verification state machine, Wake-on-Motion stillness gate, camera-switching fix, and audio-first ergonomics, see [`docs/PRIOR_ART_AND_LESSONS.md`](docs/PRIOR_ART_AND_LESSONS.md).
