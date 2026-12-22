@@ -43,6 +43,9 @@ export function handlePlatformEvent(ctx: ControllerCtx, scope: { maia: Maia3Plat
     aiVisionSettingsRef,
     referenceFrameImageDataRef,
     referenceFrameFenRef,
+    haloHoldStartedAtMsRef,
+    prevHaloGrayRef,
+    sawHandSinceRefCaptureRef,
     boardSetupCheckRef,
     pendingStartSetupCheckGameIdRef,
     setupMismatchFingerprintRef,
@@ -154,6 +157,9 @@ export function handlePlatformEvent(ctx: ControllerCtx, scope: { maia: Maia3Plat
         }
         referenceFrameImageDataRef.current = verifiedSetupFrameRef.current;
         referenceFrameFenRef.current = STARTING_FEN;
+        sawHandSinceRefCaptureRef.current = false;
+        haloHoldStartedAtMsRef.current = null;
+        prevHaloGrayRef.current = null;
         captureRefNextFrameRef.current = false;
       }
       setBoardSetupCheck({

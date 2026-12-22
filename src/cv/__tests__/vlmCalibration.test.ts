@@ -1,12 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import {
+  ALLOWED_VLM_MODEL_IDS,
   buildShadowLogEntry,
+  buildVlmLocalSignals,
   checkVisionProxyHealth,
   checkVlmPieceConservation,
   chooseVlmEscalationMode,
   compareVlmPlacementWithGame,
   computeBoardCropRect,
   computeBoardFingerprint,
+  computeBoardOuterHaloMetrics,
   computeDiagramGridLayout,
   computeFingerprintDiff,
   computeFrameFingerprint,
@@ -17,20 +20,26 @@ import {
   detectCameraShiftFromObservation,
   doesObservationShowExtraChangeBeyondOpponent,
   estimateUsageCostUsd,
+  evaluateLocalizedShadowVeto,
   evaluateStartBoardSetup,
   extractDisambiguationChangedSquares,
   extractTopChangedSquares,
+  hasHighConfidenceNeuralMoveOrDesync,
   hasMeaningfulBoardChange,
   hasNeuralBoardDisagreement,
   hasObservationBoardChange,
   hasUnexplainedExtraBoardChange,
+  isLocalizedShadowVetoedByNeural,
   isSquareOccludedByTallerPiece,
   isValidFenPlacement,
   isVlmCameraShiftReported,
+  MAX_HALO_MOVING_DEFER_MS,
+  MAX_HALO_STATIC_DEFER_MS,
   refineBoardCornersLocally,
   requestVisionProxy,
   resolveOpponentVlmDisambiguation,
   shouldAutoEscalateToVlm,
+  shouldDeferEscalationForHalo,
   shouldSpeakDisambiguateMismatch,
   shouldTriggerPeriodicVlmSync,
   spokenPieceClass,
@@ -1843,6 +1852,222 @@ describe('VLM Calibration & Sync Client', () => {
     expect(
       isVlmCameraShiftReported(['White pawn on e4 slightly occluded'], 'Black queen is missing from b4.')
     ).toBe(false);
+  });
+
+  it('includes google/gemini-helium in allowed VLM models with Hydrogen-tier pricing', () => {
+    expect(ALLOWED_VLM_MODEL_IDS.has('google/gemini-helium')).toBe(true);
+    const cost = estimateUsageCostUsd('google/gemini-helium', {
+      promptTokens: 1_000_000,
+      completionTokens: 1_000_000,
+      totalTokens: 2_000_000,
+      costUsd: null,
+    });
+    expect(cost).toBeCloseTo(9.0, 5);
+  });
+
+  it('computeBoardOuterHaloMetrics rejects uniform exposure shifts and board-only shadows while catching outer-rim arms and corner hands', () => {
+    const w = 160;
+    const h = 160;
+    const corners: BoardCorners = [
+      [0.2, 0.2],
+      [0.8, 0.2],
+      [0.8, 0.8],
+      [0.2, 0.8],
+    ];
+    const makeFrame = (pixelFn: (x: number, y: number) => number) => {
+      const data = new Uint8ClampedArray(w * h * 4);
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const v = Math.max(0, Math.min(255, Math.round(pixelFn(x, y))));
+          const i = (y * w + x) * 4;
+          data[i] = v;
+          data[i + 1] = v;
+          data[i + 2] = v;
+          data[i + 3] = 255;
+        }
+      }
+      return { data, width: w, height: h };
+    };
+
+    const inBoard = (x: number, y: number) => x >= 32 && x < 128 && y >= 32 && y < 128;
+    // Reference frame: bright floor on top (210), dark table on bottom (20), mid board (130)
+    const ref = makeFrame((x, y) => (inBoard(x, y) ? 130 : y < 80 ? 210 : 20));
+
+    // 1) Identical frame -> halo clear
+    const identical = computeBoardOuterHaloMetrics(ref, ref, corners);
+    expect(identical.valid).toBe(true);
+    expect(identical.haloHandLikely).toBe(false);
+    expect(identical.maxRimFrac).toBe(0);
+
+    // 2) Uniform 15% exposure drop across entire scene -> gain compensation rejects false positive
+    const dimmedAll = makeFrame((x, y) => (inBoard(x, y) ? 130 : y < 80 ? 210 : 20) * 0.85);
+    const expShift = computeBoardOuterHaloMetrics(dimmedAll, ref, corners);
+    expect(expShift.valid).toBe(true);
+    expect(expShift.haloHandLikely).toBe(false);
+    expect(expShift.maxRimFrac).toBe(0);
+
+    // 3) Board-only shadow (-12 luma on board, static bright floor & dark table outside) -> min(raw, gain) rejects false positive
+    const boardShadowOnly = makeFrame((x, y) => (inBoard(x, y) ? 118 : y < 80 ? 210 : 20));
+    const shadowOnlyRes = computeBoardOuterHaloMetrics(boardShadowOnly, ref, corners);
+    expect(shadowOnlyRes.valid).toBe(true);
+    expect(shadowOnlyRes.dLuma).toBeCloseTo(-12, 0);
+    expect(shadowOnlyRes.haloHandLikely).toBe(false);
+    expect(shadowOnlyRes.maxRimFrac).toBe(0);
+
+    // 4) Forearm enters top outer halo strip (y in 12..30, x in 32..110) -> caught!
+    const armOverTop = makeFrame((x, y) => {
+      if (y >= 12 && y <= 30 && x >= 32 && x <= 110) return 95;
+      return inBoard(x, y) ? 120 : y < 80 ? 210 : 20;
+    });
+    const armRes = computeBoardOuterHaloMetrics(armOverTop, ref, corners);
+    expect(armRes.valid).toBe(true);
+    expect(armRes.topFrac).toBeGreaterThan(0.5);
+    expect(armRes.haloHandLikely).toBe(true);
+
+    // 5) Corner hand holding castling rook in first quarter of top strip only -> maxQuarterFrac catches it!
+    const cornerHand = makeFrame((x, y) => {
+      if (y >= 14 && y <= 28 && x >= 32 && x <= 56) return 85;
+      return inBoard(x, y) ? 130 : y < 80 ? 210 : 20;
+    });
+    const cornerRes = computeBoardOuterHaloMetrics(cornerHand, ref, corners);
+    expect(cornerRes.valid).toBe(true);
+    expect(cornerRes.maxQuarterFrac).toBeGreaterThanOrEqual(0.22);
+    expect(cornerRes.haloHandLikely).toBe(true);
+
+    // 6) Inter-frame motion check: static repeated arm frame has 0 interMotionFrac, shifted arm has >0.04
+    const staticRepeat = computeBoardOuterHaloMetrics(armOverTop, ref, corners, armRes.haloGray);
+    expect(staticRepeat.interMotionFrac).toBe(0);
+    const shiftedArm = makeFrame((x, y) => {
+      if (y >= 12 && y <= 30 && x >= 55 && x <= 128) return 95;
+      return inBoard(x, y) ? 120 : y < 80 ? 210 : 20;
+    });
+    const movingRes = computeBoardOuterHaloMetrics(shiftedArm, ref, corners, armRes.haloGray);
+    expect(movingRes.interMotionFrac).toBeGreaterThan(0.04);
+
+    // 7) Tightly framed camera (corners at [0,0]..[1,1]) skips all out-of-bounds strips cleanly
+    const fullFrameCorners: BoardCorners = [
+      [0, 0],
+      [1, 0],
+      [1, 1],
+      [0, 1],
+    ];
+    const tightRes = computeBoardOuterHaloMetrics(armOverTop, ref, fullFrameCorners);
+    expect(tightRes.valid).toBe(false);
+    expect(tightRes.haloHandLikely).toBe(false);
+  });
+
+  it('shouldDeferEscalationForHalo bounds static deferral at 2.5s and moving deferral at 4.0s', () => {
+    const staticHand = { valid: true, haloHandLikely: true, interMotionFrac: 0.01 };
+    expect(shouldDeferEscalationForHalo(staticHand, 500)).toEqual({ defer: true, reason: 'halo_hand_defer' });
+    expect(shouldDeferEscalationForHalo(staticHand, MAX_HALO_STATIC_DEFER_MS)).toEqual({
+      defer: false,
+      reason: 'halo_defer_cap_reached',
+    });
+
+    const movingHand = { valid: true, haloHandLikely: true, interMotionFrac: 0.08 };
+    expect(shouldDeferEscalationForHalo(movingHand, MAX_HALO_STATIC_DEFER_MS)).toEqual({
+      defer: true,
+      reason: 'halo_hand_defer',
+    });
+    expect(shouldDeferEscalationForHalo(movingHand, MAX_HALO_MOVING_DEFER_MS)).toEqual({
+      defer: false,
+      reason: 'halo_defer_cap_reached',
+    });
+
+    expect(shouldDeferEscalationForHalo({ valid: true, haloHandLikely: false, interMotionFrac: 0 }, 100)).toEqual({
+      defer: false,
+      reason: 'halo_clear',
+    });
+  });
+
+  it('hasHighConfidenceNeuralMoveOrDesync ignores mild 2-square oblique noise and triggers on severe desync or opponent-move alignment', () => {
+    const baseProbs = fenToSyntheticProbs(STARTING_FEN, 0.02);
+    // 2 mild oblique squares with 1 - P = 0.50 -> triggers hasNeuralBoardDisagreement, NOT high-bar escape hatch
+    const mildNoise = baseProbs.map((r) => [...r]);
+    const c1 = squareToIndex('c1');
+    const d8 = squareToIndex('d8');
+    mildNoise[c1] = mildNoise[c1].map((_, idx) => (idx === 3 ? 0.5 : idx === 0 ? 0.5 : 0));
+    mildNoise[d8] = mildNoise[d8].map((_, idx) => (idx === 11 ? 0.5 : idx === 0 ? 0.5 : 0));
+    expect(hasNeuralBoardDisagreement(mildNoise, STARTING_FEN)).toBe(true);
+    expect(hasHighConfidenceNeuralMoveOrDesync(mildNoise, STARTING_FEN, null)).toBe(false);
+
+    // >= 3 strong disagreeing squares -> triggers high-bar escape hatch
+    const e4 = resolveUciMove(STARTING_FEN, 'e2e4')!;
+    const e5 = resolveUciMove(e4.fenAfter, 'e7e5')!;
+    const severeProbs = fenToSyntheticProbs(e5.fenAfter, 0.02);
+    expect(hasHighConfidenceNeuralMoveOrDesync(severeProbs, STARTING_FEN, null)).toBe(true);
+
+    // Pending opponent move aligned on both from & to -> triggers high-bar escape hatch
+    const afterE4Probs = fenToSyntheticProbs(e4.fenAfter, 0.05);
+    expect(hasHighConfidenceNeuralMoveOrDesync(afterE4Probs, STARTING_FEN, e4)).toBe(true);
+  });
+
+  it('evaluateLocalizedShadowVeto flags moderate 2-square corner shadows while respecting all safety exemptions', () => {
+    const cleanProbs = fenToSyntheticProbs(STARTING_FEN, 0.03);
+    const shadowDiffs = new Array<number>(64).fill(0.02);
+    shadowDiffs[squareToIndex('h1')] = 0.39;
+    shadowDiffs[squareToIndex('g1')] = 0.26;
+
+    // 1) Localized corner shadow with neural strongly agreeing on expected pieces -> wouldVeto: true
+    const vetoRes = evaluateLocalizedShadowVeto(
+      { diffScores: shadowDiffs, probs: cleanProbs, confidence: 0.9, isCached: false },
+      STARTING_FEN,
+      'd7d5',
+      'AWAITING_OPPONENT_EXECUTION'
+    );
+    expect(vetoRes.wouldVeto).toBe(true);
+    expect(vetoRes.flaggedSquares).toEqual(['g1', 'h1']);
+
+    // 2) Overlaps pending opponent move -> NEVER veto
+    expect(
+      isLocalizedShadowVetoedByNeural(
+        { diffScores: shadowDiffs, probs: cleanProbs, confidence: 0.9, isCached: false },
+        STARTING_FEN,
+        'g1f3',
+        'AWAITING_OPPONENT_EXECUTION'
+      )
+    ).toBe(false);
+
+    // 3) Peak diff >= 0.55 -> NEVER veto
+    const strongDiffs = [...shadowDiffs];
+    strongDiffs[squareToIndex('h1')] = 0.6;
+    expect(
+      isLocalizedShadowVetoedByNeural(
+        { diffScores: strongDiffs, probs: cleanProbs, confidence: 0.9, isCached: false },
+        STARTING_FEN,
+        null,
+        'YOUR_TURN'
+      )
+    ).toBe(false);
+
+    // 4) MISMATCH_RECOVERY -> NEVER veto
+    expect(
+      isLocalizedShadowVetoedByNeural(
+        { diffScores: shadowDiffs, probs: cleanProbs, confidence: 0.9, isCached: false },
+        STARTING_FEN,
+        null,
+        'MISMATCH_RECOVERY'
+      )
+    ).toBe(false);
+
+    // 5) buildVlmLocalSignals packages shadow veto + diff/neural/halo diagnostics cleanly
+    const sig = buildVlmLocalSignals({
+      obs: { motionScore: 0.02, diffScores: shadowDiffs, probs: cleanProbs, confidence: 0.9, isCached: false },
+      referenceFen: STARTING_FEN,
+      pendingOpponentUci: 'd7d5',
+      phase: 'AWAITING_OPPONENT_EXECUTION',
+      uncertainMs: 1250,
+      msSinceLastHand: 4200,
+      haloDeferMs: 0,
+      sawHandSinceRef: false,
+    });
+    expect(sig.wouldShadowVeto).toBe(true);
+    expect(sig.changedCount).toBe(2);
+    expect(sig.maxDiff).toBe(0.39);
+    expect(sig.topDiffs).toContain('h1:0.39');
+    expect(sig.uncertainMs).toBe(1250);
+    expect(sig.msSinceLastHand).toBe(4200);
+    expect(sig.sawHandSinceRef).toBe(false);
   });
 });
 

@@ -1,6 +1,6 @@
 # ADR-002: Cloud Escalation Gating, Telemetry & Offline Tuning
 
-- **Status:** Proposed
+- **Status:** Phases 1 & 2 implemented (2026-12-22); Phase 3 (`wouldShadowVeto`) collecting telemetry; Phase 4 optional
 - **Date:** 2026-12-22
 - **Evidence baseline:** E2E game `maia3-1-1797925973873` (33 plies, 1-0 mate, 300 s, `hybrid-neural`) and 19 GCS debug captures (`gs://otb-chess-cam-vision-debug/captures/2026-12-22/`)
 - **Related history:** Commit `8755f14` (*Fix WakeOnMotion false hand-locks via strict board-quad ROI*), commit `09272f8` (*Fix Holding flicker, pawn sightline ambiguity, camera shift auto-recalibration*), `docs/PRIOR_ART_AND_LESSONS.md`
@@ -268,3 +268,27 @@ CPU overhead of the halo check is **~0.2 ms** (1,920 pixel reads) and runs **onl
 | Avoidable `unchanged` calls | 2 | 2 (logged via `wouldShadowVeto`) | 0 |
 | Local move latency (91% of plies) | 7–80 ms / frame | **Unchanged (+0 ms)** | **Unchanged (+0 ms)** |
 | Hand-overlap move confirmation time | 10–14 s (2 round-trips) | **~1–2 s (local) or ~7 s (1 call)** | **~1–2 s (local) or ~7 s (1 call)** |
+
+---
+
+## 7. Implementation Notes & Empirical Validation (2026-12-22)
+
+### 7.1 Outer-Halo Illumination Formula Refinement (Caught by `scripts/eval-captures.ts`)
+Running `npm run eval:captures` against the 12 `BEFORE | AFTER` `disambiguate` captures from `2026-12-22` exposed a real exposure-compensation artifact before shipping:
+- Naive additive board-mean subtraction (`(cur - curBoardMean) - (ref - refBoardMean)`) invented a `20.1%` false rim diff on `b7c6` (`dLuma = -10.0`) because the pitch-black stool stayed constant while the board darkened.
+- Pure multiplicative scaling (`|cur - ref * boardGain|`) fixed the stool (`6%`) but invented a `32%` false diff on the bright white floor whose brightness stayed constant while only the board darkened.
+- Taking **`min(|cur - ref|, |cur - ref * boardGain|)`** rejects both uniform camera auto-exposure shifts and board-only shadows over static dark/bright surroundings, dropping all 5 real move/mismatch captures to **`maxRim <= 4.2%`** (`maxQuarter <= 10.4%`) while keeping arm-over-board captures at **`29.4%–78.6%`** and catching the mid-castling corner hand via **`maxQuarterFrac >= 22%`** (`22.7%` vs `10.4%` max real move):
+  - **`hand_present` deferred:** **5 / 5 (100%)**
+  - **`real_move` false-defer:** **0 / 5 (0%)** across all thresholds `10%–20%`
+
+### 7.2 Gemini Helium Evaluation (`google/gemini-helium` vs `google/gemini-4-hydrogen` vs `google/gemini-4-neon`)
+Evaluated on all 19 real captures from `2026-12-22` using the production prompts (`functions/src/prompts.ts`) and response normalizer (`functions/src/validation.ts`) at `reasoning.effort = "low"`, `temperature = 0`:
+
+| Model | Total Cost (19 calls) | Avg Latency (Cal / Resync / Disambig) | Accuracy vs Ground Truth | Notable Failure Modes |
+|---|---:|---:|---:|---|
+| **`google/gemini-4-neon`** *(current default)* | \$0.3672 | **9.12 s** (17.8 s / 11.4 s / 6.2 s) | **19 / 19** | Slowest & 2.2× cost, zero errors |
+| **`google/gemini-helium`** *(added to allowlist)* | \$0.1660 (-55%) | **3.57 s** (3.9 s / 4.1 s / 3.3 s) | **17 / 19** (18/19 on cal re-probe) | Missed hard dark-on-dark `f8d6` (`unchanged`, safe miss); 1 flaky `calibrate` `corners=null` (passed on re-probe, `dCorner=0.010`); **0 hallucinations** |
+| **`google/gemini-4-hydrogen`** *(legacy)* | \$0.1549 (-58%) | **3.46 s** (3.3 s / 4.9 s / 3.0 s) | **15 / 19** | **2 severe hallucinations** (falsely confirmed `d6b4` on untouched board #11; falsely reported `matchesExpected=true` on unmoved `b4c3` resync #12); missed `h2→h4` stray pawn on #17; missed `f8d6` |
+
+**Takeaway:** `google/gemini-helium` strictly dominates `google/gemini-4-hydrogen` at identical list pricing (\$1.50 / \$7.50 per 1M) with zero hallucinations and has been added to `ALLOWED_OPENROUTER_MODELS` and `VLM_MODEL_OPTIONS`. Keeping `google/gemini-4-neon` as the production default until optional shadow-mode validation confirms Helium's calibration stability and dark-on-dark recall across more games.
+

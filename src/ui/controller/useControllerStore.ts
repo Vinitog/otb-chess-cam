@@ -40,6 +40,7 @@ import {
   type NeuralDownloadProgress,
   type ShadowComparisonLogEntry,
   type VisionEngineId,
+  type VlmLocalSignals,
   type VlmMode,
   type VlmProxyHealth,
 } from '../../cv/index.ts';
@@ -331,6 +332,10 @@ export function useControllerStore() {
   const consecutiveUnchangedRef = useRef<number>(0);
   const consecutiveResyncMismatchRef = useRef<number>(0);
   const resyncVerifiedCurrentPosKeyRef = useRef<string | null>(null);
+  const lastHandSeenAtMsRef = useRef<number>(0);
+  const haloHoldStartedAtMsRef = useRef<number | null>(null);
+  const prevHaloGrayRef = useRef<Int16Array | null>(null);
+  const sawHandSinceRefCaptureRef = useRef<boolean>(false);
   const [cameraShiftDetected, setCameraShiftDetected] = useState<boolean>(false);
   const cameraShiftSinceMsRef = useRef<number | null>(null);
   const lastAutoRecalibrateAtRef = useRef<number>(0);
@@ -348,6 +353,7 @@ export function useControllerStore() {
         triggerReason?: string;
         overrideFrame?: ImageData | null;
         fromAutoEscalation?: boolean;
+        localSignals?: VlmLocalSignals;
       }
     ) => Promise<void>) | null
   >(null);
@@ -355,7 +361,7 @@ export function useControllerStore() {
     ((
       img: ImageData,
       obs: BoardObservation,
-      opts?: { trigger?: 'manual' | 'periodic'; triggerReason?: string }
+      opts?: { trigger?: 'manual' | 'periodic'; triggerReason?: string; localSignals?: VlmLocalSignals }
     ) => Promise<void>) | null
   >(null);
   const [boardSetupCheck, setBoardSetupCheckState] = useState<BoardSetupCheckState>(
@@ -405,6 +411,23 @@ export function useControllerStore() {
     }
     if (entry.source === 'cloud_vlm') {
       visionLatencyTrackerRef.current?.recordHydrogenCall();
+      const sig = entry.localSignals;
+      const sigFields: Record<string, string | number | boolean | null> = {};
+      if (sig) {
+        if (sig.motionScore !== undefined) sigFields.motionScore = sig.motionScore;
+        if (sig.maxDiff !== undefined) sigFields.maxDiff = sig.maxDiff;
+        if (sig.changedCount !== undefined) sigFields.changedCount = sig.changedCount;
+        if (sig.neuralDisagreeCount !== undefined) sigFields.neuralDisagreeCount = sig.neuralDisagreeCount;
+        if (sig.maxNeuralDisagree !== undefined) sigFields.maxNeuralDisagree = sig.maxNeuralDisagree;
+        if (sig.rimMaxFrac !== undefined) sigFields.rimMaxFrac = sig.rimMaxFrac;
+        if (sig.rimQuarterFrac !== undefined) sigFields.rimQuarterFrac = sig.rimQuarterFrac;
+        if (sig.dLuma !== undefined) sigFields.dLuma = sig.dLuma;
+        if (sig.uncertainMs !== undefined) sigFields.uncertainMs = sig.uncertainMs;
+        if (sig.msSinceLastHand !== undefined) sigFields.msSinceLastHand = sig.msSinceLastHand;
+        if (sig.haloDeferMs !== undefined) sigFields.haloDeferMs = sig.haloDeferMs;
+        if (sig.wouldShadowVeto !== undefined) sigFields.wouldShadowVeto = sig.wouldShadowVeto;
+        if (sig.sawHandSinceRef !== undefined) sigFields.sawHandSinceRef = sig.sawHandSinceRef;
+      }
       clientTelemetry.record(
         'hydrogen_call',
         {
@@ -416,6 +439,7 @@ export function useControllerStore() {
           details: entry.details ?? null,
           engineId: engineIdRef.current,
           phase: stateMachineRef.current?.getSnapshot().phase ?? 'IDLE',
+          ...sigFields,
         },
         { severity: entry.outcome === 'error' ? 'warn' : 'info' }
       );
@@ -492,6 +516,10 @@ export function useControllerStore() {
       consecutiveUnchangedRef,
       consecutiveResyncMismatchRef,
       resyncVerifiedCurrentPosKeyRef,
+      lastHandSeenAtMsRef,
+      haloHoldStartedAtMsRef,
+      prevHaloGrayRef,
+      sawHandSinceRefCaptureRef,
       cameraShiftSinceMsRef,
       lastAutoRecalibrateAtRef,
       pendingVlmCommitRef,

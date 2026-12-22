@@ -33,6 +33,7 @@ import {
   chooseVlmEscalationMode,
   clearNeuralModelCache,
   computeBoardFingerprint,
+  computeBoardOuterHaloMetrics,
   computeFingerprintDiff,
   computeFrameFingerprint,
   doesObservationShowExtraChangeBeyondOpponent,
@@ -41,10 +42,12 @@ import {
   isConvexQuad,
   rotateCorners180,
   shouldTriggerPeriodicVlmSync,
+  SLOW_MOTION_SETTLE_THRESHOLD,
   summarizeShadowComparisons,
   verifyBoardSetupLocally,
   type AiVisionSettings,
   type VisionEngineId,
+  type VlmLocalSignals,
   type VlmMode,
 } from '../cv/index.ts';
 import {
@@ -165,6 +168,9 @@ export function useOtbGameController(): OtbGameController {
     consecutiveUnchangedRef,
     consecutiveResyncMismatchRef,
     resyncVerifiedCurrentPosKeyRef,
+    haloHoldStartedAtMsRef,
+    prevHaloGrayRef,
+    sawHandSinceRefCaptureRef,
     pendingVlmCommitRef,
     runAiVisionTaskRef,
     runAiDisambiguateRef,
@@ -1282,6 +1288,9 @@ export function useOtbGameController(): OtbGameController {
       eng?.setReferenceFrame?.(img, fen);
       referenceFrameImageDataRef.current = img;
       referenceFrameFenRef.current = fen;
+      sawHandSinceRefCaptureRef.current = false;
+      haloHoldStartedAtMsRef.current = null;
+      prevHaloGrayRef.current = null;
       sm.acknowledgeReferenceFrame();
       captureRefNextFrameRef.current = false;
     } else {
@@ -1364,6 +1373,7 @@ export function useOtbGameController(): OtbGameController {
         triggerReason?: string;
         overrideFrame?: ImageData | null;
         fromAutoEscalation?: boolean;
+        localSignals?: VlmLocalSignals;
       }) => runAiVisionTaskImpl(ctx, mode, trigger, opts),
     [ctx]
   );
@@ -1475,6 +1485,9 @@ export function useOtbGameController(): OtbGameController {
         visionEngineRef.current?.setReferenceFrame?.(img, snap.currentFen);
         referenceFrameImageDataRef.current = img;
         referenceFrameFenRef.current = snap.currentFen;
+        sawHandSinceRefCaptureRef.current = false;
+        haloHoldStartedAtMsRef.current = null;
+        prevHaloGrayRef.current = null;
         sm.acknowledgeReferenceFrame();
         captureRefNextFrameRef.current = false;
       }
@@ -1500,7 +1513,7 @@ export function useOtbGameController(): OtbGameController {
     (
       frameImg: ImageData,
       obs: BoardObservation,
-      opts?: { trigger?: 'manual' | 'periodic'; triggerReason?: string }
+      opts?: { trigger?: 'manual' | 'periodic'; triggerReason?: string; localSignals?: VlmLocalSignals }
     ) => runAiDisambiguateImpl(ctx, frameImg, obs, opts),
     [ctx]
   );
@@ -1525,13 +1538,25 @@ export function useOtbGameController(): OtbGameController {
       );
       const frameDiff = computeFingerprintDiff(lastAiFingerprintRef.current, fp);
 
+      // ADR-002 Pillar A: skip this 5s periodic tick if slow motion or an arm in the outer halo
+      // indicates a hand is over the board (zero deadlock risk since the timer checks every 5s).
+      const periodicSlowMotion = Boolean(obs && obs.motionScore > SLOW_MOTION_SETTLE_THRESHOLD);
+      const periodicHaloHand =
+        isBoardCalibratedRef.current && referenceFrameImageDataRef.current
+          ? computeBoardOuterHaloMetrics(
+              img,
+              referenceFrameImageDataRef.current,
+              cornersRef.current
+            ).haloHandLikely
+          : false;
+
       const gate = shouldTriggerPeriodicVlmSync({
         intervalSec: aiVisionSettingsRef.current.periodicIntervalSec,
         onlyWhenChangedOrUncertain: aiVisionSettingsRef.current.onlyWhenChangedOrUncertain,
         cameraActive,
         tabVisible: typeof document === 'undefined' ? true : document.visibilityState === 'visible',
         isBusy: aiVisionBusyRef.current,
-        isHandPresent: Boolean(obs?.isHandPresent),
+        isHandPresent: Boolean(obs?.isHandPresent) || periodicSlowMotion || periodicHaloHand,
         phase: snap.phase,
         lastConfidence: obs?.confidence ?? 0,
         hasCalibratedWithAi: hasCalibratedWithAiRef.current,

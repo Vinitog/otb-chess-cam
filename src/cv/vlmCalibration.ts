@@ -49,6 +49,7 @@ export type VlmDisambiguationVerdict =
 
 export type VlmModelId =
   | 'google/gemini-4-neon'
+  | 'google/gemini-helium'
   | 'google/gemini-4-hydrogen'
   | 'google/gemini-3.8-flash'
   | 'qwen/qwen4-35b-a3b'
@@ -76,9 +77,16 @@ export const VLM_MODEL_OPTIONS: readonly VlmModelOption[] = [
     outputPerMillionUsd: 15.0,
   },
   {
+    id: 'google/gemini-helium',
+    label: 'Gemini Helium',
+    note: 'Fast successor to Hydrogen · $1.50/$7.50 per 1M',
+    inputPerMillionUsd: 1.5,
+    outputPerMillionUsd: 7.5,
+  },
+  {
     id: 'google/gemini-4-hydrogen',
     label: 'Gemini 4 Hydrogen',
-    note: 'Fast Gemini 4 spatial pointing · $1.50/$7.50 per 1M',
+    note: 'Legacy fast Gemini 4 spatial pointing · $1.50/$7.50 per 1M',
     inputPerMillionUsd: 1.5,
     outputPerMillionUsd: 7.5,
   },
@@ -256,6 +264,29 @@ export interface VlmVisionResponse {
   shadowComparison?: VlmShadowComparison | null;
 }
 
+export interface VlmLocalSignals {
+  motionScore?: number;
+  maxDiff?: number;
+  secondMaxDiff?: number;
+  changedCount?: number;
+  topDiffs?: string;
+  neuralDisagreeCount?: number;
+  maxNeuralDisagree?: number;
+  topNeuralDisagree?: string;
+  rimMaxFrac?: number;
+  rimQuarterFrac?: number;
+  rimTopFrac?: number;
+  rimBottomFrac?: number;
+  rimLeftFrac?: number;
+  rimRightFrac?: number;
+  dLuma?: number;
+  uncertainMs?: number;
+  msSinceLastHand?: number;
+  haloDeferMs?: number;
+  wouldShadowVeto?: boolean;
+  sawHandSinceRef?: boolean;
+}
+
 export interface VlmVisionRequestPayload {
   mode: VlmMode;
   imageBase64: string;
@@ -275,6 +306,8 @@ export interface VlmVisionRequestPayload {
   triggerReason?: string;
   /** Game id for server-side log correlation. Defaults to the current log context. */
   gameId?: string | null;
+  /** Compact local CV diagnostics logged on server + debug captures (never sent to LLM). */
+  localSignals?: VlmLocalSignals;
 }
 
 export interface CornerRefinementOptions {
@@ -1878,6 +1911,560 @@ export function chooseVlmEscalationMode(
   return 'disambiguate';
 }
 
+export const HALO_PIXEL_DELTA_THRESHOLD = 14;
+export const HALO_RIM_HAND_THRESHOLD = 0.14;
+export const HALO_QUARTER_HAND_THRESHOLD = 0.22;
+export const HALO_SHADOW_DLUMA_THRESHOLD = -6.0;
+export const HALO_SHADOW_RIM_THRESHOLD = 0.08;
+export const HALO_INTER_MOTION_THRESHOLD = 0.04;
+export const MAX_HALO_STATIC_DEFER_MS = 2500;
+export const MAX_HALO_MOVING_DEFER_MS = 4000;
+export const SLOW_MOTION_SETTLE_THRESHOLD = 0.05;
+export const FLAT_DIFF_RESYNC_MIN_MS = 4000;
+
+export interface BoardOuterHaloMetrics {
+  valid: boolean;
+  topFrac: number;
+  bottomFrac: number;
+  leftFrac: number;
+  rightFrac: number;
+  maxRimFrac: number;
+  /** Peak changed fraction across any 2-square (quarter-edge) halo segment. */
+  maxQuarterFrac: number;
+  /** Board interior mean luminance shift: curBoardMean - refBoardMean (in 0..255 gray levels). */
+  dLuma: number;
+  /** Inter-frame changed fraction across valid halo samples vs prevHaloGray. */
+  interMotionFrac: number;
+  /** True when the outer halo strongly indicates a hand/arm hovering over a board edge. */
+  haloHandLikely: boolean;
+  /** Compact sampled grayscale buffer (-1 = out-of-bounds) reusable as next frame's prevHaloGray. */
+  haloGray: Int16Array;
+}
+
+export interface BoardOuterHaloOptions {
+  bandStart?: number;
+  bandEnd?: number;
+  alongSteps?: number;
+  depthSteps?: number;
+  minValidSamples?: number;
+  pixelDeltaThreshold?: number;
+  rimHandThreshold?: number;
+  quarterHandThreshold?: number;
+  shadowDLumaThreshold?: number;
+  shadowRimThreshold?: number;
+}
+
+/**
+ * Sample 4 thin directional strips just outside the calibrated board quadrilateral
+ * (`[c0, c1, c2, c3]`) against the clean `BEFORE` reference frame to catch arms/wrists
+ * hovering above the board edge on oblique mounts without reintroducing false local
+ * `WakeOnMotionGate` hand locks (ADR-002 Pillar A).
+ *
+ * Uses `min(|curL - refL|, |curL - refL * boardGain|)` so neither uniform camera
+ * auto-exposure shifts nor board-only shadows over static dark/bright backgrounds
+ * trigger false rim changes.
+ */
+export function computeBoardOuterHaloMetrics(
+  currentFrame: ImageDataLike | null | undefined,
+  referenceFrame: ImageDataLike | null | undefined,
+  corners: BoardCorners | null | undefined,
+  prevHaloGray?: Int16Array | null,
+  options?: BoardOuterHaloOptions
+): BoardOuterHaloMetrics {
+  const emptyResult: BoardOuterHaloMetrics = {
+    valid: false,
+    topFrac: 0,
+    bottomFrac: 0,
+    leftFrac: 0,
+    rightFrac: 0,
+    maxRimFrac: 0,
+    maxQuarterFrac: 0,
+    dLuma: 0,
+    interMotionFrac: 0,
+    haloHandLikely: false,
+    haloGray: new Int16Array(0),
+  };
+
+  if (
+    !currentFrame ||
+    !referenceFrame ||
+    !corners ||
+    !isConvexQuad(corners, 0.01) ||
+    currentFrame.width <= 0 ||
+    currentFrame.height <= 0 ||
+    currentFrame.width !== referenceFrame.width ||
+    currentFrame.height !== referenceFrame.height
+  ) {
+    return emptyResult;
+  }
+
+  const { width, height, data: curData } = currentFrame;
+  const refData = referenceFrame.data;
+  const requiredBytes = width * height * 4;
+  if (curData.length < requiredBytes || refData.length < requiredBytes) {
+    return emptyResult;
+  }
+
+  const bandStart = options?.bandStart ?? 0.02;
+  const bandEnd = options?.bandEnd ?? 0.18;
+  const alongSteps = options?.alongSteps ?? 48;
+  const depthSteps = options?.depthSteps ?? 8;
+  const minValidSamples = options?.minValidSamples ?? 40;
+  const pixelDeltaThreshold = options?.pixelDeltaThreshold ?? HALO_PIXEL_DELTA_THRESHOLD;
+  const rimHandThreshold = options?.rimHandThreshold ?? HALO_RIM_HAND_THRESHOLD;
+  const quarterHandThreshold = options?.quarterHandThreshold ?? HALO_QUARTER_HAND_THRESHOLD;
+  const shadowDLumaThreshold = options?.shadowDLumaThreshold ?? HALO_SHADOW_DLUMA_THRESHOLD;
+  const shadowRimThreshold = options?.shadowRimThreshold ?? HALO_SHADOW_RIM_THRESHOLD;
+
+  const [c0, c1, c2, c3] = corners;
+  const sampleLuma = (buf: Uint8ClampedArray | Uint8Array, px: number, py: number): number => {
+    const idx = (py * width + px) * 4;
+    return (77 * buf[idx] + 150 * buf[idx + 1] + 29 * buf[idx + 2]) >> 8;
+  };
+
+  // 1. Estimate board interior mean luminance on a coarse 16x16 grid for multiplicative gain compensation
+  let curBoardSum = 0;
+  let refBoardSum = 0;
+  let boardValid = 0;
+  for (let iy = 0; iy < 16; iy++) {
+    const v = 0.05 + ((iy + 0.5) / 16) * 0.9;
+    const omv = 1 - v;
+    const lx = omv * c0[0] + v * c3[0];
+    const ly = omv * c0[1] + v * c3[1];
+    const rx = omv * c1[0] + v * c2[0];
+    const ry = omv * c1[1] + v * c2[1];
+    for (let ix = 0; ix < 16; ix++) {
+      const u = 0.05 + ((ix + 0.5) / 16) * 0.9;
+      const px = Math.floor((lx + (rx - lx) * u) * width);
+      const py = Math.floor((ly + (ry - ly) * u) * height);
+      if (px >= 0 && px < width && py >= 0 && py < height) {
+        curBoardSum += sampleLuma(curData, px, py);
+        refBoardSum += sampleLuma(refData, px, py);
+        boardValid++;
+      }
+    }
+  }
+  if (boardValid < 32) return emptyResult;
+  const curBoardMean = curBoardSum / boardValid;
+  const refBoardMean = refBoardSum / boardValid;
+  const dLuma = curBoardMean - refBoardMean;
+  const boardGain = Math.min(1.45, Math.max(0.7, curBoardMean / Math.max(1, refBoardMean)));
+
+  // 2. Sample the 4 directional strips just outside the board quad
+  const perStrip = alongSteps * depthSteps;
+  const totalSamples = perStrip * 4;
+  const haloGray = new Int16Array(totalSamples).fill(-1);
+  const hasPrev = Boolean(prevHaloGray && prevHaloGray.length === totalSamples);
+  const span = Math.max(0.01, bandEnd - bandStart);
+  const minQuarterValid = Math.max(16, Math.floor(minValidSamples * 0.6));
+
+  let interChanged = 0;
+  let interValid = 0;
+  let anyStripValid = false;
+  let maxQuarterFrac = 0;
+
+  const evalStrip = (stripIdx: number): number => {
+    let valid = 0;
+    let changed = 0;
+    const qValid = [0, 0, 0, 0];
+    const qChanged = [0, 0, 0, 0];
+    const baseOffset = stripIdx * perStrip;
+    for (let d = 0; d < depthSteps; d++) {
+      const depthOff = bandStart + ((d + 0.5) / depthSteps) * span;
+      for (let a = 0; a < alongSteps; a++) {
+        const along = (a + 0.5) / alongSteps;
+        let u: number;
+        let v: number;
+        if (stripIdx === 0) {
+          // top (c0 -> c1 edge)
+          u = along;
+          v = -depthOff;
+        } else if (stripIdx === 1) {
+          // bottom (c3 -> c2 edge)
+          u = along;
+          v = 1 + depthOff;
+        } else if (stripIdx === 2) {
+          // left (c0 -> c3 edge)
+          u = -depthOff;
+          v = along;
+        } else {
+          // right (c1 -> c2 edge)
+          u = 1 + depthOff;
+          v = along;
+        }
+        const omv = 1 - v;
+        const omu = 1 - u;
+        const nx = omv * (omu * c0[0] + u * c1[0]) + v * (omu * c3[0] + u * c2[0]);
+        const ny = omv * (omu * c0[1] + u * c1[1]) + v * (omu * c3[1] + u * c2[1]);
+        const px = Math.floor(nx * width);
+        const py = Math.floor(ny * height);
+        const sampleIdx = baseOffset + d * alongSteps + a;
+        if (px < 0 || px >= width || py < 0 || py >= height) {
+          continue;
+        }
+        const curL = sampleLuma(curData, px, py);
+        const refL = sampleLuma(refData, px, py);
+        haloGray[sampleIdx] = curL;
+        valid++;
+        const qIdx = Math.min(3, Math.floor((a * 4) / alongSteps));
+        qValid[qIdx]++;
+        // Minimum of raw and gain-compensated delta: rejects both uniform global exposure shifts
+        // AND board-only shadow darkening over static dark/bright surrounding table/floor pixels.
+        const diff = Math.min(Math.abs(curL - refL), Math.abs(curL - refL * boardGain));
+        if (diff >= pixelDeltaThreshold) {
+          changed++;
+          qChanged[qIdx]++;
+        }
+        if (hasPrev && prevHaloGray![sampleIdx] >= 0) {
+          interValid++;
+          if (Math.abs(curL - prevHaloGray![sampleIdx]) >= pixelDeltaThreshold) {
+            interChanged++;
+          }
+        }
+      }
+    }
+    if (valid < minValidSamples) return 0;
+    anyStripValid = true;
+    for (let q = 0; q < 4; q++) {
+      if (qValid[q] >= minQuarterValid) {
+        const qf = qChanged[q] / qValid[q];
+        if (qf > maxQuarterFrac) maxQuarterFrac = qf;
+      }
+    }
+    return changed / valid;
+  };
+
+  const topFrac = evalStrip(0);
+  const bottomFrac = evalStrip(1);
+  const leftFrac = evalStrip(2);
+  const rightFrac = evalStrip(3);
+  const maxRimFrac = Math.max(topFrac, bottomFrac, leftFrac, rightFrac);
+  const interMotionFrac = interValid >= minValidSamples ? interChanged / interValid : 0;
+  const haloHandLikely =
+    anyStripValid &&
+    (maxRimFrac >= rimHandThreshold ||
+      maxQuarterFrac >= quarterHandThreshold ||
+      (dLuma <= shadowDLumaThreshold && maxRimFrac >= shadowRimThreshold));
+
+  return {
+    valid: anyStripValid,
+    topFrac: Math.round(topFrac * 1000) / 1000,
+    bottomFrac: Math.round(bottomFrac * 1000) / 1000,
+    leftFrac: Math.round(leftFrac * 1000) / 1000,
+    rightFrac: Math.round(rightFrac * 1000) / 1000,
+    maxRimFrac: Math.round(maxRimFrac * 1000) / 1000,
+    maxQuarterFrac: Math.round(maxQuarterFrac * 1000) / 1000,
+    dLuma: Math.round(dLuma * 100) / 100,
+    interMotionFrac: Math.round(interMotionFrac * 1000) / 1000,
+    haloHandLikely,
+    haloGray,
+  };
+}
+
+/**
+ * Bounded outer-halo hand deferral decision (ADR-002 Pillar A):
+ * Defers cloud auto-escalation while an arm/hand is detected in the board outer halo,
+ * capped at `MAX_HALO_STATIC_DEFER_MS` (2.5s) or `MAX_HALO_MOVING_DEFER_MS` (4.0s while moving)
+ * so a static background change outside the board can never permanently deadlock escalation.
+ */
+export function shouldDeferEscalationForHalo(
+  metrics: Pick<BoardOuterHaloMetrics, 'valid' | 'haloHandLikely' | 'interMotionFrac'> | null | undefined,
+  haloHoldElapsedMs: number
+): { defer: boolean; reason: 'halo_hand_defer' | 'halo_defer_cap_reached' | 'halo_clear' } {
+  if (!metrics || !metrics.valid || !metrics.haloHandLikely) {
+    return { defer: false, reason: 'halo_clear' };
+  }
+  const isMovingInHalo = metrics.interMotionFrac >= HALO_INTER_MOTION_THRESHOLD;
+  const capMs = isMovingInHalo ? MAX_HALO_MOVING_DEFER_MS : MAX_HALO_STATIC_DEFER_MS;
+  if (haloHoldElapsedMs < capMs) {
+    return { defer: true, reason: 'halo_hand_defer' };
+  }
+  return { defer: false, reason: 'halo_defer_cap_reached' };
+}
+
+/**
+ * High-bar neural escape hatch for ADR-002 Pillar B:
+ * When `BEFORE == currentFen` and `diffScores` is flat with no hand seen since baseline capture,
+ * only permit blind `resync` if neural probabilities show either a severe multi-square desync
+ * (>= 3 squares with `1 - P(expected) >= 0.65`) or high-confidence alignment with the expected
+ * opponent move / a legal move on both `from` and `to`.
+ */
+export function hasHighConfidenceNeuralMoveOrDesync(
+  probs: BoardObservation['probs'],
+  referenceFen: string | null | undefined,
+  pendingOpponentMove?: { from: string; to: string; fenAfter: string } | null
+): boolean {
+  if (!probs || probs.length !== 64 || !referenceFen) return false;
+  const probScores = computeProbDisagreementScores(probs, referenceFen);
+  if (!probScores) return false;
+
+  let strongCount = 0;
+  for (let i = 0; i < 64; i++) {
+    if (probScores[i] >= 0.65) strongCount++;
+  }
+  if (strongCount >= 3) return true;
+
+  const isTopClassWithConfidence = (sqIdx: number, targetClass: number, minProb: number): boolean => {
+    const row = probs[sqIdx];
+    if (!row) return false;
+    const targetProb = row[targetClass] ?? 0;
+    if (targetProb < minProb) return false;
+    for (let c = 0; c < row.length; c++) {
+      if (c !== targetClass && (row[c] ?? 0) > targetProb) return false;
+    }
+    return true;
+  };
+
+  try {
+    if (pendingOpponentMove) {
+      const afterClasses = fenToBoardClasses(pendingOpponentMove.fenAfter);
+      const fromIdx = squareToIndex(pendingOpponentMove.from);
+      const toIdx = squareToIndex(pendingOpponentMove.to);
+      if (
+        isTopClassWithConfidence(fromIdx, afterClasses[fromIdx], 0.55) &&
+        isTopClassWithConfidence(toIdx, afterClasses[toIdx], 0.55)
+      ) {
+        return true;
+      }
+      return false;
+    }
+
+    const beforeClasses = fenToBoardClasses(referenceFen);
+    const legalMoves = enumerateLegalMoves(referenceFen);
+    for (const move of legalMoves) {
+      const fromIdx = squareToIndex(move.from);
+      const toIdx = squareToIndex(move.to);
+      if (probScores[fromIdx] < 0.5 || probScores[toIdx] < 0.5) continue;
+      const afterClasses = fenToBoardClasses(move.fenAfter);
+      if (
+        beforeClasses[fromIdx] !== afterClasses[fromIdx] &&
+        beforeClasses[toIdx] !== afterClasses[toIdx] &&
+        isTopClassWithConfidence(fromIdx, afterClasses[fromIdx], 0.65) &&
+        isTopClassWithConfidence(toIdx, afterClasses[toIdx], 0.65)
+      ) {
+        return true;
+      }
+    }
+  } catch {
+    return false;
+  }
+
+  return false;
+}
+
+export interface LocalizedShadowVetoResult {
+  wouldVeto: boolean;
+  reason: string;
+  flaggedSquares: string[];
+  peakDiff: number;
+  minExpectedProb: number | null;
+}
+
+/**
+ * Evaluate ADR-002 Pillar C (localized corner-shadow neural veto):
+ * Returns `wouldVeto: true` only when `diffScores` flags 1–3 moderate squares (`peakDiff < 0.55`),
+ * none of them belong to `pendingOpponent`, not in `MISMATCH_RECOVERY`, and MobileNetV4 still
+ * predicts the exact expected piece (`argmax` with `P >= 0.72`) on every flagged square.
+ *
+ * Used in log-only data-collection mode during Phases 1–2 (`localSignals.wouldShadowVeto`)
+ * before activating suppression in Phase 3.
+ */
+export function evaluateLocalizedShadowVeto(
+  obs: Pick<BoardObservation, 'diffScores' | 'probs' | 'confidence' | 'isCached'> | null | undefined,
+  referenceFen: string | null | undefined,
+  pendingOpponentUci?: string | null,
+  phase?: string
+): LocalizedShadowVetoResult {
+  if (!obs || !referenceFen || phase === 'MISMATCH_RECOVERY') {
+    return { wouldVeto: false, reason: 'ineligible_phase_or_input', flaggedSquares: [], peakDiff: 0, minExpectedProb: null };
+  }
+  if (!obs.diffScores || obs.diffScores.length !== 64 || !obs.probs || obs.probs.length !== 64) {
+    return { wouldVeto: false, reason: 'missing_diff_or_probs', flaggedSquares: [], peakDiff: 0, minExpectedProb: null };
+  }
+  if (obs.isCached === true && obs.confidence < 0.72) {
+    return { wouldVeto: false, reason: 'stale_low_conf_probs', flaggedSquares: [], peakDiff: 0, minExpectedProb: null };
+  }
+
+  const flaggedIndices: number[] = [];
+  let peakDiff = 0;
+  for (let i = 0; i < 64; i++) {
+    const v = obs.diffScores[i] ?? 0;
+    if (v > peakDiff) peakDiff = v;
+    if (v >= 0.22) flaggedIndices.push(i);
+  }
+  const flaggedSquares = flaggedIndices.map((i) => indexToSquare(i));
+
+  if (flaggedIndices.length === 0 || flaggedIndices.length > 3) {
+    return { wouldVeto: false, reason: 'flagged_count_out_of_range', flaggedSquares, peakDiff, minExpectedProb: null };
+  }
+  if (peakDiff >= 0.55) {
+    return { wouldVeto: false, reason: 'peak_diff_too_high', flaggedSquares, peakDiff, minExpectedProb: null };
+  }
+
+  const pendingNorm = pendingOpponentUci ? pendingOpponentUci.trim().toLowerCase() : '';
+  const pendingFrom = pendingNorm.length >= 4 ? pendingNorm.slice(0, 2) : null;
+  const pendingTo = pendingNorm.length >= 4 ? pendingNorm.slice(2, 4) : null;
+  if (pendingFrom && pendingTo) {
+    for (const sq of flaggedSquares) {
+      if (sq === pendingFrom || sq === pendingTo) {
+        return { wouldVeto: false, reason: 'overlaps_pending_opponent', flaggedSquares, peakDiff, minExpectedProb: null };
+      }
+    }
+  }
+
+  let expectedClasses: number[];
+  try {
+    expectedClasses = fenToBoardClasses(referenceFen);
+  } catch {
+    return { wouldVeto: false, reason: 'invalid_fen', flaggedSquares, peakDiff, minExpectedProb: null };
+  }
+
+  let minExpectedProb = 1;
+  for (const idx of flaggedIndices) {
+    const row = obs.probs[idx];
+    const expClass = expectedClasses[idx];
+    if (!row) {
+      return { wouldVeto: false, reason: 'missing_prob_row', flaggedSquares, peakDiff, minExpectedProb: null };
+    }
+    const pExp = row[expClass] ?? 0;
+    if (pExp < minExpectedProb) minExpectedProb = pExp;
+    if (pExp < 0.72) {
+      return { wouldVeto: false, reason: 'neural_low_expected_prob', flaggedSquares, peakDiff, minExpectedProb };
+    }
+    for (let c = 0; c < row.length; c++) {
+      if (c !== expClass && (row[c] ?? 0) > pExp) {
+        return { wouldVeto: false, reason: 'neural_argmax_differs', flaggedSquares, peakDiff, minExpectedProb };
+      }
+    }
+  }
+
+  return {
+    wouldVeto: true,
+    reason: 'localized_shadow_neural_agreed',
+    flaggedSquares,
+    peakDiff: Math.round(peakDiff * 1000) / 1000,
+    minExpectedProb: Math.round(minExpectedProb * 1000) / 1000,
+  };
+}
+
+export function isLocalizedShadowVetoedByNeural(
+  obs: Pick<BoardObservation, 'diffScores' | 'probs' | 'confidence' | 'isCached'> | null | undefined,
+  referenceFen: string | null | undefined,
+  pendingOpponentUci?: string | null,
+  phase?: string
+): boolean {
+  return evaluateLocalizedShadowVeto(obs, referenceFen, pendingOpponentUci, phase).wouldVeto;
+}
+
+/**
+ * Build compact `localSignals` telemetry attached to Cloud Vision requests and client logs
+ * for tuning escalation thresholds across real games (ADR-002 Pillar D).
+ */
+export function buildVlmLocalSignals(input: {
+  obs?: Pick<BoardObservation, 'motionScore' | 'diffScores' | 'probs' | 'confidence' | 'isCached'> | null;
+  referenceFen?: string | null;
+  pendingOpponentUci?: string | null;
+  phase?: string;
+  haloMetrics?: BoardOuterHaloMetrics | null;
+  uncertainMs?: number | null;
+  msSinceLastHand?: number | null;
+  haloDeferMs?: number | null;
+  sawHandSinceRef?: boolean;
+}): VlmLocalSignals {
+  const out: VlmLocalSignals = {};
+  const round3 = (v: number) => Math.round(v * 1000) / 1000;
+  const obs = input.obs;
+
+  if (obs) {
+    if (Number.isFinite(obs.motionScore)) {
+      out.motionScore = round3(clamp01(obs.motionScore));
+    }
+    if (obs.diffScores && obs.diffScores.length === 64) {
+      let maxDiff = 0;
+      let secondMaxDiff = 0;
+      let changedCount = 0;
+      const top: Array<{ sq: string; v: number }> = [];
+      for (let i = 0; i < 64; i++) {
+        const v = obs.diffScores[i] ?? 0;
+        if (v >= maxDiff) {
+          secondMaxDiff = maxDiff;
+          maxDiff = v;
+        } else if (v > secondMaxDiff) {
+          secondMaxDiff = v;
+        }
+        if (v >= 0.22) changedCount++;
+        if (v >= 0.12) top.push({ sq: indexToSquare(i), v });
+      }
+      top.sort((a, b) => b.v - a.v);
+      out.maxDiff = round3(clamp01(maxDiff));
+      out.secondMaxDiff = round3(clamp01(secondMaxDiff));
+      out.changedCount = changedCount;
+      if (top.length > 0) {
+        out.topDiffs = top
+          .slice(0, 4)
+          .map((x) => `${x.sq}:${x.v.toFixed(2)}`)
+          .join(',')
+          .slice(0, 64);
+      }
+    }
+
+    const probScores = computeProbDisagreementScores(obs.probs, input.referenceFen);
+    if (probScores) {
+      let maxN = 0;
+      let nCount = 0;
+      const topN: Array<{ sq: string; v: number }> = [];
+      for (let i = 0; i < 64; i++) {
+        const v = probScores[i] ?? 0;
+        if (v > maxN) maxN = v;
+        if (v >= 0.35) nCount++;
+        if (v >= 0.25) topN.push({ sq: indexToSquare(i), v });
+      }
+      topN.sort((a, b) => b.v - a.v);
+      out.neuralDisagreeCount = nCount;
+      out.maxNeuralDisagree = round3(clamp01(maxN));
+      if (topN.length > 0) {
+        out.topNeuralDisagree = topN
+          .slice(0, 4)
+          .map((x) => `${x.sq}:${x.v.toFixed(2)}`)
+          .join(',')
+          .slice(0, 64);
+      }
+    }
+
+    out.wouldShadowVeto = isLocalizedShadowVetoedByNeural(
+      obs,
+      input.referenceFen,
+      input.pendingOpponentUci,
+      input.phase
+    );
+  }
+
+  if (input.haloMetrics?.valid) {
+    out.rimMaxFrac = round3(clamp01(input.haloMetrics.maxRimFrac));
+    out.rimQuarterFrac = round3(clamp01(input.haloMetrics.maxQuarterFrac));
+    out.rimTopFrac = round3(clamp01(input.haloMetrics.topFrac));
+    out.rimBottomFrac = round3(clamp01(input.haloMetrics.bottomFrac));
+    out.rimLeftFrac = round3(clamp01(input.haloMetrics.leftFrac));
+    out.rimRightFrac = round3(clamp01(input.haloMetrics.rightFrac));
+    out.dLuma = Math.round(input.haloMetrics.dLuma * 100) / 100;
+  }
+
+  if (typeof input.uncertainMs === 'number' && Number.isFinite(input.uncertainMs) && input.uncertainMs >= 0) {
+    out.uncertainMs = Math.round(input.uncertainMs);
+  }
+  if (typeof input.msSinceLastHand === 'number' && Number.isFinite(input.msSinceLastHand) && input.msSinceLastHand >= 0) {
+    out.msSinceLastHand = Math.round(input.msSinceLastHand);
+  }
+  if (typeof input.haloDeferMs === 'number' && Number.isFinite(input.haloDeferMs) && input.haloDeferMs >= 0) {
+    out.haloDeferMs = Math.round(input.haloDeferMs);
+  }
+  if (typeof input.sawHandSinceRef === 'boolean') {
+    out.sawHandSinceRef = input.sawHandSinceRef;
+  }
+
+  return out;
+}
+
 export interface AutoEscalationGateInput {
   enabled: boolean;
   cameraActive: boolean;
@@ -1891,6 +2478,7 @@ export interface AutoEscalationGateInput {
   frameDiffSinceLastEscalation: number;
   cooldownMs?: number;
   minFrameDiff?: number;
+  minUncertainMsOverride?: number;
 }
 
 /**
@@ -1914,12 +2502,16 @@ export function shouldAutoEscalateToVlm(input: AutoEscalationGateInput): {
     input.phase === 'AWAITING_OPPONENT_EXECUTION';
   if (!eligiblePhase) return { shouldRun: false, reason: 'phase_not_eligible' };
 
-  const minUncertainMs =
+  const defaultMinUncertainMs =
     input.phase === 'MISMATCH_RECOVERY'
       ? 600
       : input.phase === 'AWAITING_OPPONENT_EXECUTION'
         ? 1100
         : 1600;
+  const minUncertainMs =
+    typeof input.minUncertainMsOverride === 'number' && Number.isFinite(input.minUncertainMsOverride)
+      ? Math.max(defaultMinUncertainMs, input.minUncertainMsOverride)
+      : defaultMinUncertainMs;
   if (input.uncertainDurationMs < minUncertainMs) {
     return { shouldRun: false, reason: 'settling' };
   }
@@ -3785,6 +4377,7 @@ export async function requestVisionProxy(
         hasGridOverlay: payload.hasGridOverlay,
         triggerReason: payload.triggerReason,
         gameId: (payload.gameId !== undefined ? payload.gameId : getLogGameId()) ?? undefined,
+        localSignals: payload.localSignals,
       }),
     });
 

@@ -9,11 +9,13 @@ const {
   parseUsage,
 } = require('../lib/index.js');
 const {
+  ALLOWED_OPENROUTER_MODELS,
   applySquareChangesToFen,
   DEFAULT_OPENROUTER_MODEL,
   extractAllowedUcis,
   normalizeModelCorners,
   normalizeModelResponse,
+  sanitizeLocalSignals,
   SlidingWindowRateLimiter,
   validateVisionRequest,
 } = require('../lib/validation.js');
@@ -1299,4 +1301,107 @@ test('applySquareChangesToFen and normalizeModelResponse patch expectedFen and c
   assert.equal(obscuredRes.fenPlacement, null);
   assert.equal(obscuredRes.matchesExpected, null);
   assert.deepEqual(obscuredRes.discrepancies, []);
+});
+
+test('ALLOWED_OPENROUTER_MODELS includes google/gemini-helium and sanitizeLocalSignals clamps/strips untrusted values', () => {
+  assert.equal(ALLOWED_OPENROUTER_MODELS.has('google/gemini-helium'), true);
+  const overrideReq = validateVisionRequest(
+    { mode: 'disambiguate', imageBase64: VALID_JPEG_DATA_URL, model: 'google/gemini-helium' },
+    DEFAULT_OPENROUTER_MODEL,
+    { allowModelOverride: true }
+  );
+  assert.equal(overrideReq.ok, true);
+  assert.equal(overrideReq.value.model, 'google/gemini-helium');
+
+  const sanitized = sanitizeLocalSignals({
+    motionScore: 1.8,
+    maxDiff: -0.2,
+    changedCount: 99,
+    topDiffs: 'h1:0.39,g1:0.25\n<script>alert(1)</script>',
+    rimMaxFrac: 0.7468,
+    rimQuarterFrac: 0.8021,
+    dLuma: -18.256,
+    uncertainMs: 1234.6,
+    haloDeferMs: -50,
+    wouldShadowVeto: true,
+    sawHandSinceRef: false,
+    evilField: 'drop-me',
+  });
+  assert.deepEqual(sanitized, {
+    motionScore: 1,
+    maxDiff: 0,
+    changedCount: 64,
+    topDiffs: 'h1:0.39,g1:0.25 scriptalert1script',
+    rimMaxFrac: 0.747,
+    rimQuarterFrac: 0.802,
+    dLuma: -18.26,
+    uncertainMs: 1235,
+    haloDeferMs: 0,
+    wouldShadowVeto: true,
+    sawHandSinceRef: false,
+  });
+  assert.equal(sanitizeLocalSignals({ evilOnly: 123 }), undefined);
+  assert.equal(sanitizeLocalSignals(null), undefined);
+});
+
+test('visionProxy saves localSignals to debug metadata and never injects localSignals into OpenRouter prompts', async () => {
+  const prevEmu = process.env.FUNCTIONS_EMULATOR;
+  process.env.FUNCTIONS_EMULATOR = 'true';
+  try {
+    let upstreamBodyStr = '';
+    const savedCaptures = [];
+    const handler = createVisionProxyHandler({
+      rateLimiterImpl: new SlidingWindowRateLimiter(100, 500),
+      getOpenRouterApiKey: () => 'sk-test',
+      saveDebugCaptureImpl: async (entry) => {
+        savedCaptures.push(entry);
+        return 'gs://bucket/test/';
+      },
+      fetchImpl: async (_url, init) => {
+        upstreamBodyStr = String(init?.body ?? '');
+        return openRouterJsonResponse({
+          verdict: 'unchanged',
+          uci: null,
+          boardVisible: true,
+          handPresent: false,
+          orientation: 'white',
+          confidence: 0.97,
+        });
+      },
+    });
+
+    const res = await invokeHandler(handler, {
+      body: {
+        mode: 'disambiguate',
+        imageBase64: VALID_JPEG_DATA_URL,
+        legalMoves: ['e2e4 (e4)'],
+        localSignals: {
+          maxDiff: 0.39,
+          changedCount: 2,
+          rimMaxFrac: 0.03,
+          rimQuarterFrac: 0.07,
+          dLuma: -1.2,
+          wouldShadowVeto: true,
+          sawHandSinceRef: false,
+        },
+      },
+    });
+    assert.equal(res.statusCode, 200);
+    assert.equal(savedCaptures.length, 1);
+    assert.deepEqual(savedCaptures[0].metadata.localSignals, {
+      maxDiff: 0.39,
+      changedCount: 2,
+      rimMaxFrac: 0.03,
+      rimQuarterFrac: 0.07,
+      dLuma: -1.2,
+      wouldShadowVeto: true,
+      sawHandSinceRef: false,
+    });
+    assert.equal(upstreamBodyStr.includes('wouldShadowVeto'), false);
+    assert.equal(upstreamBodyStr.includes('rimMaxFrac'), false);
+    assert.equal(upstreamBodyStr.includes('localSignals'), false);
+  } finally {
+    if (prevEmu === undefined) delete process.env.FUNCTIONS_EMULATOR;
+    else process.env.FUNCTIONS_EMULATOR = prevEmu;
+  }
 });

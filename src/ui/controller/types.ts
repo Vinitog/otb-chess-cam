@@ -34,6 +34,7 @@ import type {
   ShadowComparisonSummary,
   VisionEngineId,
   VlmDiscrepancy,
+  VlmLocalSignals,
   VlmMode,
   VlmProxyHealth,
   VlmShadowComparison,
@@ -93,6 +94,7 @@ export interface VisionInvocationLogEntry {
   outcome: 'ok' | 'mismatch' | 'skipped' | 'error';
   model?: string;
   details?: string;
+  localSignals?: VlmLocalSignals;
 }
 
 export const DEFAULT_BOARD_SETUP_CHECK: BoardSetupCheckState = {

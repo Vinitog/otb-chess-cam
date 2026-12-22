@@ -11,6 +11,7 @@ import {
 } from '../../audio/index.ts';
 import {
   buildShadowLogEntry,
+  buildVlmLocalSignals,
   computeBoardFingerprint,
   computeFingerprintDiff,
   computeObservationSquareChangeScores,
@@ -25,6 +26,7 @@ import {
   resolveOpponentVlmDisambiguation,
   shouldSpeakDisambiguateMismatch,
   verifyVlmMoveAgainstLocalDiff,
+  type VlmLocalSignals,
   type VlmSyncMatchKind,
 } from '../../cv/index.ts';
 
@@ -45,7 +47,7 @@ export async function runAiDisambiguateImpl(
   ctx: ControllerCtx,
   frameImg: ImageData,
   obs: BoardObservation,
-  opts?: { trigger?: 'manual' | 'periodic'; triggerReason?: string }
+  opts?: { trigger?: 'manual' | 'periodic'; triggerReason?: string; localSignals?: VlmLocalSignals }
 ) {
   const {
     stateMachineRef,
@@ -69,6 +71,9 @@ export async function runAiDisambiguateImpl(
     lastAiSpokenMismatchFpRef,
     consecutiveUnchangedRef,
     consecutiveResyncMismatchRef,
+    haloHoldStartedAtMsRef,
+    prevHaloGrayRef,
+    sawHandSinceRefCaptureRef,
     lastAutoRecalibrateAtRef,
     pendingVlmCommitRef,
     runAiVisionTaskRef,
@@ -144,6 +149,15 @@ export async function runAiDisambiguateImpl(
     const disambiguateReason =
       opts?.triggerReason ??
       `escalate_${pendingMove ? 'opponent' : 'player'}_${snap.phase.toLowerCase()}${changedSquaresHint.length > 0 ? `(${changedSquaresHint.slice(0, 3).join(',')})` : ''}`;
+    const localSignals =
+      opts?.localSignals ??
+      buildVlmLocalSignals({
+        obs,
+        referenceFen: snap.currentFen,
+        pendingOpponentUci: pendingMove?.uci ?? null,
+        phase: snap.phase,
+        sawHandSinceRef: sawHandSinceRefCaptureRef.current,
+      });
     const resp = await requestVisionProxy({
       mode: 'disambiguate',
       imageBase64: dataUrl,
@@ -158,6 +172,7 @@ export async function runAiDisambiguateImpl(
       legalMoves: legalMovesList,
       changedSquaresHint,
       triggerReason: disambiguateReason,
+      localSignals,
     });
 
     aiEscalationFailedRef.current = false;
@@ -173,6 +188,7 @@ export async function runAiDisambiguateImpl(
       outcome: resp.verdict === 'mismatch' ? 'mismatch' : 'ok',
       model: resp.model,
       details: `verdict=${resp.verdict ?? 'none'}${resp.detectedUci ? ` uci=${resp.detectedUci}` : ''}`,
+      localSignals,
     });
 
     const shadowEntry = buildShadowLogEntry(resp);
@@ -537,6 +553,9 @@ export async function runAiDisambiguateImpl(
           eng?.setReferenceFrame?.(frameImg, latestSnap.currentFen);
           referenceFrameImageDataRef.current = frameImg;
           referenceFrameFenRef.current = latestSnap.currentFen;
+          sawHandSinceRefCaptureRef.current = false;
+          haloHoldStartedAtMsRef.current = null;
+          prevHaloGrayRef.current = null;
           sm.acknowledgeReferenceFrame();
           captureRefNextFrameRef.current = false;
           hint =
@@ -594,6 +613,9 @@ export async function runAiDisambiguateImpl(
         eng?.setReferenceFrame?.(frameImg, latestSnap.currentFen);
         referenceFrameImageDataRef.current = frameImg;
         referenceFrameFenRef.current = latestSnap.currentFen;
+        sawHandSinceRefCaptureRef.current = false;
+        haloHoldStartedAtMsRef.current = null;
+        prevHaloGrayRef.current = null;
         sm.acknowledgeReferenceFrame();
         captureRefNextFrameRef.current = false;
       }

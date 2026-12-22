@@ -16,7 +16,9 @@ import type {
   GameSyncSnapshot,
   VisionFrameContext,
 } from '../../../types/index.ts';
-import { STARTING_FEN } from '../../../core/legalMoveTracker.ts';
+import { STARTING_FEN, squareToIndex } from '../../../core/legalMoveTracker.ts';
+import { fenToSyntheticProbs } from '../../../cv/simulatedEngine.ts';
+import { MAX_HALO_STATIC_DEFER_MS } from '../../../cv/index.ts';
 import { clientTelemetry, VisionLatencyTracker } from '../../../platform/clientTelemetry.ts';
 import { useControllerStore } from '../useControllerStore.ts';
 import { createControllerCtx } from '../context.ts';
@@ -230,5 +232,162 @@ describe('handleFrameObservation & syncActions GAME_OVER telemetry', () => {
       })
     );
     expect(disambigSpy).not.toHaveBeenCalled();
+  });
+
+  it('ADR-002 Pillar A: resets uncertainSinceMsRef during slow motion (> 0.05) and defers escalation on outer-halo arm until 2.5s cap', () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-12-22T12:00:00Z'));
+      const w = 160;
+      const hImg = 160;
+      const makeRectImg = (pixelFn: (x: number, y: number) => number): ImageData => {
+        const data = new Uint8ClampedArray(w * hImg * 4);
+        for (let y = 0; y < hImg; y++) {
+          for (let x = 0; x < w; x++) {
+            const v = pixelFn(x, y);
+            const i = (y * w + x) * 4;
+            data[i] = v;
+            data[i + 1] = v;
+            data[i + 2] = v;
+            data[i + 3] = 255;
+          }
+        }
+        return { data, width: w, height: hImg, colorSpace: 'srgb' } as ImageData;
+      };
+      const inBoard = (x: number, y: number) => x >= 32 && x < 128 && y >= 32 && y < 128;
+      const refImg = makeRectImg((x, y) => (inBoard(x, y) ? 130 : 210));
+      const armImg = makeRectImg((x, y) =>
+        y >= 12 && y <= 30 && x >= 32 && x <= 115 ? 85 : inBoard(x, y) ? 122 : 210
+      );
+
+      const h = setupHarness(makeSnapshot({ phase: 'YOUR_TURN', currentFen: STARTING_FEN }));
+      h.ctx.aiVisionSettingsRef.current = {
+        ...h.ctx.aiVisionSettingsRef.current,
+        autoEscalateOnUncertain: true,
+      };
+      h.ctx.isBoardCalibratedRef.current = true;
+      h.ctx.cornersRef.current = [
+        [0.2, 0.2],
+        [0.8, 0.2],
+        [0.8, 0.8],
+        [0.2, 0.8],
+      ];
+      h.ctx.referenceFrameImageDataRef.current = refImg;
+      h.ctx.referenceFrameFenRef.current = STARTING_FEN;
+      h.ctx.lastEscalationPosKeyRef.current = `g1|${STARTING_FEN}|`;
+
+      const disambigSpy = vi.fn(async () => {});
+      h.ctx.runAiDisambiguateRef.current = disambigSpy as never;
+
+      const diffScores = new Array<number>(64).fill(0.01);
+      diffScores[squareToIndex('h1')] = 0.42;
+      diffScores[squareToIndex('g1')] = 0.28;
+
+      // 1) Slow motion (> 0.05) resets uncertainSinceMsRef and blocks escalation
+      h.ctx.uncertainSinceMsRef.current = Date.now() - 5000;
+      handleFrameObservation(
+        h.ctx,
+        { ...h.makeScope(false), imageData: refImg },
+        makeObs({ diffScores, motionScore: 0.08 })
+      );
+      expect(h.ctx.uncertainSinceMsRef.current).toBeNull();
+      expect(disambigSpy).not.toHaveBeenCalled();
+
+      // 2) Arm enters outer halo (still frame, motionScore=0) -> deferred while < 2.5s
+      handleFrameObservation(
+        h.ctx,
+        { ...h.makeScope(false), imageData: armImg },
+        makeObs({ diffScores, motionScore: 0 })
+      );
+      expect(disambigSpy).not.toHaveBeenCalled();
+      expect(h.ctx.haloHoldStartedAtMsRef.current).not.toBeNull();
+
+      vi.advanceTimersByTime(1800);
+      handleFrameObservation(
+        h.ctx,
+        { ...h.makeScope(false), imageData: armImg },
+        makeObs({ diffScores, motionScore: 0 })
+      );
+      expect(disambigSpy).not.toHaveBeenCalled();
+
+      // 3) Once static deferral cap (2.5s) is reached, escalates immediately with localSignals
+      vi.advanceTimersByTime(MAX_HALO_STATIC_DEFER_MS);
+      handleFrameObservation(
+        h.ctx,
+        { ...h.makeScope(false), imageData: armImg },
+        makeObs({ diffScores, motionScore: 0 })
+      );
+      expect(disambigSpy).toHaveBeenCalledTimes(1);
+      expect(disambigSpy).toHaveBeenCalledWith(
+        armImg,
+        expect.anything(),
+        expect.objectContaining({
+          localSignals: expect.objectContaining({
+            haloDeferMs: expect.any(Number),
+            rimMaxFrac: expect.any(Number),
+            sawHandSinceRef: true,
+          }),
+        })
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('ADR-002 Pillar B: suppresses flat-diff resync on untouched oblique boards until hand/motion passes over the board', () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-12-22T12:00:00Z'));
+      const h = setupHarness(makeSnapshot({ phase: 'YOUR_TURN', currentFen: STARTING_FEN }));
+      h.ctx.aiVisionSettingsRef.current = {
+        ...h.ctx.aiVisionSettingsRef.current,
+        autoEscalateOnUncertain: true,
+      };
+      h.ctx.referenceFrameImageDataRef.current = fakeImage(100);
+      h.ctx.referenceFrameFenRef.current = STARTING_FEN;
+      h.ctx.lastEscalationPosKeyRef.current = `g1|${STARTING_FEN}|`;
+      h.ctx.sawHandSinceRefCaptureRef.current = false;
+
+      const resyncSpy = vi.fn(async () => {});
+      h.ctx.runAiVisionTaskRef.current = resyncSpy as never;
+
+      // 2 mild oblique uncertain squares (1 - P = 0.50) with flat diffScores
+      const mildObliqueProbs = fenToSyntheticProbs(STARTING_FEN, 0.02).map((r) => [...r]);
+      const c1 = squareToIndex('c1');
+      const d8 = squareToIndex('d8');
+      mildObliqueProbs[c1] = mildObliqueProbs[c1].map((_, idx) => (idx === 3 ? 0.5 : idx === 0 ? 0.5 : 0));
+      mildObliqueProbs[d8] = mildObliqueProbs[d8].map((_, idx) => (idx === 11 ? 0.5 : idx === 0 ? 0.5 : 0));
+      const flatDiffs = new Array<number>(64).fill(0.01);
+
+      // Untouched board (sawHandSinceRefCaptureRef = false) -> stays suppressed even after 5s!
+      handleFrameObservation(h.ctx, h.makeScope(false), makeObs({ diffScores: flatDiffs, probs: mildObliqueProbs }));
+      vi.advanceTimersByTime(5000);
+      handleFrameObservation(h.ctx, h.makeScope(false), makeObs({ diffScores: flatDiffs, probs: mildObliqueProbs }));
+      expect(resyncSpy).not.toHaveBeenCalled();
+
+      // Now a hand passes over the board -> arms sawHandSinceRefCaptureRef
+      handleFrameObservation(h.ctx, h.makeScope(false), makeObs({ isHandPresent: true, diffScores: null, probs: null }));
+      expect(h.ctx.sawHandSinceRefCaptureRef.current).toBe(true);
+
+      // After hand leaves and settles for >= 1.6s, flat-diff resync fires normally
+      vi.advanceTimersByTime(200);
+      handleFrameObservation(h.ctx, h.makeScope(false), makeObs({ diffScores: flatDiffs, probs: mildObliqueProbs }));
+      vi.advanceTimersByTime(1700);
+      handleFrameObservation(h.ctx, h.makeScope(false), makeObs({ diffScores: flatDiffs, probs: mildObliqueProbs }));
+      expect(resyncSpy).toHaveBeenCalledTimes(1);
+      expect(resyncSpy).toHaveBeenCalledWith(
+        'resync',
+        'periodic',
+        expect.objectContaining({
+          triggerReason: 'escalate_resync_diff_flat',
+          localSignals: expect.objectContaining({
+            sawHandSinceRef: true,
+            neuralDisagreeCount: 2,
+          }),
+        })
+      );
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

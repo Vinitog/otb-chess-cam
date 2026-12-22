@@ -713,6 +713,7 @@ export function createVisionProxyHandler(deps: VisionProxyHandlerDeps = {}) {
           diagramLayout: bodyObj.diagramLayout,
           triggerReason: bodyObj.triggerReason,
           gameId: bodyObj.gameId,
+          localSignals: bodyObj.localSignals,
         }
       : req.body;
 
@@ -846,6 +847,7 @@ export function createVisionProxyHandler(deps: VisionProxyHandlerDeps = {}) {
       perspectiveLeanAxis: payload.perspectiveLeanAxis ?? null,
       diagramLayout: payload.diagramLayout ?? null,
       legalMovesCount: payload.legalMoves?.length ?? 0,
+      localSignals: payload.localSignals ?? null,
     };
 
     if (primarySettled.ok) {

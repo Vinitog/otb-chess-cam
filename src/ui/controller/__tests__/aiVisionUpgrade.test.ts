@@ -678,4 +678,78 @@ describe('AI Vision Upgrade & Smart Manual Rescan', () => {
     expect(ctx.pendingVlmCommitRef.current).toBeNull();
     expect(setLastResultSpy).not.toHaveBeenCalled();
   });
+
+  it('ADR-002 Pillar B: high-confidence matched_current on flat diff marks position verified without overwriting BEFORE', async () => {
+    const { ctx, engine, frame } = makeHarness(makeSnapshot({ currentFen: STARTING_FEN }));
+    const oldRef = fakeImage(11, 64, 64);
+    ctx.referenceFrameImageDataRef.current = oldRef;
+    ctx.referenceFrameFenRef.current = STARTING_FEN;
+    ctx.lastObservationRef.current = makeObs({
+      timestamp: Date.now(),
+      diffScores: new Array(64).fill(0.01),
+      probs: fenToSyntheticProbs(FEN_AFTER_E4_E5, 0.02),
+    });
+
+    mockVisionFetch({
+      mode: 'resync',
+      boardVisible: true,
+      handPresent: false,
+      orientation: 'white',
+      fenPlacement: STARTING_FEN.split(' ')[0],
+      matchesExpected: true,
+      discrepancies: [],
+      suggestedHint: null,
+      confidence: 0.96,
+      issues: [],
+    });
+
+    await runAiVisionTaskImpl(ctx, 'resync', 'periodic', {
+      triggerReason: 'escalate_resync_diff_flat',
+      overrideFrame: frame,
+      fromAutoEscalation: true,
+    });
+
+    // BEFORE must remain untouched while neural disagrees, AND position is marked verified to prevent loops
+    expect(ctx.referenceFrameImageDataRef.current).toBe(oldRef);
+    expect(engine.setReferenceFrame).not.toHaveBeenCalled();
+    expect(ctx.resyncVerifiedCurrentPosKeyRef.current).toBe(`g-test-1|${STARTING_FEN}|`);
+    expect(ctx.lastEscalatedAtRef.current).toBeGreaterThan(0);
+  });
+
+  it('ADR-002 Phase 1/3: forwards localSignals (including wouldShadowVeto) to visionProxy on disambiguate', async () => {
+    const { ctx, frame } = makeHarness(makeSnapshot({ currentFen: STARTING_FEN }));
+    ctx.referenceFrameImageDataRef.current = fakeImage(50, 64, 64);
+    ctx.referenceFrameFenRef.current = STARTING_FEN;
+
+    const shadowDiffs = new Array<number>(64).fill(0.01);
+    shadowDiffs[squareToIndex('h1')] = 0.38;
+    shadowDiffs[squareToIndex('g1')] = 0.25;
+    const obs = makeObs({
+      timestamp: Date.now(),
+      diffScores: shadowDiffs,
+      probs: fenToSyntheticProbs(STARTING_FEN, 0.03),
+    });
+
+    const { calls } = mockVisionFetch({
+      mode: 'disambiguate',
+      verdict: 'unchanged',
+      detectedUci: null,
+      boardVisible: true,
+      handPresent: false,
+      orientation: 'white',
+      discrepancies: [],
+      suggestedHint: null,
+      confidence: 0.98,
+      issues: [],
+    });
+
+    await runAiDisambiguateImpl(ctx, frame, obs, { trigger: 'periodic' });
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0].body.localSignals).toMatchObject({
+      changedCount: 2,
+      maxDiff: 0.38,
+      wouldShadowVeto: true,
+    });
+  });
 });

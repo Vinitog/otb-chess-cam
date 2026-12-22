@@ -16,6 +16,7 @@
     "copy:litert": "mkdir -p public/litert/2.6.0 && cp node_modules/@litertjs/core/wasm/* public/litert/2.6.0/",
     "copy:ort": "node scripts/copy-ort.mjs",
     "copy:wasm": "npm run copy:litert && npm run copy:ort",
+    "eval:captures": "node --experimental-strip-types scripts/eval-captures.ts",
     "postinstall": "npm run copy:wasm"
   },
   "dependencies": {

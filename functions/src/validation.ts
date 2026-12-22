@@ -7,6 +7,7 @@ export const DEFAULT_OPENROUTER_MODEL = 'google/gemini-4-neon';
 export const DEFAULT_SHADOW_MODEL = 'openai/gpt-6.2-sol';
 
 export const ALLOWED_OPENROUTER_MODELS = new Set<string>([
+  'google/gemini-helium',
   'google/gemini-4-hydrogen',
   'google/gemini-4-neon',
   'google/gemini-3.8-flash',
@@ -25,6 +26,29 @@ export type DisambiguationVerdict =
   | 'unchanged'
   | 'mismatch'
   | 'hand_present';
+
+export interface ValidatedLocalSignals {
+  motionScore?: number;
+  maxDiff?: number;
+  secondMaxDiff?: number;
+  changedCount?: number;
+  topDiffs?: string;
+  neuralDisagreeCount?: number;
+  maxNeuralDisagree?: number;
+  topNeuralDisagree?: string;
+  rimMaxFrac?: number;
+  rimQuarterFrac?: number;
+  rimTopFrac?: number;
+  rimBottomFrac?: number;
+  rimLeftFrac?: number;
+  rimRightFrac?: number;
+  dLuma?: number;
+  uncertainMs?: number;
+  msSinceLastHand?: number;
+  haloDeferMs?: number;
+  wouldShadowVeto?: boolean;
+  sawHandSinceRef?: boolean;
+}
 
 export interface ValidatedVisionRequest {
   mode: VisionProxyMode;
@@ -45,6 +69,8 @@ export interface ValidatedVisionRequest {
   triggerReason?: string;
   /** Client game id, used only for log correlation. */
   gameId?: string;
+  /** Compact local CV telemetry for log/tuning correlation (never sent to upstream LLM). */
+  localSignals?: ValidatedLocalSignals;
 }
 
 export interface VisionDiscrepancy {
@@ -637,6 +663,7 @@ export function validateVisionRequest(
     const cleanedGameId = rec.gameId.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 64);
     if (cleanedGameId) gameId = cleanedGameId;
   }
+  const localSignals = sanitizeLocalSignals(rec.localSignals);
 
   return {
     ok: true,
@@ -658,8 +685,76 @@ export function validateVisionRequest(
       diagramLayout,
       triggerReason,
       gameId,
+      localSignals,
     },
   };
+}
+
+/**
+ * Strictly validate and clamp compact local CV diagnostic telemetry sent for
+ * Cloud Logging / GCS debug correlation. Never injected into LLM prompts.
+ */
+export function sanitizeLocalSignals(raw: unknown): ValidatedLocalSignals | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const rec = raw as Record<string, unknown>;
+  const out: ValidatedLocalSignals = {};
+
+  const num = (key: string, min: number, max: number, decimals = 3): number | undefined => {
+    const v = rec[key];
+    if (typeof v !== 'number' || !Number.isFinite(v)) return undefined;
+    const clamped = Math.min(max, Math.max(min, v));
+    const scale = 10 ** decimals;
+    return Math.round(clamped * scale) / scale;
+  };
+  const int = (key: string, min: number, max: number): number | undefined => {
+    const v = rec[key];
+    if (typeof v !== 'number' || !Number.isFinite(v)) return undefined;
+    return Math.min(max, Math.max(min, Math.round(v)));
+  };
+  const str = (key: string, maxLen = 64): string | undefined => {
+    const v = rec[key];
+    if (typeof v !== 'string') return undefined;
+    const cleaned = v
+      .replace(/[\r\n\t\x00-\x1f\x7f]/g, ' ')
+      .replace(/[^A-Za-z0-9:.,_ -]/g, '')
+      .trim()
+      .slice(0, maxLen);
+    return cleaned || undefined;
+  };
+  const bool = (key: string): boolean | undefined => {
+    const v = rec[key];
+    return typeof v === 'boolean' ? v : undefined;
+  };
+
+  const assign = <K extends keyof ValidatedLocalSignals>(
+    k: K,
+    val: ValidatedLocalSignals[K]
+  ) => {
+    if (val !== undefined) out[k] = val;
+  };
+
+  assign('motionScore', num('motionScore', 0, 1, 3));
+  assign('maxDiff', num('maxDiff', 0, 1, 3));
+  assign('secondMaxDiff', num('secondMaxDiff', 0, 1, 3));
+  assign('changedCount', int('changedCount', 0, 64));
+  assign('topDiffs', str('topDiffs', 64));
+  assign('neuralDisagreeCount', int('neuralDisagreeCount', 0, 64));
+  assign('maxNeuralDisagree', num('maxNeuralDisagree', 0, 1, 3));
+  assign('topNeuralDisagree', str('topNeuralDisagree', 64));
+  assign('rimMaxFrac', num('rimMaxFrac', 0, 1, 3));
+  assign('rimQuarterFrac', num('rimQuarterFrac', 0, 1, 3));
+  assign('rimTopFrac', num('rimTopFrac', 0, 1, 3));
+  assign('rimBottomFrac', num('rimBottomFrac', 0, 1, 3));
+  assign('rimLeftFrac', num('rimLeftFrac', 0, 1, 3));
+  assign('rimRightFrac', num('rimRightFrac', 0, 1, 3));
+  assign('dLuma', num('dLuma', -255, 255, 2));
+  assign('uncertainMs', int('uncertainMs', 0, 3_600_000));
+  assign('msSinceLastHand', int('msSinceLastHand', 0, 3_600_000));
+  assign('haloDeferMs', int('haloDeferMs', 0, 3_600_000));
+  assign('wouldShadowVeto', bool('wouldShadowVeto'));
+  assign('sawHandSinceRef', bool('sawHandSinceRef'));
+
+  return Object.keys(out).length > 0 ? out : undefined;
 }
 
 /** Extract JSON object from raw LLM content, tolerating markdown code fences or stray text. */

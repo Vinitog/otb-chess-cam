@@ -6,6 +6,7 @@ import {
 } from '../../audio/index.ts';
 import {
   buildShadowLogEntry,
+  buildVlmLocalSignals,
   compareVlmPlacementWithGame,
   computeBoardFingerprint,
   computeFingerprintDiff,
@@ -24,6 +25,7 @@ import {
   requestVisionProxy,
   shouldSpeakDisambiguateMismatch,
   type VlmDiscrepancy,
+  type VlmLocalSignals,
   type VlmMode,
   type VlmSyncMatchKind,
 } from '../../cv/index.ts';
@@ -58,6 +60,7 @@ export async function runAiVisionTaskImpl(
         triggerReason?: string;
         overrideFrame?: ImageData | null;
         fromAutoEscalation?: boolean;
+        localSignals?: VlmLocalSignals;
       }
 ) {
   const {
@@ -87,6 +90,9 @@ export async function runAiVisionTaskImpl(
     consecutiveUnchangedRef,
     consecutiveResyncMismatchRef,
     resyncVerifiedCurrentPosKeyRef,
+    haloHoldStartedAtMsRef,
+    prevHaloGrayRef,
+    sawHandSinceRefCaptureRef,
     cameraShiftSinceMsRef,
     pendingVlmCommitRef,
     boardSetupCheckRef,
@@ -271,6 +277,9 @@ export async function runAiVisionTaskImpl(
               eng?.setReferenceFrame?.(img, latestCalSnap.currentFen);
               referenceFrameImageDataRef.current = img;
               referenceFrameFenRef.current = latestCalSnap.currentFen;
+              sawHandSinceRefCaptureRef.current = false;
+              haloHoldStartedAtMsRef.current = null;
+              prevHaloGrayRef.current = null;
               sm.acknowledgeReferenceFrame();
               captureRefNextFrameRef.current = false;
             } else {
@@ -303,6 +312,15 @@ export async function runAiVisionTaskImpl(
               orientationRef.current
             )
           : orientationRef.current;
+        const step2LocalSignals =
+          opts?.localSignals ??
+          buildVlmLocalSignals({
+            obs: lastObservationRef.current,
+            referenceFen: snap.currentFen,
+            pendingOpponentUci: snap.pendingOpponent?.move.uci ?? null,
+            phase: snap.phase,
+            sawHandSinceRef: sawHandSinceRefCaptureRef.current,
+          });
         const syncResp = await requestVisionProxy({
           mode: 'resync',
           imageBase64: syncImageBase64,
@@ -319,6 +337,7 @@ export async function runAiVisionTaskImpl(
           expectedFen: expectedFenForLog,
           expectedOrientation: syncExpectedOrientation,
           triggerReason: `${trigger}_calibrate_and_sync_step2`,
+          localSignals: step2LocalSignals,
         });
         setAiVisionCallCount((c) => c + 1);
         totalLatencyMs += syncResp.latencyMs;
@@ -332,6 +351,7 @@ export async function runAiVisionTaskImpl(
           outcome: syncResp.boardVisible && syncResp.fenPlacement ? 'ok' : 'skipped',
           model: syncResp.model,
           details: `conf=${syncResp.confidence.toFixed(2)}`,
+          localSignals: step2LocalSignals,
         });
         resp = syncResp;
         if (isCameraOrEngineStale()) {
@@ -361,6 +381,15 @@ export async function runAiVisionTaskImpl(
           )
         : orientationRef.current;
       const resyncReason = opts?.triggerReason ?? `${trigger}_resync`;
+      const resyncLocalSignals =
+        opts?.localSignals ??
+        buildVlmLocalSignals({
+          obs: lastObservationRef.current,
+          referenceFen: snap.currentFen,
+          pendingOpponentUci: snap.pendingOpponent?.move.uci ?? null,
+          phase: snap.phase,
+          sawHandSinceRef: sawHandSinceRefCaptureRef.current,
+        });
       resp = await requestVisionProxy({
         mode: 'resync',
         imageBase64: syncImageBase64,
@@ -377,6 +406,7 @@ export async function runAiVisionTaskImpl(
         expectedFen: expectedFenForLog,
         expectedOrientation: syncExpectedOrientation,
         triggerReason: resyncReason,
+        localSignals: resyncLocalSignals,
       });
       setAiVisionCallCount((c) => c + 1);
       totalLatencyMs += resp.latencyMs;
@@ -390,6 +420,7 @@ export async function runAiVisionTaskImpl(
         outcome: resp.boardVisible && resp.fenPlacement ? 'ok' : 'skipped',
         model: resp.model,
         details: `conf=${resp.confidence.toFixed(2)}`,
+        localSignals: resyncLocalSignals,
       });
       if (isCameraOrEngineStale()) {
         skipEscalationCooldownUpdate = true;
@@ -571,6 +602,7 @@ export async function runAiVisionTaskImpl(
           const neuralDisagreesWithCurrent =
             obsFreshAndClean &&
             hasNeuralBoardDisagreement(currentObs!.probs, latestSnap.currentFen);
+          const verifiedPosKey = `${latestSnap.gameId ?? ''}|${latestSnap.currentFen}|${latestSnap.pendingOpponent?.move.uci ?? ''}`;
 
           if (!neuralDisagreesWithCurrent) {
             const shouldHealPendingBefore =
@@ -583,6 +615,9 @@ export async function runAiVisionTaskImpl(
               eng?.setReferenceFrame?.(img, latestSnap.currentFen);
               referenceFrameImageDataRef.current = img;
               referenceFrameFenRef.current = latestSnap.currentFen;
+              sawHandSinceRefCaptureRef.current = false;
+              haloHoldStartedAtMsRef.current = null;
+              prevHaloGrayRef.current = null;
               sm.acknowledgeReferenceFrame();
               captureRefNextFrameRef.current = false;
             }
@@ -590,7 +625,20 @@ export async function runAiVisionTaskImpl(
             consecutiveResyncMismatchRef.current = 0;
             uncertainSinceMsRef.current = null;
             lastAiSpokenMismatchFpRef.current = null;
-            resyncVerifiedCurrentPosKeyRef.current = `${latestSnap.gameId ?? ''}|${latestSnap.currentFen}|${latestSnap.pendingOpponent?.move.uci ?? ''}`;
+            resyncVerifiedCurrentPosKeyRef.current = verifiedPosKey;
+            lastEscalatedAtRef.current = Date.now();
+            lastEscalatedFingerprintRef.current = boardFp;
+          } else if (resp.confidence >= 0.85 && !hasMeaningfulBoardChange(currentObs?.diffScores)) {
+            // ADR-002 Pillar B: high-confidence cloud resync confirmed the position on a flat diff.
+            // Keep BEFORE untouched (never poison baseline while neural disagrees), but mark this
+            // position verified so chronic oblique neural noise cannot re-trigger resync in a loop.
+            hint =
+              'Cloud vision confirmed the current position while local neural tracking sees static uncertainty — kept baseline reference.';
+            consecutiveUnchangedRef.current = 0;
+            consecutiveResyncMismatchRef.current = 0;
+            uncertainSinceMsRef.current = null;
+            lastAiSpokenMismatchFpRef.current = null;
+            resyncVerifiedCurrentPosKeyRef.current = verifiedPosKey;
             lastEscalatedAtRef.current = Date.now();
             lastEscalatedFingerprintRef.current = boardFp;
           } else {

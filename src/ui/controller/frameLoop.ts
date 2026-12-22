@@ -3,14 +3,21 @@ import type {
   BoardVisionEngine,
 } from '../../types/index.ts';
 import {
+  buildVlmLocalSignals,
   chooseVlmEscalationMode,
   computeBoardFingerprint,
+  computeBoardOuterHaloMetrics,
   computeFingerprintDiff,
   computeObservationSquareChangeScores,
   detectCameraShiftFromObservation,
+  FLAT_DIFF_RESYNC_MIN_MS,
+  hasHighConfidenceNeuralMoveOrDesync,
   hasMeaningfulBoardChange,
+  hasNeuralBoardDisagreement,
   hasObservationBoardChange,
   shouldAutoEscalateToVlm,
+  shouldDeferEscalationForHalo,
+  SLOW_MOTION_SETTLE_THRESHOLD,
 } from '../../cv/index.ts';
 import {
   extractSquareHeatmap,
@@ -55,6 +62,10 @@ export function handleFrameObservation(ctx: ControllerCtx, scope: { cancelled: b
     consecutiveUnchangedRef,
     consecutiveResyncMismatchRef,
     resyncVerifiedCurrentPosKeyRef,
+    lastHandSeenAtMsRef,
+    haloHoldStartedAtMsRef,
+    prevHaloGrayRef,
+    sawHandSinceRefCaptureRef,
     cameraShiftSinceMsRef,
     lastAutoRecalibrateAtRef,
     pendingVlmCommitRef,
@@ -84,6 +95,13 @@ export function handleFrameObservation(ctx: ControllerCtx, scope: { cancelled: b
   }
 
   const currentSnap = sm.getSnapshot();
+  const frameNowMs = Date.now();
+  if (obs.isHandPresent) {
+    lastHandSeenAtMsRef.current = frameNowMs;
+    sawHandSinceRefCaptureRef.current = true;
+  } else if (obs.motionScore >= 0.1) {
+    sawHandSinceRefCaptureRef.current = true;
+  }
   const frameLatencyMs =
     (typeof performance !== 'undefined' ? performance.now() : Date.now()) - frameStartMs;
   if (currentSnap.phase !== 'GAME_OVER') {
@@ -109,6 +127,9 @@ export function handleFrameObservation(ctx: ControllerCtx, scope: { cancelled: b
     captureRefNextFrameRef.current = false;
     referenceFrameImageDataRef.current = imageData;
     referenceFrameFenRef.current = frameCtx.fen;
+    sawHandSinceRefCaptureRef.current = false;
+    haloHoldStartedAtMsRef.current = null;
+    prevHaloGrayRef.current = null;
     sm.acknowledgeReferenceFrame();
   }
   if (isStillCleanFrame && hasConfidentBoardRead) {
@@ -348,6 +369,9 @@ export function handleFrameObservation(ctx: ControllerCtx, scope: { cancelled: b
         reqEngine.setReferenceFrame?.(imageData, nextSnap.currentFen);
         referenceFrameImageDataRef.current = imageData;
         referenceFrameFenRef.current = nextSnap.currentFen;
+        sawHandSinceRefCaptureRef.current = false;
+        haloHoldStartedAtMsRef.current = null;
+        prevHaloGrayRef.current = null;
       }
     }
   }
@@ -364,6 +388,9 @@ export function handleFrameObservation(ctx: ControllerCtx, scope: { cancelled: b
     consecutiveUnchangedRef.current = 0;
     consecutiveResyncMismatchRef.current = 0;
     resyncVerifiedCurrentPosKeyRef.current = null;
+    haloHoldStartedAtMsRef.current = null;
+    prevHaloGrayRef.current = null;
+    sawHandSinceRefCaptureRef.current = false;
     cameraShiftSinceMsRef.current = null;
     setCameraShiftDetected(false);
     setAiVisionError(null);
@@ -420,19 +447,45 @@ export function handleFrameObservation(ctx: ControllerCtx, scope: { cancelled: b
   if (hasDiffChange) {
     resyncVerifiedCurrentPosKeyRef.current = null;
   }
-  const hasBoardChange = hasObservationBoardChange(obs, nextSnap.currentFen);
   const beforeMatchesCurrent =
     Boolean(referenceFrameImageDataRef.current) &&
     referenceFrameFenRef.current === nextSnap.currentFen;
   const escalationMode = beforeMatchesCurrent
     ? chooseVlmEscalationMode(obs, nextSnap.currentFen)
     : 'resync';
+
+  // ADR-002 Pillar B: when BEFORE matches currentFen and diffScores is flat, suppress spurious
+  // blind resyncs caused by chronic oblique neural uncertainty unless a hand/motion crossed
+  // the board since baseline capture OR high-confidence neural desync persists >= 4s.
+  const isUntouchedFlatDiffResync =
+    beforeMatchesCurrent &&
+    escalationMode === 'resync' &&
+    !hasDiffChange &&
+    nextSnap.phase !== 'MISMATCH_RECOVERY';
+  const hasHighBarNeuralDesync =
+    isUntouchedFlatDiffResync && !sawHandSinceRefCaptureRef.current
+      ? hasHighConfidenceNeuralMoveOrDesync(
+          obs.probs,
+          nextSnap.currentFen,
+          nextSnap.pendingOpponent?.move ?? null
+        )
+      : false;
+  const hasBoardChange = hasDiffChange
+    ? true
+    : isUntouchedFlatDiffResync
+      ? (sawHandSinceRefCaptureRef.current || hasHighBarNeuralDesync) &&
+        hasNeuralBoardDisagreement(obs.probs, nextSnap.currentFen)
+      : hasObservationBoardChange(obs, nextSnap.currentFen);
+
   const alreadyVerifiedCurrentByResync =
     escalationMode === 'resync' &&
     resyncVerifiedCurrentPosKeyRef.current === posKey &&
     nextSnap.phase !== 'MISMATCH_RECOVERY';
+  // ADR-002 Pillar A: reset settle timer while slow hand/piece motion is still active
+  const isSlowMotionSettling = obs.motionScore > SLOW_MOTION_SETTLE_THRESHOLD;
   const localUncertain =
     !obs.isHandPresent &&
+    !isSlowMotionSettling &&
     !alreadyVerifiedCurrentByResync &&
     (nextSnap.phase === 'MISMATCH_RECOVERY' ||
       (nextSnap.phase === 'YOUR_TURN' && hasBoardChange && !nextSnap.candidateMove) ||
@@ -441,10 +494,47 @@ export function handleFrameObservation(ctx: ControllerCtx, scope: { cancelled: b
         !nextSnap.candidateMove));
 
   if (localUncertain) {
+    // ADR-002 Pillar A: bounded outer-halo hand deferral (cloud escalation path only).
+    const haloMetrics =
+      beforeMatchesCurrent && referenceFrameImageDataRef.current && isBoardCalibratedRef.current
+        ? computeBoardOuterHaloMetrics(
+            imageData,
+            referenceFrameImageDataRef.current,
+            cornersRef.current,
+            prevHaloGrayRef.current
+          )
+        : null;
+    let haloDeferElapsedMs = 0;
+    let haloCapReached = false;
+    if (haloMetrics?.valid) {
+      prevHaloGrayRef.current = haloMetrics.haloGray;
+      if (haloMetrics.haloHandLikely) {
+        sawHandSinceRefCaptureRef.current = true;
+        if (haloHoldStartedAtMsRef.current === null) {
+          haloHoldStartedAtMsRef.current = nowMs;
+        }
+        haloDeferElapsedMs = Math.max(0, nowMs - haloHoldStartedAtMsRef.current);
+        const haloDecision = shouldDeferEscalationForHalo(haloMetrics, haloDeferElapsedMs);
+        if (haloDecision.defer) {
+          uncertainSinceMsRef.current = null;
+          return;
+        }
+        haloCapReached = haloDecision.reason === 'halo_defer_cap_reached';
+      } else {
+        haloHoldStartedAtMsRef.current = null;
+      }
+    } else {
+      haloHoldStartedAtMsRef.current = null;
+      prevHaloGrayRef.current = null;
+    }
+
     if (uncertainSinceMsRef.current === null) {
       uncertainSinceMsRef.current = nowMs;
     }
-    const uncertainDurationMs = nowMs - uncertainSinceMsRef.current;
+    const rawUncertainDurationMs = nowMs - uncertainSinceMsRef.current;
+    const uncertainDurationMs = haloCapReached
+      ? Math.max(rawUncertainDurationMs, haloDeferElapsedMs)
+      : rawUncertainDurationMs;
     const fp = computeBoardFingerprint(
       imageData,
       isBoardCalibratedRef.current ? cornersRef.current : null
@@ -476,8 +566,26 @@ export function handleFrameObservation(ctx: ControllerCtx, scope: { cancelled: b
       frameDiffSinceLastEscalation: fpDiff,
       cooldownMs: effectiveCooldownMs,
       minFrameDiff: effectiveMinFrameDiff,
+      minUncertainMsOverride:
+        hasHighBarNeuralDesync && !sawHandSinceRefCaptureRef.current
+          ? FLAT_DIFF_RESYNC_MIN_MS
+          : undefined,
     });
     if (gate.shouldRun) {
+      const localSignals = buildVlmLocalSignals({
+        obs,
+        referenceFen: nextSnap.currentFen,
+        pendingOpponentUci: nextSnap.pendingOpponent?.move.uci ?? null,
+        phase: nextSnap.phase,
+        haloMetrics,
+        uncertainMs: uncertainDurationMs,
+        msSinceLastHand:
+          lastHandSeenAtMsRef.current > 0
+            ? Math.max(0, nowMs - lastHandSeenAtMsRef.current)
+            : undefined,
+        haloDeferMs: haloDeferElapsedMs,
+        sawHandSinceRef: sawHandSinceRefCaptureRef.current,
+      });
       if (escalationMode === 'resync' && runAiVisionTaskRef.current) {
         lastEscalatedAtRef.current = nowMs;
         lastEscalatedFingerprintRef.current = fp;
@@ -487,13 +595,16 @@ export function handleFrameObservation(ctx: ControllerCtx, scope: { cancelled: b
             : 'escalate_resync_stale_before',
           overrideFrame: imageData,
           fromAutoEscalation: true,
+          localSignals,
         });
       } else if (runAiDisambiguateRef.current) {
-        void runAiDisambiguateRef.current(imageData, obs);
+        void runAiDisambiguateRef.current(imageData, obs, { localSignals });
       }
     }
   } else {
     uncertainSinceMsRef.current = null;
+    haloHoldStartedAtMsRef.current = null;
+    prevHaloGrayRef.current = null;
     if (
       isStillCleanFrame &&
       !hasBoardChange &&

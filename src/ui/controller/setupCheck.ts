@@ -5,6 +5,7 @@ import {
   STARTING_FEN,
 } from '../../core/legalMoveTracker.ts';
 import {
+  buildVlmLocalSignals,
   computeBoardFingerprint,
   computeFingerprintDiff,
   computePerspectiveLeanAxis,
@@ -275,6 +276,11 @@ export async function runStartSetupCheckImpl(
         )
       : orientationRef.current;
 
+    const setupLocalSignals = buildVlmLocalSignals({
+      obs: opts?.obs ?? lastObservationRef.current,
+      referenceFen: expectedFen,
+      phase: snap.phase,
+    });
     const resp = await requestVisionProxy({
       mode: 'resync',
       imageBase64,
@@ -288,6 +294,7 @@ export async function runStartSetupCheckImpl(
       expectedFen,
       expectedOrientation,
       triggerReason,
+      localSignals: setupLocalSignals,
     });
 
     setAiVisionCallCount((c) => c + 1);

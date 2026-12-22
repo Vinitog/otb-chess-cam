@@ -42,6 +42,9 @@ export function applySyncActions(
     consecutiveUnchangedRef,
     consecutiveResyncMismatchRef,
     resyncVerifiedCurrentPosKeyRef,
+    haloHoldStartedAtMsRef,
+    prevHaloGrayRef,
+    sawHandSinceRefCaptureRef,
     pendingVlmCommitRef,
     setPlatformError,
     setAiVisionError,
@@ -126,6 +129,9 @@ export function applySyncActions(
         consecutiveUnchangedRef.current = 0;
         consecutiveResyncMismatchRef.current = 0;
         resyncVerifiedCurrentPosKeyRef.current = null;
+        haloHoldStartedAtMsRef.current = null;
+        prevHaloGrayRef.current = null;
+        sawHandSinceRefCaptureRef.current = false;
         setAiVisionError(null);
         setAiVisionLastResult((prev) => (prev?.mode === 'calibrate' ? prev : null));
 
@@ -192,6 +198,9 @@ export function applySyncActions(
           engine?.setReferenceFrame?.(verifiedFrame, action.fen);
           referenceFrameImageDataRef.current = verifiedFrame;
           referenceFrameFenRef.current = action.fen;
+          sawHandSinceRefCaptureRef.current = false;
+          haloHoldStartedAtMsRef.current = null;
+          prevHaloGrayRef.current = null;
           sm.acknowledgeReferenceFrame();
           captureRefNextFrameRef.current = false;
         } else {
