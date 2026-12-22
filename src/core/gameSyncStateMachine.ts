@@ -329,16 +329,26 @@ export class GameSyncStateMachine {
     nowMs: number,
     actions: GameSyncOutputAction[]
   ): void {
+    // The player may set the board back and play the opponent's new move in one go
+    const alreadyPlayed =
+      this.pendingOpponent !== null &&
+      !observation.isHandPresent &&
+      neuralCleanlyMatchesFen(observation, this.pendingOpponent.move.fenAfter);
     const restored =
-      Boolean(observation.probs) &&
-      this.tracker.evaluateFrame({ ...observation, diffScores: undefined }).kind === 'STAY';
+      alreadyPlayed ||
+      (Boolean(observation.probs) &&
+        this.tracker.evaluateFrame({ ...observation, diffScores: undefined }).kind === 'STAY');
     if (!restored) {
       this.boardRestoredSinceMs = null;
       return;
     }
     this.boardRestoredSinceMs ??= nowMs;
     if (nowMs - this.boardRestoredSinceMs >= BOARD_RESTORE_STABLE_MS) {
-      actions.push(...this.confirmBoardRestored());
+      if (alreadyPlayed) {
+        this.confirmOpponentPlaced(nowMs, actions);
+      } else {
+        actions.push(...this.confirmBoardRestored());
+      }
     }
   }
 
@@ -838,7 +848,9 @@ export class GameSyncStateMachine {
 
     if (
       this.awaitingBoardRestore &&
-      (this.phase === 'YOUR_TURN' || this.phase === 'WAITING_OPPONENT_ONLINE')
+      (this.phase === 'YOUR_TURN' ||
+        this.phase === 'WAITING_OPPONENT_ONLINE' ||
+        this.phase === 'AWAITING_OPPONENT_EXECUTION')
     ) {
       this.observeBoardRestore(observation, nowMs, actions);
       this.notifyStateChange();
@@ -1971,8 +1983,8 @@ export class GameSyncStateMachine {
     nowMs: number,
     actions: GameSyncOutputAction[]
   ): void {
-    // An opponent move arriving confirms our previous move is settled on the server
-    this.clearBoardRestoreHold();
+    // An opponent move arriving confirms our previous move is settled on the server. A board that
+    // still has to be set back after a takeback stays on hold: it cannot be verified until then.
     this.lastCommittedBeforeFen = null;
     this.lastCommittedUci = null;
     this.canceledComboReplyUci = null;
@@ -2081,6 +2093,7 @@ export class GameSyncStateMachine {
   }
 
   private confirmOpponentPlaced(nowMs: number, actions: GameSyncOutputAction[]): void {
+    this.clearBoardRestoreHold();
     if (!this.pendingOpponent) return;
     const move = this.pendingOpponent.move;
     this.currentFen = move.fenAfter;

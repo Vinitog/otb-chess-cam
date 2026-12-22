@@ -1849,6 +1849,11 @@ export function useOtbGameController(): OtbGameController {
             await lichess.connect();
           }
         } else {
+          // Nobody would be at the board if a friend accepted halfway through a bot game
+          const lichess = lichessAdapterRef.current!;
+          for (const { id } of lichess.getOutgoingChallenges()) {
+            void lichess.cancelChallenge(id).catch(() => {});
+          }
           const maia = maiaAdapterRef.current!;
           maia.configure({
             maiaElo: maiaSettings.maiaElo,

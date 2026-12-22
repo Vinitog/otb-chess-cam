@@ -33,6 +33,8 @@ export interface ChessBoard2DProps {
   legalMoves?: readonly MoveDetail[];
   /** Callback when the user completes a tap-to-move on the 2D board. */
   onMoveUci?: (uci: string) => void;
+  /** Told how to close the promotion picker while it is open (null once closed). */
+  onPromotionPickerChange?: (close: (() => void) | null) => void;
   /** Optional primary arrow (e.g. pending opponent move g8 -> f6). */
   arrow?: BoardArrow | null;
   /** Optional bobbing ghost piece preview at the opponent's destination square. */
@@ -344,6 +346,7 @@ export function ChessBoard2D({
   interactive = false,
   legalMoves = [],
   onMoveUci,
+  onPromotionPickerChange,
   arrow,
   ghostMove,
   lastMove,
@@ -367,6 +370,12 @@ export function ChessBoard2D({
     setSelectedSquare(null);
     setPromotionSquare(null);
   }, [fen, interactive]);
+
+  useEffect(() => {
+    if (!promotionSquare) return;
+    onPromotionPickerChange?.(() => setPromotionSquare(null));
+    return () => onPromotionPickerChange?.(null);
+  }, [promotionSquare, onPromotionPickerChange]);
 
   useEffect(() => {
     if (!promotionSquare) return;

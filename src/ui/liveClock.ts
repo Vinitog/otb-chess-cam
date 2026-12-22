@@ -31,6 +31,8 @@ export function getRunningClockColor(snapshot: ClockSnapshot): PlayerColor | nul
 /** Time from which the running side's time should be counted, on top of `clock`. */
 export interface ClockAnchor {
   clock: GameClock;
+  /** Clock as the server last reported it, before local time was charged. */
+  serverClock: GameClock;
   clockUpdatedAtMs: number;
   running: PlayerColor | null;
   sinceMs: number;
@@ -48,9 +50,19 @@ export function advanceClockAnchor(
 ): ClockAnchor | null {
   if (!snapshot.clock || snapshot.clockUpdatedAtMs == null) return null;
   const running = getRunningClockColor(snapshot);
+  // A draw offer or a reconnect can repeat the clock of the turn that is already running. That is
+  // no new information, and must not hand back the time spent since.
+  const isRepeat =
+    prev !== null &&
+    running !== null &&
+    prev.running === running &&
+    prev.serverClock.wtimeMs === snapshot.clock.wtimeMs &&
+    prev.serverClock.btimeMs === snapshot.clock.btimeMs;
+  if (isRepeat) return prev;
   if (!prev || prev.clockUpdatedAtMs !== snapshot.clockUpdatedAtMs) {
     return {
       clock: snapshot.clock,
+      serverClock: snapshot.clock,
       clockUpdatedAtMs: snapshot.clockUpdatedAtMs,
       running,
       sinceMs: snapshot.clockUpdatedAtMs,

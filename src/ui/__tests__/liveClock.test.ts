@@ -49,6 +49,12 @@ describe('live Lichess clock', () => {
     expect(readClock(theirs, 8000)).toMatchObject({ wtimeMs: 55_000, btimeMs: 88_000 });
   });
 
+  it('does not give time back when a draw offer repeats the same clock', () => {
+    const anchor = advanceClockAnchor(null, snap(), 1000);
+    const repeated = advanceClockAnchor(anchor, snap({ clockUpdatedAtMs: 41_000 }), 41_000)!;
+    expect(readClock(repeated, 41_000).wtimeMs).toBe(20_000);
+  });
+
   it('snaps to each new server clock', () => {
     const old = advanceClockAnchor(null, snap(), 1000);
     const fresh = snap({ clock: { wtimeMs: 58_000, btimeMs: 90_000 }, clockUpdatedAtMs: 5000 });

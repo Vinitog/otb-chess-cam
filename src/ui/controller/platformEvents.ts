@@ -152,7 +152,14 @@ export function handlePlatformEvent(ctx: ControllerCtx, scope: { maia: Maia3Plat
   }
   if (source !== platformIdRef.current) return;
 
-  if (event.type === 'gameState' || event.type === 'gameStart' || event.type === 'gameOver') {
+  // Clock ticks arrive as gameState too: only an actual move means the bot recovered
+  const { moveHistory, pendingOpponent } = sm.getSnapshot();
+  if (
+    event.type === 'gameStart' ||
+    event.type === 'gameOver' ||
+    (event.type === 'gameState' &&
+      event.moves.length !== moveHistory.length + (pendingOpponent ? 1 : 0))
+  ) {
     setBotMoveFailed(false);
   }
   if (event.type === 'gameStart') setGameNotice(null);

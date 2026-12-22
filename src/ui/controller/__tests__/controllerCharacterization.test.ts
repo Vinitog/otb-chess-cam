@@ -481,6 +481,17 @@ describe('handlePlatformEvent — opponent requests, reconnects and rematches', 
     expect(f.ctx.ports.speakSystemError).not.toHaveBeenCalled();
   });
 
+  it('keeps the bot retry offer through clock ticks, until a move arrives', () => {
+    const f = makeCtx(snapshot({ phase: 'WAITING_OPPONENT_ONLINE' }));
+    f.ctx.platformIdRef.current = 'maia3';
+    const plies = snapshot({}).moveHistory.length;
+    const at = (n: number) => state({ moves: new Array(n).fill('e2e4') });
+    handlePlatformEvent(f.ctx, scope(f), 'maia3', at(plies));
+    expect(f.ctx.setBotMoveFailed).not.toHaveBeenCalled();
+    handlePlatformEvent(f.ctx, scope(f), 'maia3', at(plies + 1));
+    expect(f.ctx.setBotMoveFailed).toHaveBeenCalledWith(false);
+  });
+
   it('follows an online game that starts while the player is on the bot tab', () => {
     const f = makeCtx(snapshot({ phase: 'IDLE', gameId: null }));
     f.ctx.platformIdRef.current = 'maia3';

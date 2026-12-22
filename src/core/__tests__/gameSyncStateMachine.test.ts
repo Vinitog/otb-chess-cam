@@ -1571,6 +1571,50 @@ describe('GameSyncStateMachine — held moves, takebacks and noisy frames', () =
     expect(submitted).toEqual(['e2e4', 'd2d4']);
   });
 
+  describe('when the opponent replays before the board was set back', () => {
+    const e5 = resolveUciMove(e4.fenAfter, 'e7e5')!;
+    const c5 = resolveUciMove(e4.fenAfter, 'c7c5')!;
+    const takenBack = () => {
+      const game = start();
+      const state = (moves: string[], at: number) =>
+        game.sm.onPlatformEvent({ type: 'gameState', gameId: 'g', moves, status: 'started' }, at);
+      hold(game.sm, e4.fenAfter, 100, 3000);
+      state(['e2e4'], 3000);
+      state(['e2e4', 'e7e5'], 3100);
+      hold(game.sm, e5.fenAfter, 3200, 5000);
+      state(['e2e4'], 5100);
+      state(['e2e4', 'c7c5'], 5200);
+      hold(game.sm, e5.fenAfter, 5300, 9000);
+      return game;
+    };
+
+    it('keeps asking for the board first, then verifies the new move', () => {
+      const { sm } = takenBack();
+      expect(sm.getSnapshot()).toMatchObject({
+        phase: 'AWAITING_OPPONENT_EXECUTION',
+        awaitingBoardRestore: true,
+        mismatch: null,
+      });
+      hold(sm, e4.fenAfter, 9100, 10_000);
+      expect(sm.getSnapshot()).toMatchObject({
+        awaitingBoardRestore: false,
+        needsReferenceRefresh: true,
+      });
+      hold(sm, c5.fenAfter, 10_100, 13_000);
+      expect(sm.getSnapshot()).toMatchObject({ phase: 'YOUR_TURN', currentFen: c5.fenAfter });
+    });
+
+    it('accepts both steps done at once', () => {
+      const { sm } = takenBack();
+      hold(sm, c5.fenAfter, 9100, 11_000);
+      expect(sm.getSnapshot()).toMatchObject({
+        phase: 'YOUR_TURN',
+        currentFen: c5.fenAfter,
+        awaitingBoardRestore: false,
+      });
+    });
+  });
+
   it('lets the player confirm a restored board by hand when the camera cannot read pieces', () => {
     const { sm } = start();
     sm.submitManualMove('e2e4', 100);

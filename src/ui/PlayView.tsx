@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Bot,
@@ -426,7 +426,18 @@ export function PlayView({
   const [modalManualAdjust, setModalManualAdjust] = useState<boolean>(false);
   const [showMoreDrawer, setShowMoreDrawer] = useState<boolean>(false);
   const [showResignConfirm, setShowResignConfirm] = useState<boolean>(false);
-  const [isStarting, setIsStarting] = useState<boolean>(false);
+  /** Tab whose start is still in progress; an open friend challenge must not block the bot. */
+  const [startingPlatform, setStartingPlatform] = useState<OtbGameController['platformId'] | null>(
+    null
+  );
+  const isStarting = startingPlatform === controller.platformId;
+  const startSeqRef = useRef<number>(0);
+  /** Closes the board's promotion picker while it is open. */
+  const [closePromotion, setClosePromotion] = useState<{ close: () => void } | null>(null);
+  const handlePromotionPickerChange = useCallback(
+    (close: (() => void) | null) => setClosePromotion(close ? { close } : null),
+    []
+  );
   /** Half-moves shown on the board while looking back; null = live position. */
   const [reviewPly, setReviewPly] = useState<number | null>(null);
   const [replaying, setReplaying] = useState<boolean>(false);
@@ -685,6 +696,10 @@ export function PlayView({
         });
       }
 
+      if (closePromotion) {
+        layers.push({ id: 'promotion-picker', onBack: closePromotion.close });
+      }
+
       if (showCameraModal) {
         layers.push({
           id: 'camera-modal',
@@ -732,6 +747,7 @@ export function PlayView({
     snapshot.pendingOpponent,
     snapshot.pendingOutgoing,
     showMoreDrawer,
+    closePromotion,
     showCameraModal,
     modalManualAdjust,
     showResignConfirm,
@@ -896,8 +912,11 @@ export function PlayView({
 
   /** Start once: the button stays busy while the bot engine loads or Lichess answers. */
   const runStart = (config: StartGameConfig) => {
-    setIsStarting(true);
-    void controller.startGame(config).finally(() => setIsStarting(false));
+    const seq = ++startSeqRef.current;
+    setStartingPlatform(platformIdRef.current);
+    void controller.startGame(config).finally(() => {
+      if (startSeqRef.current === seq) setStartingPlatform(null);
+    });
   };
 
   const launchOrQueueGame = (
@@ -1956,7 +1975,7 @@ export function PlayView({
                 </div>
               )}
 
-              {!isCameraShiftBanner && snapshot.phase === 'AWAITING_OPPONENT_EXECUTION' && snapshot.pendingOpponent && (() => {
+              {!isCameraShiftBanner && !restoringBoard && snapshot.phase === 'AWAITING_OPPONENT_EXECUTION' && snapshot.pendingOpponent && (() => {
                 const oppMove = snapshot.pendingOpponent.move;
                 const oppPrefix = formatMoveNumberPrefix(oppMove, snapshot.moveHistory.length);
                 const voiceCueText =
@@ -2033,7 +2052,11 @@ export function PlayView({
                       <Undo2 size={14} /> MOVE TAKEN BACK
                     </span>
                   </div>
-                  <div className="banner-headline">Set your board to match the screen</div>
+                  <div className="banner-headline">
+                    Set your board to match the screen
+                    {snapshot.pendingOpponent &&
+                      `, then play ${snapshot.pendingOpponent.move.san}`}
+                  </div>
                   <div className="banner-actions">
                     <button
                       type="button"
@@ -2654,6 +2677,7 @@ export function PlayView({
               interactive={canTapBoard && !isReviewing}
               legalMoves={controller.legalMoves}
               onMoveUci={handleBoardMoveUci}
+              onPromotionPickerChange={handlePromotionPickerChange}
               arrow={isReviewing ? null : activeArrow}
               ghostMove={isReviewing ? null : opponentGhostMove}
               lastMove={lastMove}
