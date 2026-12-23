@@ -1,4 +1,4 @@
-name: Build, Test, and Deploy to Firebase Hosting
+name: Build, Test, and Deploy to Firebase
 
 on:
   push:
@@ -12,9 +12,18 @@ permissions:
   checks: write
   pull-requests: write
 
+# Live deploys run one at a time and are never cut off midway. A newer push to a PR
+# replaces that PR's older run.
+concurrency:
+  group: firebase-${{ github.event_name == 'pull_request' && github.ref || 'live' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  FIREBASE_TOOLS_VERSION: 16.0.1
+
 jobs:
   build_test_and_deploy:
-    name: Build, Test & Firebase Hosting
+    name: Build, Test & Firebase Deploy
     runs-on: ubuntu-latest
 
     steps:
@@ -77,22 +86,43 @@ jobs:
             echo "configured=true" >> "$GITHUB_OUTPUT"
           else
             echo "configured=false" >> "$GITHUB_OUTPUT"
-            echo "Skipping Firebase Hosting deploy: set repository variable FIREBASE_PROJECT_ID and secret FIREBASE_SERVICE_ACCOUNT to enable."
+            echo "Skipping Firebase deploy: set repository variable FIREBASE_PROJECT_ID and secret FIREBASE_SERVICE_ACCOUNT to enable."
           fi
+
+      # Runs before Hosting so the live app never calls a backend older than itself.
+      # Do not write a functions/.env here: without one, the CLI keeps the environment
+      # variables already set on the live functions (such as OPENROUTER_SHADOW_MODEL).
+      # Pull requests do a dry run, which checks the code and the deploy account's access
+      # without changing the live functions.
+      - name: Deploy Firebase Functions (live on main, dry run on PRs)
+        if: steps.firebase-config.outputs.configured == 'true' && (github.event_name == 'pull_request' || github.ref == 'refs/heads/main')
+        env:
+          DRY_RUN: ${{ github.event_name == 'pull_request' && '--dry-run' || '' }}
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          FIREBASE_PROJECT_ID: ${{ vars.FIREBASE_PROJECT_ID }}
+        run: |
+          export GOOGLE_APPLICATION_CREDENTIALS="$RUNNER_TEMP/firebase-service-account.json"
+          trap 'rm -f "$GOOGLE_APPLICATION_CREDENTIALS"' EXIT
+          (umask 077 && printf '%s' "$FIREBASE_SERVICE_ACCOUNT" > "$GOOGLE_APPLICATION_CREDENTIALS")
+          unset FIREBASE_SERVICE_ACCOUNT
+          npx --yes "firebase-tools@$FIREBASE_TOOLS_VERSION" deploy \
+            --only functions --project "$FIREBASE_PROJECT_ID" --non-interactive $DRY_RUN
 
       - name: Deploy to Firebase Hosting (live)
         if: steps.firebase-config.outputs.configured == 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
-        uses: FirebaseExtended/action-hosting-deploy@v0
+        uses: FirebaseExtended/action-hosting-deploy@29553fc0f0df023a63adbadd02d89f8e4011932a # v0.12.0
         with:
           repoToken: ${{ secrets.GITHUB_TOKEN }}
           firebaseServiceAccount: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
           channelId: live
           projectId: ${{ vars.FIREBASE_PROJECT_ID }}
+          firebaseToolsVersion: ${{ env.FIREBASE_TOOLS_VERSION }}
 
       - name: Deploy Firebase Hosting preview channel (PR)
         if: steps.firebase-config.outputs.configured == 'true' && github.event_name == 'pull_request'
-        uses: FirebaseExtended/action-hosting-deploy@v0
+        uses: FirebaseExtended/action-hosting-deploy@29553fc0f0df023a63adbadd02d89f8e4011932a # v0.12.0
         with:
           repoToken: ${{ secrets.GITHUB_TOKEN }}
           firebaseServiceAccount: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
           projectId: ${{ vars.FIREBASE_PROJECT_ID }}
+          firebaseToolsVersion: ${{ env.FIREBASE_TOOLS_VERSION }}

@@ -92,12 +92,24 @@ Open **Play on Lichess**:
    > **Note:** Running `npm install` (or `npm ci`) automatically executes the `postinstall` script (`npm run copy:litert`), populating `public/litert/2.6.0/` before `npm run build` copies it into `dist/`.
 
 ### Auto-Deploy via GitHub Actions
-[`.github/workflows/firebase-hosting.yml`](.github/workflows/firebase-hosting.yml) runs `npm ci`, verifies `public/litert/2.6.0/`, runs `npm run typecheck`, `npm test`, and `npm run build` on every push to `main` and pull request. To enable automatic deployments (live channel on `main`, preview URLs on PRs):
+[`.github/workflows/firebase-hosting.yml`](.github/workflows/firebase-hosting.yml) runs `npm ci`, verifies `public/litert/2.6.0/`, runs `npm run typecheck`, `npm test`, and `npm run build` on every push to `main` and pull request. Pushes to `main` then deploy the functions and the live Hosting channel; pull requests get a Hosting preview URL and a dry run of the functions deploy. To enable automatic deployments:
 
 - **Option A — Repository Variable & Secret (recommended with the included workflow):**
   1. In GitHub **Settings → Secrets and variables → Actions → Variables**, add **`FIREBASE_PROJECT_ID`** set to your Firebase project ID.
-  2. Create a Firebase Hosting service account JSON key (via Google Cloud IAM with the *Firebase Hosting Admin* role) and add its contents in **Settings → Secrets and variables → Actions → Secrets** as **`FIREBASE_SERVICE_ACCOUNT`**.
+  2. Create a deploy service account JSON key (via Google Cloud IAM, with the roles listed below) and add its contents in **Settings → Secrets and variables → Actions → Secrets** as **`FIREBASE_SERVICE_ACCOUNT`**.
   3. Push to `main` (or trigger the workflow manually via *Run workflow*). Until both are configured, CI still runs typecheck, tests, and build cleanly and skips the deploy step.
+
+  The deploy service account needs these roles:
+
+  | Role | Granted on | Why |
+  |---|---|---|
+  | Firebase Hosting Admin (`roles/firebasehosting.admin`) | Project | Deploy Hosting |
+  | Cloud Functions Developer (`roles/cloudfunctions.developer`) | Project | Update the functions |
+  | Service Usage Consumer (`roles/serviceusage.serviceUsageConsumer`) | Project | Let the CLI check that the required APIs are on |
+  | Secret Manager Viewer (`roles/secretmanager.viewer`) | Secrets `OPENROUTER_API_KEY` and `DEBUG_READ_TOKEN` | Find the latest secret version (cannot read the values) |
+  | Service Account User (`roles/iam.serviceAccountUser`) | The service account the functions run as, and `PROJECT_ID@appspot.gserviceaccount.com` if it exists | Deploy functions that run as that account |
+
+  An automatic deploy only updates functions that already exist. Adding or deleting a function, or giving one a new secret, needs a manual `npx firebase-tools deploy --only functions` by a project owner first. Environment variables already set on the live functions are kept, so do not commit a `functions/.env`.
 - **Option B — Interactive Firebase CLI Setup:**
   Run `npx firebase-tools init hosting:github` locally to let Firebase provision the service account and GitHub secret automatically.
 
