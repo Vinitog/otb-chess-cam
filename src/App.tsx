@@ -15,22 +15,28 @@ import {
   hasSeenWelcomeIntro,
   markWelcomeIntroSeen,
 } from './ui/WelcomeModal.tsx';
-import type { BoardTheme } from './ui/ChessBoard2D.tsx';
+import { DEFAULT_BOARD_THEME, isBoardTheme, type BoardTheme } from './ui/boardThemes.ts';
+import { Breaker } from './ui/art/Breaker.tsx';
+import { Ocean } from './ui/art/Ocean.tsx';
+import { ArtDefs } from './ui/art/pieces.tsx';
+import { Wordmark } from './ui/art/scenes.tsx';
+import { MAIA3_ELO_MAX, MAIA3_ELO_MIN } from './platform/maia3.ts';
 import { BackNavigationController, type BackLayer } from './ui/backNavigation.ts';
 
 const BOARD_THEME_STORAGE_KEY = 'overboard_board_theme_v1';
 
+/** Online games have no bot rating to set the depth; they are played in open water. */
+const ONLINE_DEPTH = 0.36;
+
 function loadSavedBoardTheme(): BoardTheme {
-  if (typeof window === 'undefined') return 'green';
+  if (typeof window === 'undefined') return DEFAULT_BOARD_THEME;
   try {
     const raw = window.localStorage?.getItem(BOARD_THEME_STORAGE_KEY);
-    if (raw === 'green' || raw === 'walnut' || raw === 'slate' || raw === 'brass') {
-      return raw;
-    }
+    if (isBoardTheme(raw)) return raw;
   } catch {
     // Ignore storage access errors
   }
-  return 'green';
+  return DEFAULT_BOARD_THEME;
 }
 
 export function App() {
@@ -122,26 +128,31 @@ export function App() {
   };
 
   const isInGame = controller.snapshot.phase !== 'IDLE';
+  const depth =
+    controller.platformId === 'maia3'
+      ? (controller.maiaSettings.maiaElo - MAIA3_ELO_MIN) / (MAIA3_ELO_MAX - MAIA3_ELO_MIN)
+      : ONLINE_DEPTH;
   const statusSubtext = isInGame
     ? controller.snapshot.opponentName
       ? `vs ${controller.snapshot.opponentName}`
-      : 'Live Match'
+      : 'Live match'
     : controller.isBoardCalibrated
-      ? 'Board Locked'
+      ? 'Board locked'
       : controller.cameraActive
-        ? 'Camera Ready'
-        : 'Over-the-Board Chess';
+        ? 'Camera ready'
+        : 'Online chess on your real board';
 
   return (
     <div className={`app-shell app-shell-clean theme-${boardTheme}`}>
+      <ArtDefs />
+      <Ocean depth={depth} still={isInGame || controller.cameraActive} />
+      <Breaker active={isInGame} />
+
       {/* ==================== STREAMLINED TOP BAR ==================== */}
       <header className="top-bar">
         <div className="brand-group">
-          <span className="brand-mark" aria-hidden="true">
-            ♞
-          </span>
           <div className="brand-copy">
-            <h1>Overboard</h1>
+            <Wordmark as="h1" />
             <span className="brand-sub">{statusSubtext}</span>
           </div>
         </div>
@@ -224,7 +235,7 @@ export function App() {
         open={welcomeOpen}
         onClose={handleCloseWelcome}
         onUserDismiss={handleWelcomeUserDismiss}
-        ctaLabel={isInGame || controller.isBoardCalibrated ? 'Got it' : "Got it — Let's Set Up"}
+        ctaLabel={isInGame || controller.isBoardCalibrated ? 'Got it' : 'Set up my board'}
       />
     </div>
   );

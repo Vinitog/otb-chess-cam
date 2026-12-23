@@ -1,6 +1,6 @@
 # Overboard (OTB Chess Cam)
 
-A mobile-first, dark-OLED Progressive Web App (PWA) for playing online chess (**Lichess Board API**) and human-like local practice games (**Maia-3 ONNX**) on a real physical chessboard using your phone or laptop camera — with **hands-free voice callouts**, **physical move verification**, **mismatch recovery**, and a **pluggable Computer Vision Lab**.
+A mobile-first, ocean-themed Progressive Web App (PWA) for playing online chess (**Lichess Board API**) and human-like local practice games (**Maia-3 ONNX**) on a real physical chessboard using your phone or laptop camera — with **hands-free voice callouts**, **physical move verification**, **mismatch recovery**, and a **pluggable Computer Vision Lab**.
 
 ---
 
@@ -34,7 +34,7 @@ Mobile browsers only grant `navigator.mediaDevices.getUserMedia` over **HTTPS** 
   ```
   Open the `https://<your-machine>.<tailnet>.ts.net` URL on your phone.
 - **LAN + `mkcert` / Reverse Proxy:** Bind Vite to all interfaces (`npx vite --host`) and terminate local TLS with Caddy, nginx, or `mkcert`.
-- **Install as PWA:** In Safari (*Share → Add to Home Screen*) or Chrome (*Install App*) to get full-screen OLED display and Screen Wake Lock support.
+- **Install as PWA:** In Safari (*Share → Add to Home Screen*) or Chrome (*Install App*) to get full-screen display and Screen Wake Lock support.
 
 ---
 
@@ -144,6 +144,8 @@ otb-chess-cam/
 │       ├── openings.ts         # Offline opening names, matched by position
 │       ├── liveClock.ts        # Counts the running clock down between server updates
 │       ├── CameraAlignCard.tsx # Camera preview, automatic lock and manual corners
+│       ├── art/                # Pieces, sea creatures, scenes, WebGL ocean, game-start wave
+│       ├── boardThemes.ts      # The six board themes
 │       ├── SettingsModal.tsx   # Voice, board theme, engine and AI vision settings
 │       └── CvLabView.tsx       # Side-by-side CV benchmark workbench
 ├── functions/                  # Firebase Functions: vision proxy, debug capture, client log

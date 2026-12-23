@@ -753,7 +753,7 @@ export function drawPerspectiveGridOverlay(
   ctx.clearRect(0, 0, width, height);
 
   const vr = options?.videoRect ?? { offsetX: 0, offsetY: 0, width, height };
-  const accentColor = options?.accentColor ?? 'rgba(56, 189, 248, 0.92)';
+  const accentColor = options?.accentColor ?? 'rgba(126, 232, 234, 0.95)';
   const glow = Math.min(1, Math.max(0, Number.isFinite(options?.glowIntensity) ? (options?.glowIntensity ?? 0) : 0));
 
   const srcBoard: [Point2D, Point2D, Point2D, Point2D] = [

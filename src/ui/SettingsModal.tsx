@@ -28,23 +28,14 @@ import {
   VISION_ENGINE_CATALOG,
   type VisionEngineId,
 } from '../cv/index.ts';
-import type { BoardTheme } from './ChessBoard2D.tsx';
+import { PieceClassIndex } from '../types/index.ts';
+import { BOARD_THEMES, type BoardTheme } from './boardThemes.ts';
+import { PieceSvg } from './art/pieces.tsx';
 import type { OtbGameController } from './useOtbGameController.ts';
 
 const DEV_MODE_STORAGE_KEY = 'overboard_dev_mode_v1';
 const DEV_TAP_TARGET = 5;
 const DEV_TAP_WINDOW_MS = 3000;
-
-const BOARD_THEME_OPTIONS: ReadonlyArray<{
-  id: BoardTheme;
-  label: string;
-  swatchClass: string;
-}> = [
-  { id: 'green', label: 'Tournament Green', swatchClass: 'swatch-green' },
-  { id: 'walnut', label: 'Warm Walnut', swatchClass: 'swatch-walnut' },
-  { id: 'slate', label: 'Midnight Slate', swatchClass: 'swatch-slate' },
-  { id: 'brass', label: 'Obsidian Brass', swatchClass: 'swatch-brass' },
-];
 
 const REMINDER_OPTIONS: ReadonlyArray<{ label: string; ms: number }> = [
   { label: '10s', ms: 10_000 },
@@ -319,7 +310,7 @@ export function SettingsModal({
             <div className="field-group">
               <span className="field-label">Board Theme</span>
               <div className="theme-swatch-grid" role="group" aria-label="Board theme">
-                {BOARD_THEME_OPTIONS.map((opt) => {
+                {BOARD_THEMES.map((opt) => {
                   const active = boardTheme === opt.id;
                   return (
                     <button
@@ -329,11 +320,12 @@ export function SettingsModal({
                       className={`theme-swatch-btn ${active ? 'active' : ''}`}
                       onClick={() => onSelectBoardTheme(opt.id)}
                     >
-                      <span className={`theme-swatch-preview ${opt.swatchClass}`} aria-hidden="true">
+                      <span className={`theme-swatch-preview swatch-${opt.id}`} aria-hidden="true">
                         <span className="swatch-light" />
                         <span className="swatch-dark" />
                         <span className="swatch-dark" />
                         <span className="swatch-light" />
+                        <PieceSvg pieceId={PieceClassIndex.wN} />
                       </span>
                       <span>{opt.label}</span>
                     </button>
