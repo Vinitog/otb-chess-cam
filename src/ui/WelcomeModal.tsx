@@ -196,9 +196,7 @@ export function WelcomeModal({
             </span>
             <div className="welcome-step-body">
               <strong>Play, and listen for the reply</strong>
-              <span>
-                Overboard sees your move and speaks your opponent&apos;s. Move their piece for them.
-              </span>
+              <span>Overboard sees your move and calls out the reply. Move that piece too.</span>
             </div>
           </li>
 
