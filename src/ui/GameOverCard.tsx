@@ -3,13 +3,11 @@ import {
   ChevronDown,
   ChevronUp,
   Copy,
-  Crown,
   Download,
   ExternalLink,
-  Flag,
-  Handshake,
   Share2,
 } from 'lucide-react';
+import { OverboardScene } from './art/scenes.tsx';
 import type { GameSyncSnapshot } from '../types/index.ts';
 import { CHESS_COM_ANALYSIS_URL, type buildLichessOpenUrl } from './gameExport.ts';
 import { describeGameResult } from './gameResult.ts';
@@ -28,8 +26,6 @@ export interface GameOverCardProps {
   children: ReactNode;
 }
 
-const RESULT_ICONS = { win: Crown, loss: Flag, draw: Handshake, none: Flag } as const;
-
 export function GameOverCard({
   snapshot,
   openingName,
@@ -43,19 +39,15 @@ export function GameOverCard({
 }: GameOverCardProps) {
   const [showExport, setShowExport] = useState(false);
   const result = describeGameResult(snapshot);
-  const Icon = RESULT_ICONS[result.outcome];
   const hasMoves = snapshot.moveHistory.length > 0;
 
   return (
     <div className={`game-over-card is-${result.outcome} banner-enter`}>
+      <OverboardScene outcome={result.outcome} playerIsWhite={snapshot.playerColor === 'w'} />
+
       <div className="game-over-hero">
-        <span className="game-over-emblem" aria-hidden="true">
-          <Icon size={30} strokeWidth={2.2} />
-        </span>
-        <div>
-          <h2>{result.title}</h2>
-          <p>{result.detail}</p>
-        </div>
+        <h2>{result.title}</h2>
+        <p>{result.detail}</p>
       </div>
 
       {hasMoves && (
@@ -150,7 +142,7 @@ export function GameOverCard({
 }
 
 const CONFETTI_GLYPHS = ['♟', '♞', '♝', '♜', '♛', ''] as const;
-const CONFETTI_COLORS = ['#fbbf24', '#34d399', '#38bdf8', '#f472b6', '#c4b5fd'] as const;
+const CONFETTI_COLORS = ['#ffd23f', '#ff6b2c', '#7ee8ea', '#ff86a4', '#f2faf3'] as const;
 
 /** One burst of paper and tiny chess pieces, then it is over. */
 export function VictoryConfetti() {

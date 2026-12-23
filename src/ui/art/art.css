@@ -1,0 +1,349 @@
+/* ============================================================================
+ * Water, scenes and creatures
+ * Only transforms and opacity move here: nothing animated is filtered or blended.
+ * ========================================================================== */
+
+.art-defs {
+  position: absolute;
+}
+
+.ocean {
+  position: fixed;
+  inset: 0;
+  z-index: -2;
+  pointer-events: none;
+  background: linear-gradient(#0c5968, #052531);
+}
+
+.ocean canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  transition: opacity 500ms ease;
+}
+
+.ocean canvas[data-ready='true'] {
+  opacity: 1;
+}
+
+/* A wave breaks over the screen once as a game begins */
+.breaker {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.breaker div {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  height: 150%;
+  color: #0f7c89;
+  background: currentColor;
+  transform: translateY(100%);
+  animation: breaker-pass 1150ms cubic-bezier(0.5, 0.1, 0.35, 1) both;
+}
+
+.breaker div:nth-child(2) {
+  color: #0a4c5d;
+  animation-delay: 80ms;
+}
+
+.breaker div:nth-child(1) {
+  color: #7ee8ea;
+}
+
+.breaker div:nth-child(3) {
+  color: #06303f;
+  animation-delay: 160ms;
+}
+
+.breaker svg {
+  position: absolute;
+  left: 0;
+  width: 100%;
+  height: 60px;
+  fill: currentColor;
+}
+
+.breaker svg:first-child {
+  bottom: calc(100% - 1px);
+}
+
+.breaker svg:last-child {
+  top: calc(100% - 1px);
+  transform: scaleY(-1);
+}
+
+/* The new screen is uncovered by the wave, not seen ahead of it */
+@media (prefers-reduced-motion: no-preference) {
+  .breaker ~ main {
+    animation: breaker-reveal 420ms step-end both;
+  }
+}
+
+@keyframes breaker-reveal {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes breaker-pass {
+  from {
+    transform: translateY(75%);
+  }
+  to {
+    transform: translateY(-115%);
+  }
+}
+
+.raft-scene {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.raft {
+  animation: raft-bob 5.5s ease-in-out infinite;
+  transform-origin: 200px 215px;
+}
+
+@keyframes raft-bob {
+  0%,
+  100% {
+    transform: translateY(-1.5px) rotate(-0.5deg);
+  }
+  50% {
+    transform: translateY(2px) rotate(0.6deg);
+  }
+}
+
+.buoy {
+  animation: buoy-rock 3.4s ease-in-out infinite;
+}
+
+@keyframes buoy-rock {
+  0%,
+  100% {
+    transform: rotate(-7deg);
+  }
+  50% {
+    transform: translateY(2px) rotate(7deg);
+  }
+}
+
+.buoy-ping {
+  fill: #ffe27a;
+  transform-origin: 0 -20px;
+  animation: buoy-ping 2.1s ease-out infinite;
+  opacity: 0;
+}
+
+@keyframes buoy-ping {
+  0% {
+    opacity: 0.55;
+    transform: scale(0.25);
+  }
+  70%,
+  100% {
+    opacity: 0;
+    transform: scale(1.25);
+  }
+}
+
+.swell-a {
+  animation: swell-roll 7s linear infinite;
+  --run: 110px;
+}
+
+.swell-b {
+  animation: swell-roll 5s linear infinite reverse;
+  --run: 84px;
+}
+
+.raft-scene .swell-a {
+  --run: 90px;
+}
+
+.raft-scene .swell-b {
+  --run: 70px;
+}
+
+.overboard-scene .swell-a:last-child {
+  --run: 66px;
+}
+
+@keyframes swell-roll {
+  to {
+    transform: translateX(calc(-1 * var(--run)));
+  }
+}
+
+/* King overboard */
+.falling-king {
+  transform: translate(262px, 112px) rotate(64deg) scale(0.98);
+  animation: king-topple 1050ms cubic-bezier(0.5, 0, 0.75, 1) 350ms backwards,
+    king-bob 3.6s ease-in-out 1400ms infinite;
+}
+
+@keyframes king-topple {
+  0% {
+    transform: translate(158px, 74px) rotate(0deg) scale(0.98);
+  }
+  30% {
+    transform: translate(164px, 72px) rotate(10deg) scale(0.98);
+  }
+  100% {
+    transform: translate(262px, 126px) rotate(74deg) scale(0.98);
+  }
+}
+
+@keyframes king-bob {
+  0%,
+  100% {
+    transform: translate(262px, 112px) rotate(64deg) scale(0.98);
+  }
+  50% {
+    transform: translate(262px, 118px) rotate(57deg) scale(0.98);
+  }
+}
+
+.splash-drop {
+  opacity: 0;
+  animation: splash-drop 760ms cubic-bezier(0.2, 0.7, 0.5, 1) 1300ms both;
+}
+
+@keyframes splash-drop {
+  0% {
+    opacity: 1;
+    transform: translate(0, 0);
+  }
+  55% {
+    opacity: 1;
+    transform: translate(var(--dx), var(--dy));
+  }
+  100% {
+    opacity: 0;
+    transform: translate(calc(var(--dx) * 1.25), 6px);
+  }
+}
+
+.shared-ring {
+  transform-origin: 200px 110px;
+  animation: ring-bob 4s ease-in-out infinite;
+}
+
+@keyframes ring-bob {
+  0%,
+  100% {
+    transform: translateY(-3px) rotate(-3deg);
+  }
+  50% {
+    transform: translateY(4px) rotate(3deg);
+  }
+}
+
+/* Creatures */
+.creature {
+  overflow: visible;
+}
+
+.creature .sway {
+  transform-origin: 60px 78px;
+  animation: creature-sway 2.8s ease-in-out infinite;
+}
+
+.creature .sway-2 {
+  animation-delay: -0.9s;
+}
+
+.creature .sway-3 {
+  animation-delay: -1.7s;
+}
+
+@keyframes creature-sway {
+  0%,
+  100% {
+    transform: rotate(-4deg) scaleY(0.95);
+  }
+  50% {
+    transform: rotate(4deg) scaleY(1.05);
+  }
+}
+
+.creature-eye {
+  animation: creature-blink 5.2s linear infinite;
+}
+
+@keyframes creature-blink {
+  0%,
+  95%,
+  100% {
+    transform: scaleY(1);
+  }
+  97.5% {
+    transform: scaleY(0.08);
+  }
+}
+
+.creature .fin {
+  transform-origin: 76px 66px;
+  animation: creature-fin 0.9s ease-in-out infinite alternate;
+}
+
+.creature-angler .fin {
+  transform-origin: 97px 69px;
+}
+
+@keyframes creature-fin {
+  from {
+    transform: rotate(-7deg);
+  }
+  to {
+    transform: rotate(9deg);
+  }
+}
+
+.creature .claw-l {
+  transform-origin: 34px 86px;
+  animation: creature-claw 1.7s ease-in-out infinite alternate;
+}
+
+.creature .claw-r {
+  transform-origin: 86px 86px;
+  animation: creature-claw 1.7s ease-in-out -0.8s infinite alternate-reverse;
+}
+
+@keyframes creature-claw {
+  from {
+    transform: rotate(-7deg);
+  }
+  to {
+    transform: rotate(6deg);
+  }
+}
+
+.creature .lure-glow {
+  transform-origin: 19px 25px;
+  animation: creature-lure 2.4s ease-in-out infinite;
+}
+
+@keyframes creature-lure {
+  50% {
+    opacity: 0.55;
+    transform: scale(0.8);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ocean canvas {
+    transition: none;
+  }
+}

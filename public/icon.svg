@@ -1,16 +1,1 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
-  <rect width="128" height="128" rx="24" fill="#0f172a"/>
-  <g transform="translate(20 20)">
-    <rect x="0" y="0" width="22" height="22" fill="#e2e8f0"/>
-    <rect x="44" y="0" width="22" height="22" fill="#e2e8f0"/>
-    <rect x="22" y="22" width="22" height="22" fill="#e2e8f0"/>
-    <rect x="66" y="22" width="22" height="22" fill="#e2e8f0"/>
-    <rect x="0" y="44" width="22" height="22" fill="#e2e8f0"/>
-    <rect x="44" y="44" width="22" height="22" fill="#e2e8f0"/>
-    <rect x="22" y="66" width="22" height="22" fill="#e2e8f0"/>
-    <rect x="66" y="66" width="22" height="22" fill="#e2e8f0"/>
-    <rect x="0" y="0" width="88" height="88" rx="8" fill="none" stroke="#38bdf8" stroke-width="5"/>
-    <circle cx="44" cy="44" r="16" fill="#0f172a" stroke="#22c55e" stroke-width="5"/>
-    <circle cx="44" cy="44" r="6" fill="#22c55e"/>
-  </g>
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><defs><linearGradient id="sea" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1b929a"></stop><stop offset="1" stop-color="#073848"></stop></linearGradient><linearGradient id="piece-w" x1=".15" y1="0" x2=".85" y2=".35"><stop offset="0" stop-color="#fff"></stop><stop offset=".45" stop-color="#fbf4e4"></stop><stop offset="1" stop-color="#d9cbb0"></stop></linearGradient></defs><rect width="128" height="128" rx="28" fill="url(#sea)"></rect><g transform="translate(64 64) scale(1)"><g fill="none"><circle r="43" stroke="#ff6b2c" stroke-width="18"></circle><circle r="43" stroke="#f7fbf4" stroke-width="18" stroke-dasharray="28.36858166191583 39.175660390264724" stroke-dashoffset="14.184290830957915" transform="rotate(45)"></circle><circle r="38.14" stroke="#05222d" stroke-opacity=".16" stroke-width="8.280000000000001"></circle></g><g transform="translate(-35.500 -38) scale(.71)"><g stroke-linejoin="round" stroke-linecap="round"><g fill="url(#piece-w)" stroke="#062a36" stroke-width="4"><path d="M22 93.5C20 92.500 20 88.500 21.500 87.500L24 85.500C24 78 29 73 36 67.500C41.500 63 45.500 58.500 46.500 51.500C42 56.500 37 58.500 32.500 59.500L26 65C23.500 67 20 66.500 17.500 64C14.500 61 14.500 57.500 16.500 54.500L27.500 37.500C29.500 29.500 34.500 23 42 19L43.500 9.500C44 8 45.500 8 46.500 9L54.500 17.500C72.500 23.500 80.500 40 79 62C78.500 70 76.500 76 75.500 80.500C76 82.500 76 84 76 85.500L78.500 87.500C80 88.500 80 92.500 78 93.500Z"></path></g><path d="M57 24C67.500 32 71 45 69.500 60M63.500 24.500C73 33 76 47 74 62M25 86H75.500M21.500 60.500L27.500 57.500" fill="none" stroke="#a08d69" stroke-width="2.6"></path><circle cx="40" cy="32.500" r="2.900" fill="#062a36"></circle></g></g></g></svg>

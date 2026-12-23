@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef } from 'react';
-import { AlertTriangle, BellRing, Camera, Volume2, X } from 'lucide-react';
+import { BellRing, Camera, Volume2, X } from 'lucide-react';
+import { RaftScene, Wordmark } from './art/scenes.tsx';
 
 export const WELCOME_INTRO_STORAGE_KEY = 'overboard_intro_seen_v1';
 
@@ -46,7 +47,7 @@ export function WelcomeModal({
   open,
   onClose,
   onUserDismiss,
-  ctaLabel = "Got it — Let's Set Up",
+  ctaLabel = "Set up my board",
 }: WelcomeModalProps) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const closingProgrammaticallyRef = useRef<boolean>(false);
@@ -158,17 +159,8 @@ export function WelcomeModal({
       {...({ closedby: 'any' } as Record<string, unknown>)}
     >
       <div className="welcome-dialog-inner">
-        <div className="welcome-header">
-          <div className="brand-group">
-            <span className="brand-mark" aria-hidden="true">
-              ♞
-            </span>
-            <div className="welcome-title-copy">
-              <h1 id={titleId}>Welcome to Overboard</h1>
-              <p>Play Lichess or a human-like bot on your real chessboard.</p>
-            </div>
-          </div>
-
+        <div className="welcome-hero">
+          <RaftScene />
           <form method="dialog">
             <button
               type="submit"
@@ -177,62 +169,57 @@ export function WelcomeModal({
               aria-label="Close welcome guide"
               onClick={() => onUserDismissRef.current?.()}
             >
-              <X size={18} />
+              <X size={20} />
             </button>
           </form>
         </div>
 
+        <div className="welcome-title">
+          <Wordmark as="h1" id={titleId} />
+          <p>Play people on Lichess, or a human-like bot, on your real chessboard.</p>
+        </div>
+
         <ol className="welcome-steps">
           <li className="welcome-step-item">
-            <span className="welcome-step-icon is-cyan" aria-hidden="true">
-              <Camera size={16} />
+            <span className="welcome-step-icon is-buoy" aria-hidden="true">
+              <Camera size={21} />
             </span>
             <div className="welcome-step-body">
-              <strong>1. Frame all 4 corners</strong>
-              <span>
-                Prop your phone facing your chessboard, then tap <strong>Turn On Camera</strong>{' '}
-                when you&apos;re ready.
-              </span>
+              <strong>Frame all four corners</strong>
+              <span>Prop your phone up facing the board, then turn on the camera.</span>
             </div>
           </li>
 
           <li className="welcome-step-item">
             <span className="welcome-step-icon is-emerald" aria-hidden="true">
-              <Volume2 size={16} />
+              <Volume2 size={21} />
             </span>
             <div className="welcome-step-body">
-              <strong>2. Play &amp; listen for replies</strong>
+              <strong>Play, and listen for the reply</strong>
               <span>
-                Move your piece on the board. Overboard detects it and announces your
-                opponent&apos;s move aloud so you can move their piece too.
+                Overboard sees your move and speaks your opponent&apos;s. Move their piece for them.
               </span>
             </div>
           </li>
 
           <li className="welcome-step-item">
-            <span className="welcome-step-icon is-indigo" aria-hidden="true">
-              <BellRing size={16} />
+            <span className="welcome-step-icon" aria-hidden="true">
+              <BellRing size={21} />
             </span>
             <div className="welcome-step-body">
-              <strong>3. Wait for the chime</strong>
+              <strong>Wait for the chime</strong>
               <span>
-                After moving your opponent&apos;s piece on the board,{' '}
-                <strong>wait for the confirmation chime</strong> before making your own move.
+                After moving your opponent&apos;s piece, hold your own move until you hear
+                the confirmation chime.
               </span>
             </div>
           </li>
         </ol>
 
-        <div className="welcome-callout">
-          <AlertTriangle size={16} className="welcome-callout-icon" aria-hidden="true" />
-          <div className="welcome-callout-body">
-            <strong>Keep phone &amp; board still</strong>
-            <span>
-              Don&apos;t move the chessboard or phone once locked. If either shifts, tap{' '}
-              <strong>Camera → Re-Align</strong> to recalibrate.
-            </span>
-          </div>
-        </div>
+        <p className="welcome-callout">
+          <strong>Keep the phone and board still</strong> once locked. If either shifts, tap{' '}
+          <strong>Camera</strong>, then <strong>Re-align board</strong> to recalibrate.
+        </p>
 
         <form method="dialog" className="welcome-footer">
           <button
@@ -245,7 +232,7 @@ export function WelcomeModal({
             {ctaLabel}
           </button>
           <p className="welcome-footnote">
-            Reopen this guide anytime from <strong>?</strong> in the top bar.
+            Open this guide again from <strong>?</strong> at the top.
           </p>
         </form>
       </div>

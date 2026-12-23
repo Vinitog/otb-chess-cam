@@ -33,6 +33,7 @@ import {
   isFreshHandPresent,
   stepAutoScanStillness,
 } from './cameraUtils.ts';
+import { RaftScene } from './art/scenes.tsx';
 import type { OtbGameController } from './useOtbGameController.ts';
 
 export interface CameraAlignCardProps {
@@ -59,8 +60,8 @@ export interface CameraAlignCardProps {
 
 type LockCelebrationStage = 'idle' | 'springing' | 'confirmed';
 
-const CORNER_COLORS = ['#38bdf8', '#a78bfa', '#34d399', '#fbbf24'] as const;
-const LOCK_EMERALD = 'rgba(16, 185, 129, 0.96)';
+const CORNER_COLORS = ['#7ee8ea', '#a99bff', '#35d39a', '#ffd23f'] as const;
+const LOCK_EMERALD = 'rgba(53, 211, 154, 0.96)';
 
 const VIEWFINDER_QUAD: BoardCorners = [
   [0.08, 0.08],
@@ -85,6 +86,17 @@ const LOCK_CONFIRM_HOLD_MS = 900;
 
 /** Track explicit user Stop clicks across remounts in the current session. */
 let userStoppedCameraInSession = false;
+
+/** Pings while the board is being found. */
+function Sonar() {
+  return (
+    <div className="sonar" aria-hidden="true">
+      <i />
+      <i />
+      <i />
+    </div>
+  );
+}
 
 export function CameraAlignCard({
   controller,
@@ -715,7 +727,7 @@ export function CameraAlignCard({
             <span className="ready-board-dot" />
           </div>
           <div>
-            <strong>Board Locked</strong>
+            <strong>Board locked</strong>
             <span className="muted-sm">
               {controller.boardOrientation === 'white' ? 'White' : 'Black'} facing you
             </span>
@@ -835,7 +847,7 @@ export function CameraAlignCard({
         <div className="panel-header">
           <div className="panel-title-row">
             <span className="step-num">1</span>
-            <h3>Point Camera at Board</h3>
+            <h3>Frame your board</h3>
           </div>
           <div className="btn-row">
             {controller.cameraActive && (
@@ -891,37 +903,6 @@ export function CameraAlignCard({
         </div>
       )}
 
-      {showNeuralStatus && (
-        <div className="subcard stack-xs">
-          <div className="progress-meta-row">
-            <span className="muted-sm">
-              {controller.neuralProgress.stage === 'error'
-                ? 'Offline board tracking active'
-                : 'Preparing board tracker…'}
-            </span>
-            {controller.neuralProgress.stage === 'error' ? (
-              <button
-                type="button"
-                className="btn btn-ghost btn-sm"
-                onClick={() => void controller.retryNeuralDownload()}
-              >
-                <RefreshCw size={12} /> Retry
-              </button>
-            ) : (
-              <span className="mono-sm">{Math.round(controller.neuralProgress.percent)}%</span>
-            )}
-          </div>
-          {controller.neuralProgress.stage !== 'error' && (
-            <div className="progress-track">
-              <div
-                className="progress-fill fill-emerald"
-                style={{ width: `${Math.min(100, controller.neuralProgress.percent)}%` }}
-              />
-            </div>
-          )}
-        </div>
-      )}
-
       {controller.cameraError && (
         <div className="inline-alert alert-rose">{controller.cameraError}</div>
       )}
@@ -959,19 +940,14 @@ export function CameraAlignCard({
 
         {!controller.cameraActive && (
           <div className="camera-placeholder">
-            <Camera size={34} className="text-cyan" />
-            <strong>Position your phone facing the chessboard</strong>
-            <span>Keep all 4 board corners visible in frame.</span>
+            <RaftScene />
             <button
               type="button"
               className="btn btn-primary btn-lg"
               onClick={handleStartCamera}
             >
-              <Camera size={17} /> Turn On Camera
+              <Camera size={17} /> Turn on camera
             </button>
-            <span className="camera-placeholder-hint">
-              Keep phone &amp; board still once locked — recalibrate if either moves.
-            </span>
           </div>
         )}
 
@@ -993,7 +969,7 @@ export function CameraAlignCard({
               <span className="vf-bracket vf-br" />
             </div>
 
-            {isScanning && <div className="scan-line-sweep" aria-hidden="true" />}
+            {isScanning && <Sonar />}
 
             <div
               className={`camera-hud-pill${
@@ -1009,7 +985,7 @@ export function CameraAlignCard({
                 <span>Finding board…</span>
               ) : autoScanPaused ? (
                 <div className="camera-hud-pill-row">
-                  <span>Show all 4 board corners to lock on</span>
+                  <span>Show all four corners to lock on</span>
                   <button
                     type="button"
                     className="btn btn-primary btn-sm"
@@ -1020,7 +996,7 @@ export function CameraAlignCard({
                 </div>
               ) : needsReposition ? (
                 <div className="camera-hud-pill-row">
-                  <span>Show all 4 board corners to lock on</span>
+                  <span>Show all four corners to lock on</span>
                   <button
                     type="button"
                     className="btn btn-secondary btn-sm"
@@ -1033,7 +1009,7 @@ export function CameraAlignCard({
                 <span>Move hand away from board…</span>
               ) : (
                 <>
-                  <span>Point at your chessboard — hold steady…</span>
+                  <span>Point at your board and hold steady</span>
                   <div className="vf-stillness-track" aria-hidden="true">
                     <div
                       className="vf-stillness-fill"
@@ -1049,7 +1025,7 @@ export function CameraAlignCard({
         {/* Scan-line sweep also displays when re-aligning an already calibrated board */}
         {controller.cameraActive && controller.isBoardCalibrated && isScanning && (
           <>
-            <div className="scan-line-sweep" aria-hidden="true" />
+            <Sonar />
             <div className="camera-hud-pill is-scanning" role="status">
               <span>Finding board…</span>
             </div>
@@ -1063,7 +1039,7 @@ export function CameraAlignCard({
               <div className="camera-lock-badge">
                 <CheckCircle2 size={16} />
                 <span>
-                  Board Locked · {lockOrientation === 'white' ? 'White' : 'Black'} at bottom
+                  Board locked · {lockOrientation === 'white' ? 'White' : 'Black'} at bottom
                 </span>
               </div>
             )}
@@ -1123,6 +1099,43 @@ export function CameraAlignCard({
           })}
       </div>
 
+      {!controller.cameraActive && (
+        <p className="muted-sm">
+          Get all four corners in view, then keep the phone and the board still.
+        </p>
+      )}
+
+      {showNeuralStatus && (
+        <div className="subcard stack-xs">
+          <div className="progress-meta-row">
+            <span className="muted-sm">
+              {controller.neuralProgress.stage === 'error'
+                ? 'Offline board tracking active'
+                : 'Preparing board tracker…'}
+            </span>
+            {controller.neuralProgress.stage === 'error' ? (
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => void controller.retryNeuralDownload()}
+              >
+                <RefreshCw size={12} /> Retry
+              </button>
+            ) : (
+              <span className="mono-sm">{Math.round(controller.neuralProgress.percent)}%</span>
+            )}
+          </div>
+          {controller.neuralProgress.stage !== 'error' && (
+            <div className="progress-track">
+              <div
+                className="progress-fill fill-emerald"
+                style={{ width: `${Math.min(100, controller.neuralProgress.percent)}%` }}
+              />
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Subtle automatic lighting tip — ONLY rendered for warning/poor lighting */}
       {showLightingTip && controller.lightingDiagnostics && (
         <div className="camera-lighting-tip" role="status">
@@ -1148,7 +1161,7 @@ export function CameraAlignCard({
                     ? 'Finding board…'
                     : autoScanPaused
                       ? 'Tap to Scan Board'
-                      : 'Re-Align Board'}
+                      : 'Re-align board'}
                 </button>
               )}
 

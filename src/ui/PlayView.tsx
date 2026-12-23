@@ -6,7 +6,6 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
-  Clock,
   Copy,
   Flag,
   Globe,
@@ -38,8 +37,12 @@ import {
   type LichessChallengeInfo,
 } from '../platform/lichess.ts';
 import { MAIA3_ELO_MAX, MAIA3_ELO_MIN } from '../platform/maia3.ts';
-import type { BoardArrow, BoardGhostMove, BoardTheme } from './ChessBoard2D.tsx';
+import type { BoardArrow, BoardGhostMove } from './ChessBoard2D.tsx';
 import { ChessBoard2D } from './ChessBoard2D.tsx';
+import { DEFAULT_BOARD_THEME, type BoardTheme } from './boardThemes.ts';
+import { Creature, PERSONAS, personaForElo, type CreatureId } from './art/creatures.tsx';
+import { PieceSvg } from './art/pieces.tsx';
+import { LifeRingShape, Tide } from './art/scenes.tsx';
 import { CameraAlignCard } from './CameraAlignCard.tsx';
 import { formatClockMs } from './cameraUtils.ts';
 import {
@@ -163,22 +166,6 @@ function readAndClearPendingFriendInvite(): FriendInviteParams | null {
   return null;
 }
 
-function describeEloPersona(elo: number): { glyph: string; tag: string; desc: string } {
-  if (elo < 900) {
-    return { glyph: '♟', tag: 'Learning Partner', desc: 'Forgiving openings with occasional human oversights' };
-  }
-  if (elo < 1200) {
-    return { glyph: '♞', tag: 'Casual Club', desc: 'Natural human openings & everyday tactics (Recommended)' };
-  }
-  if (elo < 1550) {
-    return { glyph: '♝', tag: 'Club Player', desc: 'Solid development, practical traps & active piece play' };
-  }
-  if (elo < 1900) {
-    return { glyph: '♜', tag: 'Tournament', desc: 'Sharp tactical calculation & patient endgame technique' };
-  }
-  return { glyph: '♛', tag: 'Master', desc: 'Deep positional pressure with punishing precision' };
-}
-
 function moveToGhostPiece(move: MoveDetail): BoardGhostMove {
   const kind = move.promotion ?? move.piece;
   const isWhite = move.color === 'w';
@@ -207,72 +194,41 @@ function moveToGhostPiece(move: MoveDetail): BoardGhostMove {
   return { to: move.to, pieceId };
 }
 
-function CapturedPieceIcon({ piece, color }: { piece: CapturedPieceType; color: 'w' | 'b' }) {
-  const fill = color === 'w' ? '#f1f5f9' : '#1e293b';
-  const stroke = color === 'w' ? '#0f172a' : '#cbd5e1';
+const CAPTURED_PIECE_IDS: Record<CapturedPieceType, { w: PieceClassId; b: PieceClassId }> = {
+  p: { w: PieceClassIndex.wP, b: PieceClassIndex.bP },
+  n: { w: PieceClassIndex.wN, b: PieceClassIndex.bN },
+  b: { w: PieceClassIndex.wB, b: PieceClassIndex.bB },
+  r: { w: PieceClassIndex.wR, b: PieceClassIndex.bR },
+  q: { w: PieceClassIndex.wQ, b: PieceClassIndex.bQ },
+};
 
-  switch (piece) {
-    case 'q':
-      return (
-        <svg viewBox="0 0 24 24" className="captured-piece-svg" aria-hidden="true">
-          <path
-            d="M4 18h16v2H4v-2zm1-2L3 8l4.5 3.5L12 5l4.5 6.5L21 8l-2 8H5z"
-            fill={fill}
-            stroke={stroke}
-            strokeWidth="1.5"
-            strokeLinejoin="round"
-          />
-        </svg>
-      );
-    case 'r':
-      return (
-        <svg viewBox="0 0 24 24" className="captured-piece-svg" aria-hidden="true">
-          <path
-            d="M5 19h14v2H5v-2zm2-2l1-7H6V5h3v2h2V5h2v2h2V5h3v5h-2l1 7H7z"
-            fill={fill}
-            stroke={stroke}
-            strokeWidth="1.5"
-            strokeLinejoin="round"
-          />
-        </svg>
-      );
-    case 'b':
-      return (
-        <svg viewBox="0 0 24 24" className="captured-piece-svg" aria-hidden="true">
-          <path
-            d="M6 19h12v2H6v-2zm2-2c0-3 2-5 4-9 2 4 4 6 4 9H8zm4-11a2 2 0 1 1 0-4 2 2 0 0 1 0 4z"
-            fill={fill}
-            stroke={stroke}
-            strokeWidth="1.5"
-            strokeLinejoin="round"
-          />
-        </svg>
-      );
-    case 'n':
-      return (
-        <svg viewBox="0 0 24 24" className="captured-piece-svg" aria-hidden="true">
-          <path
-            d="M5 19h14v2H5v-2zm2-2c0-4 3-5 3-8-2 0-3 1-4 1l2-5 4-2 2 2c2 1 3 4 3 12H7z"
-            fill={fill}
-            stroke={stroke}
-            strokeWidth="1.5"
-            strokeLinejoin="round"
-          />
-        </svg>
-      );
-    case 'p':
-      return (
-        <svg viewBox="0 0 24 24" className="captured-piece-svg" aria-hidden="true">
-          <path
-            d="M6 19h12v2H6v-2zm2-2c0-3 1.8-4.5 2.8-5.5a3 3 0 1 1 2.4 0C14.2 12.5 16 14 16 17H8z"
-            fill={fill}
-            stroke={stroke}
-            strokeWidth="1.5"
-            strokeLinejoin="round"
-          />
-        </svg>
-      );
-  }
+/** The move itself, as large as the banner allows. */
+function BigMove({ san }: { san: string }) {
+  return <span className={`banner-move-san ${san.length > 4 ? 'is-long' : ''}`}>{san}</span>;
+}
+
+/** Player strip portrait: the bot's creature, or a king in that player's colour. */
+function Avatar({
+  isWhite,
+  creature,
+  thinking = false,
+}: {
+  isWhite: boolean;
+  creature?: CreatureId;
+  thinking?: boolean;
+}) {
+  return (
+    <span
+      className={`player-avatar ${isWhite ? '' : 'is-light'} ${thinking ? 'is-thinking' : ''}`}
+      aria-hidden="true"
+    >
+      {creature ? (
+        <Creature id={creature} />
+      ) : (
+        <PieceSvg pieceId={isWhite ? PieceClassIndex.wK : PieceClassIndex.bK} />
+      )}
+    </span>
+  );
 }
 
 function MaterialDifferenceStrip({
@@ -293,7 +249,11 @@ function MaterialDifferenceStrip({
       {pieces.length > 0 && (
         <span className="captured-pieces">
           {pieces.map((p, idx) => (
-            <CapturedPieceIcon key={`${p}-${idx}`} piece={p} color={pieceColor} />
+            <PieceSvg
+              key={`${p}-${idx}`}
+              pieceId={CAPTURED_PIECE_IDS[p][pieceColor]}
+              className="captured-piece-svg"
+            />
           ))}
         </span>
       )}
@@ -304,7 +264,7 @@ function MaterialDifferenceStrip({
 
 export function PlayView({
   controller,
-  boardTheme = 'green',
+  boardTheme = DEFAULT_BOARD_THEME,
   onBackLayersChange,
 }: PlayViewProps) {
   const { snapshot } = controller;
@@ -1081,123 +1041,131 @@ export function PlayView({
     ? Math.max(0, Math.min(100, (snapshot.pendingOutgoing.remainingUndoMs / 1500) * 100))
     : 0;
   const isHandDetected = Boolean(snapshot.lastObservation?.isHandPresent);
+  /** The bot's portrait in the player strip; online opponents get a king instead. */
+  const opponentCreature =
+    controller.platformId === 'maia3'
+      ? personaForElo(snapshot.opponentRating ?? controller.maiaSettings.maiaElo).id
+      : undefined;
   const isReconnecting = controller.platformError === RECONNECTING_NOTICE;
-  const maiaPersona = describeEloPersona(controller.maiaSettings.maiaElo);
+  const maiaPersona = personaForElo(controller.maiaSettings.maiaElo);
 
   /* ============================================================================
    * PRE-GAME VIEW: Simple 2-Step Guided Setup (Camera -> Start Game)
    * ========================================================================== */
   if (isIdle) {
     return (
-      <div className="flow-container">
-        {/* Step 1: Point Camera & Auto-Align */}
-        <CameraAlignCard
-          controller={controller}
-          collapsed={preGameCameraCollapsed}
-          onCollapsedChange={setPreGameCameraCollapsed}
-          manualAdjust={preGameManualAdjust}
-          onManualAdjustChange={setPreGameManualAdjust}
-          onAutoLocked={handlePreGameAutoLocked}
-          pendingAutoStartLabel={
-            pendingAcceptChallengeId
-              ? 'Accepting challenge as soon as board locks…'
-              : pendingAutoStartConfig
-                ? 'Starting game as soon as board locks…'
-                : null
-          }
-          onCancelPendingAutoStart={
-            pendingAutoStartConfig || pendingAcceptChallengeId
-              ? handleCancelPendingAutoStart
-              : undefined
-          }
-        />
+      <div className="flow-container flow-setup">
+        <div className="setup-camera">
+          {/* Step 1: Point Camera & Auto-Align */}
+          <CameraAlignCard
+            controller={controller}
+            collapsed={preGameCameraCollapsed}
+            onCollapsedChange={setPreGameCameraCollapsed}
+            manualAdjust={preGameManualAdjust}
+            onManualAdjustChange={setPreGameManualAdjust}
+            onAutoLocked={handlePreGameAutoLocked}
+            pendingAutoStartLabel={
+              pendingAcceptChallengeId
+                ? 'Accepting challenge as soon as board locks…'
+                : pendingAutoStartConfig
+                  ? 'Starting game as soon as board locks…'
+                  : null
+            }
+            onCancelPendingAutoStart={
+              pendingAutoStartConfig || pendingAcceptChallengeId
+                ? handleCancelPendingAutoStart
+                : undefined
+            }
+          />
 
-        {/* Pre-game starting board verification banner (runs before clock/game starts) */}
-        {controller.isBoardCalibrated &&
-          controller.boardSetupCheck.gameId === null &&
-          controller.boardSetupCheck.status === 'checking' && (
-            <div className="state-banner banner-indigo banner-enter" role="status">
-              <div className="banner-eyebrow">
-                <span>
-                  <Sparkles size={14} />{' '}
-                  {controller.pendingStartGameConfig
-                    ? 'VERIFYING BOARD BEFORE STARTING CLOCK'
-                    : 'PRE-CHECKING STARTING BOARD'}
-                </span>
+          {/* Pre-game starting board verification banner (runs before clock/game starts) */}
+          {controller.isBoardCalibrated &&
+            controller.boardSetupCheck.gameId === null &&
+            controller.boardSetupCheck.status === 'checking' && (
+              <div className="state-banner banner-indigo banner-enter" role="status">
+                <div className="banner-eyebrow">
+                  <span>
+                    <Sparkles size={14} />{' '}
+                    {controller.pendingStartGameConfig
+                      ? 'Checking the board before the clock starts'
+                      : 'Checking the starting position'}
+                  </span>
+                </div>
+                <div className="banner-headline">
+                  {controller.boardSetupCheck.hint ||
+                    'Verifying all pieces are on their starting squares...'}
+                </div>
+                {controller.pendingStartGameConfig && (
+                  <div className="banner-actions">
+                    <button
+                      type="button"
+                      className="btn btn-outline-light"
+                      onClick={controller.dismissBoardSetupCheck}
+                    >
+                      <CheckCircle2 size={15} /> Start Anyway
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-outline-light"
+                      onClick={controller.cancelPendingStartGame}
+                    >
+                      <X size={15} /> Cancel
+                    </button>
+                  </div>
+                )}
               </div>
-              <div className="banner-headline">
-                {controller.boardSetupCheck.hint ||
-                  'Verifying all pieces are on their starting squares...'}
-              </div>
-              {controller.pendingStartGameConfig && (
+            )}
+
+          {controller.isBoardCalibrated &&
+            controller.boardSetupCheck.gameId === null &&
+            controller.boardSetupCheck.status === 'mismatch' && (
+              <div className="state-banner banner-rose banner-enter" role="alert">
+                <div className="banner-eyebrow">
+                  <span>
+                    <AlertTriangle size={14} /> Check the starting position
+                  </span>
+                  <span className="banner-timer">
+                    {controller.pendingStartGameConfig
+                      ? 'Clock paused · Auto-starts when fixed'
+                      : 'Auto-checks when fixed'}
+                  </span>
+                </div>
+                <div className="banner-headline">
+                  {controller.boardSetupCheck.hint ||
+                    'Physical board does not match the starting position.'}
+                </div>
                 <div className="banner-actions">
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={controller.aiVisionBusy !== null}
+                    onClick={() => void controller.recheckBoardSetup()}
+                  >
+                    <RefreshCw size={15} />{' '}
+                    {controller.aiVisionBusy ? 'Checking…' : 'Re-check Setup'}
+                  </button>
                   <button
                     type="button"
                     className="btn btn-outline-light"
                     onClick={controller.dismissBoardSetupCheck}
                   >
-                    <CheckCircle2 size={15} /> Start Anyway
+                    <CheckCircle2 size={15} />{' '}
+                    {controller.pendingStartGameConfig ? 'Start Anyway' : 'Looks Good'}
                   </button>
-                  <button
-                    type="button"
-                    className="btn btn-outline-light"
-                    onClick={controller.cancelPendingStartGame}
-                  >
-                    <X size={15} /> Cancel
-                  </button>
+                  {controller.pendingStartGameConfig && (
+                    <button
+                      type="button"
+                      className="btn btn-outline-light"
+                      onClick={controller.cancelPendingStartGame}
+                    >
+                      <X size={15} /> Cancel
+                    </button>
+                  )}
                 </div>
-              )}
-            </div>
-          )}
+              </div>
+            )}
 
-        {controller.isBoardCalibrated &&
-          controller.boardSetupCheck.gameId === null &&
-          controller.boardSetupCheck.status === 'mismatch' && (
-            <div className="state-banner banner-rose banner-enter" role="alert">
-              <div className="banner-eyebrow">
-                <span>
-                  <AlertTriangle size={14} /> CHECK STARTING BOARD SETUP
-                </span>
-                <span className="banner-timer">
-                  {controller.pendingStartGameConfig
-                    ? 'Clock paused · Auto-starts when fixed'
-                    : 'Auto-checks when fixed'}
-                </span>
-              </div>
-              <div className="banner-headline">
-                {controller.boardSetupCheck.hint ||
-                  'Physical board does not match the starting position.'}
-              </div>
-              <div className="banner-actions">
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  disabled={controller.aiVisionBusy !== null}
-                  onClick={() => void controller.recheckBoardSetup()}
-                >
-                  <RefreshCw size={15} />{' '}
-                  {controller.aiVisionBusy ? 'Checking…' : 'Re-check Setup'}
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-outline-light"
-                  onClick={controller.dismissBoardSetupCheck}
-                >
-                  <CheckCircle2 size={15} />{' '}
-                  {controller.pendingStartGameConfig ? 'Start Anyway' : 'Looks Good'}
-                </button>
-                {controller.pendingStartGameConfig && (
-                  <button
-                    type="button"
-                    className="btn btn-outline-light"
-                    onClick={controller.cancelPendingStartGame}
-                  >
-                    <X size={15} /> Cancel
-                  </button>
-                )}
-              </div>
-            </div>
-          )}
+        </div>
 
         {/* Step 2: Pick Opponent & Start */}
         <section
@@ -1206,7 +1174,7 @@ export function PlayView({
           <div className="panel-header">
             <div className="panel-title-row">
               <span className="step-num">2</span>
-              <h3>Start a Game</h3>
+              <h3>Choose your opponent</h3>
             </div>
           </div>
 
@@ -1221,7 +1189,7 @@ export function PlayView({
                 controller.setPlatformId('maia3');
               }}
             >
-              <Bot size={15} /> Play Bot
+              <Bot size={17} /> Bot
             </button>
             <button
               type="button"
@@ -1233,7 +1201,7 @@ export function PlayView({
                 controller.setPlatformId('lichess');
               }}
             >
-              <Globe size={15} /> Play on Lichess
+              <Globe size={17} /> Lichess
               {controller.lichessChallenges.length > 0 && (
                 <span className="pill-sm" aria-label={`${controller.lichessChallenges.length} incoming challenges`}>
                   {controller.lichessChallenges.length}
@@ -1261,32 +1229,45 @@ export function PlayView({
 
           {controller.platformId === 'maia3' ? (
             <div className="stack-md">
-              <div className="slider-row">
-                <div className="slider-label-line">
-                  <label htmlFor="bot-elo-slider">Maia Strength</label>
-                  <span className="mono-badge">
-                    {controller.maiaSettings.maiaElo} Elo
+              <div className="stack-xs">
+                <div className="dive">
+                  <div className="dive-copy">
+                    <strong className="dive-name">{maiaPersona.name}</strong>
+                    <span className="dive-tag">{maiaPersona.tag}</span>
+                    <span className="dive-desc">{maiaPersona.desc}</span>
+                  </div>
+                  <div key={maiaPersona.id} className="dive-creature">
+                    <Creature id={maiaPersona.id} />
+                  </div>
+                </div>
+
+                <div className="depth-slider">
+                  <input
+                    id="bot-elo-slider"
+                    type="range"
+                    min={MAIA3_ELO_MIN}
+                    max={MAIA3_ELO_MAX}
+                    step={50}
+                    value={controller.maiaSettings.maiaElo}
+                    aria-valuetext={`${controller.maiaSettings.maiaElo} Elo, ${maiaPersona.tag}`}
+                    onChange={(e) =>
+                      controller.updateMaiaSettings({ maiaElo: Number(e.target.value) })
+                    }
+                  />
+                  <span className="depth-ticks" aria-hidden="true">
+                    {PERSONAS.slice(1).map((p) => (
+                      <i
+                        key={p.id}
+                        style={{
+                          left: `${((p.from - MAIA3_ELO_MIN) / (MAIA3_ELO_MAX - MAIA3_ELO_MIN)) * 100}%`,
+                        }}
+                      />
+                    ))}
                   </span>
                 </div>
-                <input
-                  id="bot-elo-slider"
-                  type="range"
-                  min={MAIA3_ELO_MIN}
-                  max={MAIA3_ELO_MAX}
-                  step={50}
-                  value={controller.maiaSettings.maiaElo}
-                  onChange={(e) =>
-                    controller.updateMaiaSettings({ maiaElo: Number(e.target.value) })
-                  }
-                />
-                <div className="persona-card">
-                  <span key={maiaPersona.glyph} className="persona-glyph" aria-hidden="true">
-                    {maiaPersona.glyph}
-                  </span>
-                  <span>
-                    <strong>{maiaPersona.tag}</strong>
-                    <small>{maiaPersona.desc}</small>
-                  </span>
+                <div className="slider-label-line">
+                  <label htmlFor="bot-elo-slider">Bot strength</label>
+                  <span className="dive-elo">{controller.maiaSettings.maiaElo} Elo</span>
                 </div>
               </div>
 
@@ -1830,26 +1811,29 @@ export function PlayView({
         : 'aura-emerald'
       : snapshot.phase === 'PENDING_SEND'
         ? 'aura-cyan'
-        : snapshot.phase === 'AWAITING_OPPONENT_EXECUTION' || aiCheckingMismatchQuietly
-          ? 'aura-amber'
-          : snapshot.phase === 'WAITING_OPPONENT_ONLINE'
-            ? 'aura-indigo'
-            : snapshot.phase === 'MISMATCH_RECOVERY'
-              ? 'aura-rose'
-              : snapshot.phase === 'TIME_SCRAMBLE'
-                ? 'aura-purple'
-                : playerWon
-                  ? 'aura-victory'
-                  : '';
+        : snapshot.phase === 'AWAITING_OPPONENT_EXECUTION'
+          ? 'aura-buoy'
+          : aiCheckingMismatchQuietly
+            ? 'aura-amber'
+            : snapshot.phase === 'WAITING_OPPONENT_ONLINE'
+              ? 'aura-indigo'
+              : snapshot.phase === 'MISMATCH_RECOVERY'
+                ? 'aura-rose'
+                : snapshot.phase === 'TIME_SCRAMBLE'
+                  ? 'aura-purple'
+                  : playerWon
+                    ? 'aura-victory'
+                    : '';
 
-  const undoRingCircumference = 2 * Math.PI * 18;
+  const undoRingCircumference = 2 * Math.PI * 40;
   const undoRingOffset = undoRingCircumference * (1 - undoPercent / 100);
 
   /* ============================================================================
    * ACTIVE GAME / GAME OVER VIEW: Focused Hands-Free Playing Screen
    * ========================================================================== */
   return (
-    <div className={`flow-container flow-play ${auraClass}`}>
+    <div className="flow-container flow-play">
+      <div className={`ambient ${auraClass}`} aria-hidden="true" />
       {playerWon && <VictoryConfetti key={snapshot.gameId} />}
       <NoticeToast controller={controller} />
 
@@ -1864,7 +1848,7 @@ export function PlayView({
                 <div className="state-banner banner-indigo banner-enter" role="status">
                   <div className="banner-eyebrow">
                     <span>
-                      <Sparkles size={14} /> CHECKING STARTING BOARD SETUP
+                      <Sparkles size={14} /> Checking the starting position
                     </span>
                   </div>
                   <div className="banner-headline">
@@ -1879,7 +1863,7 @@ export function PlayView({
                 <div className="state-banner banner-rose banner-enter" role="alert">
                   <div className="banner-eyebrow">
                     <span>
-                      <AlertTriangle size={14} /> CHECK BOARD SETUP
+                      <AlertTriangle size={14} /> Check the starting position
                     </span>
                     <span className="banner-timer">Auto-checks when fixed</span>
                   </div>
@@ -1951,7 +1935,7 @@ export function PlayView({
                   <div className="banner-eyebrow">
                     <span>
                       <Sparkles size={14} />{' '}
-                      {controller.aiVisionBusy ? 'RECALIBRATING BOARD' : 'CAMERA SHIFTED'}
+                      {controller.aiVisionBusy ? 'Recalibrating board' : 'Camera shifted'}
                     </span>
                   </div>
                   <div className="banner-headline">
@@ -1984,62 +1968,57 @@ export function PlayView({
                     : oppMove.spokenFull;
 
                 return (
-                  <div key={bannerKey} className="state-banner banner-amber banner-enter">
-                    <div className="banner-eyebrow">
-                      <span>PLACE OPPONENT&apos;S MOVE</span>
-                      <button
-                        type="button"
-                        className="voice-wave-pill"
-                        onClick={controller.repeatOpponentAnnouncement}
-                        title="Tap to repeat voice callout"
-                      >
-                        <span className="voice-wave-bars" aria-hidden="true">
-                          <span />
-                          <span />
-                          <span />
-                        </span>
-                        <span>&ldquo;{voiceCueText}&rdquo;</span>
-                      </button>
-                    </div>
-                    <div className="banner-headline">
-                      <span className="move-num-prefix">{oppPrefix}</span>{' '}
-                      <span className="move-callout">{oppMove.san}</span>{' '}
-                      <span className="san-callout">
-                        {oppMove.from} → {oppMove.to}
-                      </span>
-                    </div>
-                    {snapshot.candidateMove && snapshot.stabilityProgress > 0 && (
-                      <div className="banner-progress-wrap">
-                        <div className="progress-track">
-                          <div
-                            className="progress-fill fill-emerald"
-                            style={{ width: `${Math.round(snapshot.stabilityProgress * 100)}%` }}
-                          />
-                        </div>
+                  <div key={bannerKey} className="state-banner banner-buoy banner-enter">
+                    {snapshot.candidateMove && <Tide level={snapshot.stabilityProgress} />}
+                    <PieceSvg
+                      pieceId={moveToGhostPiece(oppMove).pieceId}
+                      className="banner-figure is-piece"
+                    />
+                    <div className="banner-text">
+                      <div className="banner-eyebrow">
+                        <span>Play their move</span>
+                        <button
+                          type="button"
+                          className="voice-wave-pill"
+                          onClick={controller.repeatOpponentAnnouncement}
+                          title="Tap to repeat voice callout"
+                        >
+                          <span className="voice-wave-bars" aria-hidden="true">
+                            <span />
+                            <span />
+                            <span />
+                          </span>
+                          <span>&ldquo;{voiceCueText}&rdquo;</span>
+                        </button>
                       </div>
-                    )}
-                    <div className="banner-actions">
-                      <button
-                        type="button"
-                        className="btn btn-amber-solid"
-                        onClick={controller.repeatOpponentAnnouncement}
-                      >
-                        <Volume2 size={16} /> Repeat
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-outline-light"
-                        onClick={controller.confirmOpponentPlacedManually}
-                      >
-                        <CheckCircle2 size={16} /> I Placed It
-                      </button>
-                      {controller.repeatCountdownMs > 0 && (
-                        <span className="banner-timer" aria-live="off">
-                          {controller.aiVisionBusy === 'escalate'
-                            ? 'AI verifying…'
-                            : `Repeat in ${Math.ceil(controller.repeatCountdownMs / 1000)}s`}
-                        </span>
-                      )}
+                      <BigMove san={oppMove.san} />
+                      <span className="banner-sub">
+                        <span className="move-num-prefix">{oppPrefix}</span> {oppMove.from} →{' '}
+                        {oppMove.to}
+                      </span>
+                      <div className="banner-actions">
+                        <button
+                          type="button"
+                          className="btn btn-amber-solid"
+                          onClick={controller.repeatOpponentAnnouncement}
+                        >
+                          <Volume2 size={16} /> Repeat
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-outline-light"
+                          onClick={controller.confirmOpponentPlacedManually}
+                        >
+                          <CheckCircle2 size={16} /> I placed it
+                        </button>
+                        {controller.repeatCountdownMs > 0 && (
+                          <span className="banner-timer" aria-live="off">
+                            {controller.aiVisionBusy === 'escalate'
+                              ? 'AI verifying…'
+                              : `Repeat in ${Math.ceil(controller.repeatCountdownMs / 1000)}s`}
+                          </span>
+                        )}
+                      </div>
                     </div>
                   </div>
                 );
@@ -2049,7 +2028,7 @@ export function PlayView({
                 <div key={`restore-${plyCount}`} className="state-banner banner-amber banner-enter">
                   <div className="banner-eyebrow">
                     <span>
-                      <Undo2 size={14} /> MOVE TAKEN BACK
+                      <Undo2 size={16} /> Move taken back
                     </span>
                   </div>
                   <div className="banner-headline">
@@ -2076,7 +2055,7 @@ export function PlayView({
                 >
                   <div className="banner-eyebrow">
                     <span>
-                      <Hand size={14} /> {heldMove.move.san} NOT SENT
+                      <Hand size={16} /> {heldMove.move.san} not sent
                     </span>
                   </div>
                   <div className="banner-headline">
@@ -2102,95 +2081,98 @@ export function PlayView({
                 !heldMove &&
                 snapshot.phase === 'YOUR_TURN' && (
                 <div key={bannerKey} className="state-banner banner-emerald banner-enter">
-                  <div className="banner-eyebrow">
-                    <span>YOUR TURN</span>
-                    <span className={`stillness-badge ${isHandDetected ? 'hand' : 'still'}`}>
-                      {isHandDetected ? (
-                        <>
-                          <span className="hand-wave-dot" aria-hidden="true" />
-                          <Hand size={13} /> Hand in Frame
-                        </>
-                      ) : (
-                        <>
-                          <span className="live-pulse-dot" aria-hidden="true" />
-                          Watching Board
-                        </>
-                      )}
-                    </span>
-                  </div>
-                  <div className="banner-headline">
-                    {controller.aiVisionBusy === 'escalate'
-                      ? 'AI checking move on board...'
-                      : snapshot.candidateMove
-                        ? `Holding ${formatMoveNumberPrefix(snapshot.candidateMove, snapshot.moveHistory.length)} ${snapshot.candidateMove.san} (${snapshot.candidateMove.from} → ${snapshot.candidateMove.to})...`
-                        : 'Make your move on the physical board'}
-                  </div>
-                  {snapshot.stabilityProgress > 0 && (
-                    <div className="banner-progress-wrap">
-                      <div className="progress-track">
-                        <div
-                          className="progress-fill fill-emerald"
-                          style={{ width: `${Math.round(snapshot.stabilityProgress * 100)}%` }}
-                        />
-                      </div>
-                    </div>
+                  <Tide level={snapshot.stabilityProgress} />
+                  {snapshot.candidateMove && (
+                    <PieceSvg
+                      key={snapshot.candidateMove.uci}
+                      pieceId={moveToGhostPiece(snapshot.candidateMove).pieceId}
+                      className="banner-figure is-piece"
+                    />
                   )}
+                  <div className="banner-text">
+                    <div className="banner-eyebrow">
+                      <span className="stillness-badge">
+                        {isHandDetected ? (
+                          <>
+                            <span className="hand-wave-dot" aria-hidden="true" /> Hand over the board
+                          </>
+                        ) : (
+                          <>
+                            <span className="live-pulse-dot" aria-hidden="true" /> Watching the board
+                          </>
+                        )}
+                      </span>
+                    </div>
+                    {snapshot.candidateMove && controller.aiVisionBusy !== 'escalate' ? (
+                      <>
+                        <BigMove san={snapshot.candidateMove.san} />
+                        <span className="banner-sub">
+                          {snapshot.candidateMove.from} → {snapshot.candidateMove.to}. Hold still…
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <span className="banner-move-san is-long">Your move</span>
+                        <span className="banner-sub">
+                          {controller.aiVisionBusy === 'escalate'
+                            ? 'AI is checking the board…'
+                            : 'Play it on the real board.'}
+                        </span>
+                      </>
+                    )}
+                  </div>
                 </div>
               )}
 
               {snapshot.phase === 'PENDING_SEND' && snapshot.pendingOutgoing && (() => {
                 const outMove = snapshot.pendingOutgoing.move;
-                const outPrefix = formatMoveNumberPrefix(outMove, snapshot.moveHistory.length);
                 return (
                   <div key={bannerKey} className="state-banner banner-cyan banner-enter">
-                    <div className="banner-eyebrow">
-                      <span>
-                        {snapshot.pendingOutgoing.pausedByHand
-                          ? 'PAUSED — HAND DETECTED'
-                          : snapshot.pendingOutgoing.pausedByInvalidBoard
-                            ? 'PAUSED — VERIFYING BOARD'
-                            : snapshot.pendingOutgoing.pausedByStaleCamera
-                              ? 'PAUSED — WAITING FOR CAMERA'
-                              : 'SENDING MOVE'}
-                      </span>
-                      <span className="banner-timer" aria-live="off">
-                        {(snapshot.pendingOutgoing.remainingUndoMs / 1000).toFixed(1)}s
-                      </span>
-                    </div>
                     <div className="undo-ring-row">
                       <div className="undo-ring-wrap" aria-hidden="true">
-                        <svg viewBox="0 0 44 44" className="undo-ring-svg">
+                        <svg viewBox="0 0 100 100" className="undo-ring-svg">
                           <circle
-                            cx="22"
-                            cy="22"
-                            r="18"
+                            cx="50"
+                            cy="50"
+                            r="40"
                             fill="none"
-                            stroke="rgba(148, 163, 184, 0.24)"
-                            strokeWidth="3.4"
+                            stroke="rgb(4 34 45 / 0.16)"
+                            strokeWidth="18"
                           />
-                          <circle
-                            cx="22"
-                            cy="22"
-                            r="18"
-                            fill="none"
-                            stroke="var(--cyan)"
-                            strokeWidth="3.4"
-                            strokeLinecap="round"
-                            strokeDasharray={undoRingCircumference}
-                            strokeDashoffset={undoRingOffset}
-                            className="undo-ring-progress"
-                          />
+                          <g
+                            mask="url(#undo-ring-left)"
+                            transform="translate(50 50)"
+                          >
+                            <LifeRingShape r={40} width={18} />
+                          </g>
+                          <mask id="undo-ring-left" maskUnits="userSpaceOnUse" x="-50" y="-50" width="100" height="100">
+                            <circle
+                              r="40"
+                              fill="none"
+                              stroke="#fff"
+                              strokeWidth="20"
+                              strokeDasharray={undoRingCircumference}
+                              strokeDashoffset={undoRingOffset}
+                              className="undo-ring-progress"
+                            />
+                          </mask>
                         </svg>
-                        <span className="undo-ring-san">{outMove.san}</span>
+                        <span className="undo-ring-time">
+                          {(snapshot.pendingOutgoing.remainingUndoMs / 1000).toFixed(1)}
+                        </span>
                       </div>
                       <div className="undo-ring-copy">
-                        <div className="banner-headline">
-                          Sending <span className="move-num-prefix">{outPrefix}</span>{' '}
-                          <span className="move-callout">{outMove.san}</span>
-                        </div>
-                        <span className="muted-sm">
-                          {outMove.from} → {outMove.to} · Move piece back to cancel
+                        <span className="banner-eyebrow">
+                          {snapshot.pendingOutgoing.pausedByHand
+                            ? 'Paused while your hand is there'
+                            : snapshot.pendingOutgoing.pausedByInvalidBoard
+                              ? 'Paused to check the board'
+                              : snapshot.pendingOutgoing.pausedByStaleCamera
+                                ? 'Paused for the camera'
+                                : 'Sending your move'}
                         </span>
+                        <BigMove san={outMove.san} />
+                        <span className="banner-sub">Put the piece back to cancel</span>
                       </div>
                     </div>
                     <div className="banner-actions">
@@ -2242,12 +2224,12 @@ export function PlayView({
                             <>
                               <Sparkles size={14} />{' '}
                               {controller.aiVisionBusy === 'escalate'
-                                ? 'AI VERIFYING BOARD'
-                                : 'CHECKING BOARD WITH AI'}
+                                ? 'AI is checking the board'
+                                : 'Checking the board with AI'}
                             </>
                           ) : (
                             <>
-                              <AlertTriangle size={14} /> BOARD MISMATCH
+                              <AlertTriangle size={14} /> Board does not match
                             </>
                           )}
                         </span>
@@ -2296,7 +2278,7 @@ export function PlayView({
                 <div key={bannerKey} className="state-banner banner-purple banner-enter">
                   <div className="banner-eyebrow">
                     <span>
-                      <Smartphone size={14} /> CONTINUE ON DEVICE
+                      <Smartphone size={14} /> Playing on this device
                     </span>
                   </div>
                   <div className="banner-headline">
@@ -2320,7 +2302,7 @@ export function PlayView({
                 <div key="bot-failed" className="state-banner banner-rose banner-enter" role="alert">
                   <div className="banner-eyebrow">
                     <span>
-                      <AlertTriangle size={14} /> BOT NEEDS A NUDGE
+                      <AlertTriangle size={14} /> Bot needs a nudge
                     </span>
                   </div>
                   <div className="banner-headline">Maia could not finish its move</div>
@@ -2340,11 +2322,11 @@ export function PlayView({
                 !controller.botMoveFailed &&
                 snapshot.phase === 'WAITING_OPPONENT_ONLINE' && (
                 <div key={bannerKey} className="state-banner banner-indigo banner-enter">
-                  <div className="banner-eyebrow">
-                    <span>OPPONENT THINKING</span>
-                  </div>
-                  <div className="banner-headline">
-                    Waiting for {snapshot.opponentName ?? 'opponent'}…
+                  <div className="banner-text">
+                    <div className="banner-headline">
+                      {snapshot.opponentName ?? 'Your opponent'} is thinking
+                    </div>
+                    <span className="banner-sub">Their move will be read out loud.</span>
                   </div>
                 </div>
               )}
@@ -2640,7 +2622,11 @@ export function PlayView({
           <div className={`board-stage ${isReviewing ? 'is-reviewing' : ''}`}>
             <div className={`clock-strip ${opponentTurnActive ? 'is-active' : ''}`}>
               <div className="player-meta">
-                <span className={`color-dot ${playerIsWhite ? 'dot-black' : 'dot-white'}`} />
+                <Avatar
+                  isWhite={!playerIsWhite}
+                  creature={opponentCreature}
+                  thinking={opponentTurnActive}
+                />
                 <div className="player-meta-copy">
                   <div className="player-name-line">
                     <strong>{snapshot.opponentName ?? 'Opponent'}</strong>
@@ -2664,7 +2650,6 @@ export function PlayView({
               </div>
               {opponentClockMs !== null && (
                 <div className={`clock-readout ${isGameActive && opponentClockMs < 60_000 ? 'low-time' : ''}`}>
-                  <Clock size={14} />
                   <span>{formatClockMs(opponentClockMs)}</span>
                 </div>
               )}
@@ -2688,10 +2673,11 @@ export function PlayView({
 
             <div className={`clock-strip ${playerTurnActive ? 'is-active' : ''}`}>
               <div className="player-meta">
-                <span className={`color-dot ${playerIsWhite ? 'dot-white' : 'dot-black'}`} />
+                <Avatar isWhite={playerIsWhite} />
                 <div className="player-meta-copy">
                   <div className="player-name-line">
-                    <strong>You ({playerIsWhite ? 'White' : 'Black'})</strong>
+                    <strong>You</strong>
+                    <span className="rating-tag">{playerIsWhite ? 'White' : 'Black'}</span>
                   </div>
                   <MaterialDifferenceStrip
                     pieces={playerDiffPieces}
@@ -2702,7 +2688,6 @@ export function PlayView({
               </div>
               {playerClockMs !== null && (
                 <div className={`clock-readout ${isGameActive && playerClockMs < 60_000 ? 'low-time' : ''}`}>
-                  <Clock size={14} />
                   <span>{formatClockMs(playerClockMs)}</span>
                 </div>
               )}
