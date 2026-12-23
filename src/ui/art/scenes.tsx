@@ -1,4 +1,4 @@
-import type { CSSProperties } from 'react';
+import { useId, type CSSProperties } from 'react';
 import { PieceShape } from './pieces.tsx';
 
 const RING = '#ff6b2c';
@@ -108,6 +108,10 @@ function Buoy({ x, y, s, delay }: { x: number; y: number; s: number; delay: numb
 
 /** What "all four corners in view" looks like: a board afloat, a lit buoy at each corner. */
 export function RaftScene({ className = '' }: { className?: string }) {
+  const uid = useId();
+  const skyId = `${uid}-sky`;
+  const seaId = `${uid}-sea`;
+
   return (
     <svg
       viewBox="0 32 400 300"
@@ -116,19 +120,19 @@ export function RaftScene({ className = '' }: { className?: string }) {
       aria-hidden="true"
     >
       <defs>
-        <linearGradient id="raft-sky" x1="0" y1="0" x2="0" y2="1">
+        <linearGradient id={skyId} x1="0" y1="0" x2="0" y2="1">
           <stop offset="0" stopColor="#0d5566" />
           <stop offset="1" stopColor="#1fa39f" />
         </linearGradient>
-        <linearGradient id="raft-sea" x1="0" y1="0" x2="0" y2="1">
+        <linearGradient id={seaId} x1="0" y1="0" x2="0" y2="1">
           <stop offset="0" stopColor="#13808a" />
           <stop offset="1" stopColor="#07394a" />
         </linearGradient>
       </defs>
-      <rect x="-200" width="800" height="90" fill="url(#raft-sky)" />
+      <rect x="-200" width="800" height="90" fill={`url(#${skyId})`} />
       <circle cx="318" cy="62" r="15" fill="#ffd98a" />
       <path d="M-200 78C-120 66 -70 74 -20 70S60 76 100 73S190 77 240 72S350 76 420 71S540 74 600 72V100H-200Z" fill="#0f6673" opacity=".55" />
-      <rect x="-200" y="80" width="800" height="260" fill="url(#raft-sea)" />
+      <rect x="-200" y="80" width="800" height="260" fill={`url(#${seaId})`} />
       <g stroke="#ffe2a6" strokeWidth="2.400" strokeLinecap="round" opacity=".55" className="glints">
         <path d="M302 88H336M308 95H328M296 102H318M326 104H346" />
         <path d="M-60 96H-20M20 104H52M60 92H84M372 118H398M430 100H470" stroke="#8fe6df" opacity=".5" />

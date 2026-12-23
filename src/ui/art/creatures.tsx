@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import { useId, type ReactNode } from 'react';
 
 /**
  * The bot's five characters. Each one is a sea creature and the chess piece it plays like, and
@@ -110,50 +110,52 @@ const Crab = (
 );
 
 /** Queen: she brings her own light, and she is not here to help. */
-const Angler = (
-  <>
-    <circle className="lure-glow" cx="19" cy="25" r="19" fill="url(#lure)" />
-    <path d="M56 33C52 12 32 8 22 20" {...line} stroke="#2f8f9b" strokeWidth="4" />
-    <circle cx="19" cy="25" r="7" fill="#fff3a8" />
-    <path className="fin" d="M97 66C104 54 113 50 118 51C113 60 113 74 118 86C110 86 102 82 96 74Z" fill="#1d6d7a" />
-    <path d="M62 101C66 109 74 112 82 111C80 105 79 101 79 96Z" fill="#1d6d7a" />
-    <path d="M22 70C24 44 44 31 66 32C88 33 101 50 101 69C101 90 84 104 61 104C41 104 26 97 20 84C17 78 18 72 22 70Z" fill="#2f8f9b" />
-    <path d="M66 32C88 33 101 50 101 69C101 90 84 104 61 104C82 92 88 58 66 32Z" fill="#1d6d7a" />
-    <path d="M17 70C30 77 47 75 57 63C62 80 48 95 30 91C21 88 15 79 17 70Z" fill="#051d26" />
-    <g fill="#f4fbf3">
-      <path d="M22 72L26 82L30 74.500ZM33 75L38 85L42 73.500ZM45 72L50 80L53 67Z" />
-      <path d="M24 87L28 79L32 91ZM36 92L41 83L45 90ZM48 87L51 79L55 80Z" />
-    </g>
-    <path d="M71 70C79 66 86 69 88 76C82 80 75 79 71 70Z" fill="#46b3bd" />
-    <Eye x={52} y={51} r={8.5} />
-    <path d="M42 43L58 41" {...line} stroke="#0c414c" strokeWidth="4.500" />
-    <g className="crown">
-      <path d="M60 32L56 11L66 20L74 6L80 21L91 15L86 36C78 31 68 30 60 32Z" fill="#ffd23f" />
-      <path d="M74 6L80 21L91 15L86 36C82 33.500 78 32.200 75 31.600Z" fill="#f0a81c" />
-    </g>
-  </>
-);
+function Angler({ lureId }: { lureId: string }) {
+  return (
+    <>
+      <circle className="lure-glow" cx="19" cy="25" r="19" fill={`url(#${lureId})`} />
+      <path d="M56 33C52 12 32 8 22 20" {...line} stroke="#2f8f9b" strokeWidth="4" />
+      <circle cx="19" cy="25" r="7" fill="#fff3a8" />
+      <path className="fin" d="M97 66C104 54 113 50 118 51C113 60 113 74 118 86C110 86 102 82 96 74Z" fill="#1d6d7a" />
+      <path d="M62 101C66 109 74 112 82 111C80 105 79 101 79 96Z" fill="#1d6d7a" />
+      <path d="M22 70C24 44 44 31 66 32C88 33 101 50 101 69C101 90 84 104 61 104C41 104 26 97 20 84C17 78 18 72 22 70Z" fill="#2f8f9b" />
+      <path d="M66 32C88 33 101 50 101 69C101 90 84 104 61 104C82 92 88 58 66 32Z" fill="#1d6d7a" />
+      <path d="M17 70C30 77 47 75 57 63C62 80 48 95 30 91C21 88 15 79 17 70Z" fill="#051d26" />
+      <g fill="#f4fbf3">
+        <path d="M22 72L26 82L30 74.500ZM33 75L38 85L42 73.500ZM45 72L50 80L53 67Z" />
+        <path d="M24 87L28 79L32 91ZM36 92L41 83L45 90ZM48 87L51 79L55 80Z" />
+      </g>
+      <path d="M71 70C79 66 86 69 88 76C82 80 75 79 71 70Z" fill="#46b3bd" />
+      <Eye x={52} y={51} r={8.5} />
+      <path d="M42 43L58 41" {...line} stroke="#0c414c" strokeWidth="4.500" />
+      <g className="crown">
+        <path d="M60 32L56 11L66 20L74 6L80 21L91 15L86 36C78 31 68 30 60 32Z" fill="#ffd23f" />
+        <path d="M74 6L80 21L91 15L86 36C82 33.500 78 32.200 75 31.600Z" fill="#f0a81c" />
+      </g>
+    </>
+  );
+}
 
-const DRAWINGS: Record<CreatureId, ReactNode> = {
+const STATIC_DRAWINGS: Record<Exclude<CreatureId, 'angler'>, ReactNode> = {
   jelly: Jelly,
   seahorse: Seahorse,
   squid: Squid,
   crab: Crab,
-  angler: Angler,
 };
 
 export function Creature({ id, className = '' }: { id: CreatureId; className?: string }) {
+  const lureId = `${useId()}-lure`;
   return (
     <svg viewBox="0 0 120 120" className={`creature creature-${id} ${className}`} aria-hidden="true">
       {id === 'angler' && (
         <defs>
-          <radialGradient id="lure">
+          <radialGradient id={lureId}>
             <stop offset="0" stopColor="#fff3a8" stopOpacity=".95" />
             <stop offset="1" stopColor="#fff3a8" stopOpacity="0" />
           </radialGradient>
         </defs>
       )}
-      {DRAWINGS[id]}
+      {id === 'angler' ? <Angler lureId={lureId} /> : STATIC_DRAWINGS[id]}
     </svg>
   );
 }

@@ -5,6 +5,8 @@
 
 .art-defs {
   position: absolute;
+  overflow: hidden;
+  pointer-events: none;
 }
 
 .ocean {

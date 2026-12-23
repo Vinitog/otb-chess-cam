@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Bot,
@@ -268,6 +268,7 @@ export function PlayView({
   onBackLayersChange,
 }: PlayViewProps) {
   const { snapshot } = controller;
+  const undoRingMaskId = `${useId()}-undo-ring`;
 
   // Pre-game setup state
   const [botColor, setBotColor] = usePersistentState('overboard_bot_color', 'white', isColorChoice);
@@ -2140,12 +2141,12 @@ export function PlayView({
                             strokeWidth="18"
                           />
                           <g
-                            mask="url(#undo-ring-left)"
+                            mask={`url(#${undoRingMaskId})`}
                             transform="translate(50 50)"
                           >
                             <LifeRingShape r={40} width={18} />
                           </g>
-                          <mask id="undo-ring-left" maskUnits="userSpaceOnUse" x="-50" y="-50" width="100" height="100">
+                          <mask id={undoRingMaskId} maskUnits="userSpaceOnUse" x="-50" y="-50" width="100" height="100">
                             <circle
                               r="40"
                               fill="none"

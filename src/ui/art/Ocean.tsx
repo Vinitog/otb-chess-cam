@@ -90,29 +90,76 @@ export interface OceanProps {
   still?: boolean;
 }
 
+interface OceanGlState {
+  program: WebGLProgram;
+  buffer: WebGLBuffer | null;
+  uRes: WebGLUniformLocation | null;
+  uTime: WebGLUniformLocation | null;
+  uDepth: WebGLUniformLocation | null;
+}
+
+function clampDepth(depth: number): number {
+  return Number.isFinite(depth) ? Math.min(1, Math.max(0, depth)) : 0;
+}
+
 function compile(gl: WebGLRenderingContext): WebGLProgram | null {
   const program = gl.createProgram();
   if (!program) return null;
+  const shaders: WebGLShader[] = [];
   for (const [type, src] of [
     [gl.VERTEX_SHADER, VERT],
     [gl.FRAGMENT_SHADER, FRAG],
   ] as const) {
     const shader = gl.createShader(type);
-    if (!shader) return null;
+    if (!shader) {
+      for (const s of shaders) gl.deleteShader(s);
+      gl.deleteProgram(program);
+      return null;
+    }
     gl.shaderSource(shader, src);
     gl.compileShader(shader);
     gl.attachShader(program, shader);
+    shaders.push(shader);
   }
   gl.linkProgram(program);
-  return gl.getProgramParameter(program, gl.LINK_STATUS) ? program : null;
+  const linked = Boolean(gl.getProgramParameter(program, gl.LINK_STATUS));
+  for (const s of shaders) {
+    gl.detachShader(program, s);
+    gl.deleteShader(s);
+  }
+  if (!linked) {
+    gl.deleteProgram(program);
+    return null;
+  }
+  return program;
+}
+
+function initGl(gl: WebGLRenderingContext): OceanGlState | null {
+  const program = compile(gl);
+  if (!program) return null;
+  const buffer = gl.createBuffer();
+  gl.useProgram(program);
+  gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+  const loc = gl.getAttribLocation(program, 'p');
+  gl.enableVertexAttribArray(loc);
+  gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+  return {
+    program,
+    buffer,
+    uRes: gl.getUniformLocation(program, 'res'),
+    uTime: gl.getUniformLocation(program, 't'),
+    uDepth: gl.getUniformLocation(program, 'depth'),
+  };
 }
 
 export function Ocean({ depth, still = false }: OceanProps) {
+  const clampedDepth = clampDepth(depth);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const targetRef = useRef(depth);
+  const targetRef = useRef(clampedDepth);
   const stillRef = useRef(still);
   const wakeRef = useRef<() => void>(() => {});
-  targetRef.current = depth;
+  targetRef.current = clampedDepth;
   stillRef.current = still;
 
   useEffect(() => {
@@ -125,35 +172,27 @@ export function Ocean({ depth, still = false }: OceanProps) {
       powerPreference: 'low-power',
     });
     if (!gl) return;
-    const program = compile(gl);
-    if (!program) return;
-
-    gl.useProgram(program);
-    gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
-    const loc = gl.getAttribLocation(program, 'p');
-    gl.enableVertexAttribArray(loc);
-    gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
-    const uRes = gl.getUniformLocation(program, 'res');
-    const uTime = gl.getUniformLocation(program, 't');
-    const uDepth = gl.getUniformLocation(program, 'depth');
+    let glState = initGl(gl);
+    if (!glState) return;
 
     const reduced = window.matchMedia('(prefers-reduced-motion: reduce)');
     let raf = 0;
     let last = 0;
     let time = 12;
     let shown = targetRef.current;
+    let contextLost = false;
 
     const draw = () => {
-      gl.uniform2f(uRes, canvas.width, canvas.height);
-      gl.uniform1f(uTime, time);
-      gl.uniform1f(uDepth, shown);
+      if (!glState || contextLost || gl.isContextLost()) return;
+      gl.uniform2f(glState.uRes, canvas.width, canvas.height);
+      gl.uniform1f(glState.uTime, time);
+      gl.uniform1f(glState.uDepth, shown);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
     };
 
     const frame = (now: number) => {
       raf = 0;
-      if (document.hidden) return;
+      if (document.hidden || contextLost || !glState || gl.isContextLost()) return;
       const dt = now - last;
       if (dt < FRAME_MS - 4) {
         raf = requestAnimationFrame(frame);
@@ -172,11 +211,14 @@ export function Ocean({ depth, still = false }: OceanProps) {
     };
 
     const wake = () => {
-      if (!raf && !document.hidden) raf = requestAnimationFrame(frame);
+      if (!raf && !document.hidden && !contextLost && glState && !gl.isContextLost()) {
+        raf = requestAnimationFrame(frame);
+      }
     };
     wakeRef.current = wake;
 
     const resize = () => {
+      if (contextLost || !glState || gl.isContextLost()) return;
       // Soft light needs few pixels; the browser's upscaling does the rest
       const scale = Math.min(1, 520 / Math.max(window.innerWidth, 1));
       canvas.width = Math.max(1, Math.round(window.innerWidth * scale));
@@ -186,8 +228,19 @@ export function Ocean({ depth, still = false }: OceanProps) {
     };
     const lost = (e: Event) => {
       e.preventDefault();
+      contextLost = true;
+      glState = null;
       delete canvas.dataset.ready;
       cancelAnimationFrame(raf);
+      raf = 0;
+    };
+    const restored = () => {
+      contextLost = false;
+      glState = initGl(gl);
+      if (glState) {
+        last = 0;
+        resize();
+      }
     };
 
     resize();
@@ -195,17 +248,25 @@ export function Ocean({ depth, still = false }: OceanProps) {
     document.addEventListener('visibilitychange', wake);
     reduced.addEventListener('change', wake);
     canvas.addEventListener('webglcontextlost', lost);
+    canvas.addEventListener('webglcontextrestored', restored);
     return () => {
       wakeRef.current = () => {};
       cancelAnimationFrame(raf);
+      raf = 0;
       window.removeEventListener('resize', resize);
       document.removeEventListener('visibilitychange', wake);
       reduced.removeEventListener('change', wake);
       canvas.removeEventListener('webglcontextlost', lost);
+      canvas.removeEventListener('webglcontextrestored', restored);
+      if (glState && !gl.isContextLost()) {
+        gl.deleteBuffer(glState.buffer);
+        gl.deleteProgram(glState.program);
+      }
+      glState = null;
     };
   }, []);
 
-  useEffect(() => wakeRef.current(), [depth, still]);
+  useEffect(() => wakeRef.current(), [clampedDepth, still]);
 
   return (
     <div className="ocean" aria-hidden="true">
