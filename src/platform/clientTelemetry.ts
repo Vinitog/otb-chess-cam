@@ -41,6 +41,9 @@ export interface ClientTelemetryOptions {
   getAuthHeaders?: () => Promise<Record<string, string>>;
 }
 
+/** Release baked in at build time; `unknown` if this module runs without the Vite config. */
+export const APP_RELEASE = typeof __APP_RELEASE__ === 'string' ? __APP_RELEASE__ : 'unknown';
+
 const DEFAULT_ENDPOINT = '/api/client-log';
 const DEFAULT_FLUSH_INTERVAL_MS = 15_000;
 const DEFAULT_MAX_QUEUE_SIZE = 50;
@@ -118,7 +121,7 @@ export class ClientTelemetry {
     this.flushIntervalMs = Math.max(1000, options.flushIntervalMs ?? DEFAULT_FLUSH_INTERVAL_MS);
     this.maxQueueSize = Math.max(5, options.maxQueueSize ?? DEFAULT_MAX_QUEUE_SIZE);
     this.maxBatchSize = Math.min(25, Math.max(1, options.maxBatchSize ?? DEFAULT_MAX_BATCH_SIZE));
-    this.appVersion = options.appVersion ?? '0.1.0';
+    this.appVersion = options.appVersion ?? APP_RELEASE;
     this.sessionId = generateSessionId();
     this.hasCustomFetch = Boolean(options.fetchImpl);
     this.fetchImpl =

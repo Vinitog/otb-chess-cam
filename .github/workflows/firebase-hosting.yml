@@ -51,6 +51,8 @@ jobs:
 
       - name: Build production PWA bundle
         env:
+          # On pull requests github.sha is a temporary merge commit, so use the branch head.
+          APP_COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           VITE_FIREBASE_API_KEY: ${{ vars.VITE_FIREBASE_API_KEY }}
           VITE_FIREBASE_AUTH_DOMAIN: ${{ vars.VITE_FIREBASE_AUTH_DOMAIN }}
           VITE_FIREBASE_PROJECT_ID: ${{ vars.VITE_FIREBASE_PROJECT_ID }}

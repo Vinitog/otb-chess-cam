@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
-import { ClientTelemetry, VisionLatencyTracker } from '../clientTelemetry.ts';
+import { formatRelease, readCommit } from '../../../scripts/app-release.ts';
+import { APP_RELEASE, ClientTelemetry, VisionLatencyTracker } from '../clientTelemetry.ts';
 
 describe('VisionLatencyTracker', () => {
   it('computes p50, p95, max, avg latencies and hydrogen escalation ratio', () => {
@@ -43,6 +44,40 @@ describe('VisionLatencyTracker', () => {
     expect(summary!.frameCount).toBe(750);
     expect(summary!.handFrames).toBe(650);
     expect(summary!.frameCount).toBeGreaterThanOrEqual(summary!.handFrames);
+  });
+});
+
+describe('app release', () => {
+  const sha = '69a6f8c1d2e3f405162738495a6b7c8d9e0f1a2b';
+
+  it('identifies the commit and stays within the 32 characters clientLog keeps', () => {
+    expect(formatRelease('0.1.0', { sha, dirty: false })).toBe('0.1.0+69a6f8c1d2e3');
+    const dirty = formatRelease('10.20.30', { sha, dirty: true });
+    expect(dirty).toBe('10.20.30+69a6f8c1d2e3-dirty');
+    expect(dirty.length).toBeLessThanOrEqual(32);
+  });
+
+  it('falls back to a local release when there is no usable commit', () => {
+    expect(formatRelease('0.1.0', null)).toBe('0.1.0+local');
+    expect(formatRelease('0.1.0', { sha: 'not-a-sha', dirty: false })).toBe('0.1.0+local');
+    expect(readCommit('/nonexistent-dir', {})).toBeNull();
+  });
+
+  it('prefers the commit supplied by CI', () => {
+    expect(readCommit('/nonexistent-dir', { APP_COMMIT_SHA: sha })).toEqual({ sha, dirty: false });
+  });
+
+  it('sends the build release with every batch by default', async () => {
+    const fetchMock = vi.fn(async () => new Response('{}', { status: 200 }));
+    const telemetry = new ClientTelemetry({
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      getAuthHeaders: async () => ({}),
+    });
+    telemetry.record('tts_test', { outcome: 'started' });
+    await telemetry.flush();
+    const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(APP_RELEASE).toMatch(/^\d+\.\d+\.\d+\+local$/);
+    expect(JSON.parse(String(init.body)).appVersion).toBe(APP_RELEASE);
   });
 });
 

@@ -110,7 +110,7 @@ test('createClientLogHandler enforces App Check, nests untrusted data (no log fi
       },
       body: {
         sessionId: 's1',
-        appVersion: '0.1.0',
+        appVersion: '0.1.0+69a6f8c1d2e3-dirty',
         displayMode: 'standalone',
         events: [
           {
@@ -146,6 +146,9 @@ test('createClientLogHandler enforces App Check, nests untrusted data (no log fi
   // Server-controlled top-level fields cannot be overwritten by client data
   assert.equal(logged[0].data.eventType, 'hydrogen_call');
   assert.equal(logged[0].data.sessionId, 's1');
+  // The release id reaches every log entry intact
+  assert.equal(logged[0].data.appVersion, '0.1.0+69a6f8c1d2e3-dirty');
+  assert.equal(logged[1].data.appVersion, '0.1.0+69a6f8c1d2e3-dirty');
   assert.equal(logged[0].data.severity, undefined);
   assert.equal(logged[0].data.data.triggerReason, 'your_turn_uncertain');
   assert.equal(logged[1].msg, 'client_tts_error');

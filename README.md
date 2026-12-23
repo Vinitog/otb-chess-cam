@@ -91,6 +91,9 @@ Open **Play on Lichess**:
    ```
    > **Note:** Running `npm install` (or `npm ci`) automatically executes the `postinstall` script (`npm run copy:litert`), populating `public/litert/2.6.0/` before `npm run build` copies it into `dist/`.
 
+### Matching Logs to a Release
+Each build bakes in a release id, `<version>+<commit>` (for example `0.1.0+69a6f8c1d2e3`), and sends it with every client log event. Filter Cloud Logging by `jsonPayload.appVersion="0.1.0+69a6f8c1d2e3"`. A `-dirty` suffix means the build had uncommitted changes, and `+local` means no commit was available.
+
 ### Auto-Deploy via GitHub Actions
 [`.github/workflows/firebase-hosting.yml`](.github/workflows/firebase-hosting.yml) runs `npm ci`, verifies `public/litert/2.6.0/`, runs `npm run typecheck`, `npm test`, and `npm run build` on every push to `main` and pull request. To enable automatic deployments (live channel on `main`, preview URLs on PRs):
 
