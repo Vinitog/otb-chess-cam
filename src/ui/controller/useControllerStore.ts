@@ -64,6 +64,7 @@ import {
   type VisionInvocationLogEntry,
   type WakeLockSentinelLike,
 } from './types.ts';
+import type { KnownDoubtBaseline } from './knownDoubts.ts';
 import {
   AI_INVOCATION_LOG_STORAGE_KEY,
   MAX_INVOCATION_LOG_ENTRIES,
@@ -294,6 +295,7 @@ export function useControllerStore() {
     verifiedSetupFingerprintRef.current = null;
     verifiedSetupFrameRef.current = null;
     if (!next) {
+      knownDoubtBaselineRef.current = null;
       proactivePreGameCheckPendingRef.current = false;
       setupMismatchFingerprintRef.current = null;
       setupRecheckChangedSinceMsRef.current = null;
@@ -349,6 +351,7 @@ export function useControllerStore() {
   const consecutiveUnchangedRef = useRef<number>(0);
   const consecutiveResyncMismatchRef = useRef<number>(0);
   const resyncVerifiedCurrentPosKeyRef = useRef<string | null>(null);
+  const knownDoubtBaselineRef = useRef<KnownDoubtBaseline | null>(null);
   const lastHandSeenAtMsRef = useRef<number>(0);
   const haloHoldStartedAtMsRef = useRef<number | null>(null);
   const prevHaloGrayRef = useRef<Int16Array | null>(null);
@@ -371,6 +374,7 @@ export function useControllerStore() {
         overrideFrame?: ImageData | null;
         fromAutoEscalation?: boolean;
         localSignals?: VlmLocalSignals;
+        obs?: BoardObservation | null;
       }
     ) => Promise<void>) | null
   >(null);
@@ -444,6 +448,10 @@ export function useControllerStore() {
         if (sig.haloDeferMs !== undefined) sigFields.haloDeferMs = sig.haloDeferMs;
         if (sig.wouldShadowVeto !== undefined) sigFields.wouldShadowVeto = sig.wouldShadowVeto;
         if (sig.sawHandSinceRef !== undefined) sigFields.sawHandSinceRef = sig.sawHandSinceRef;
+        if (sig.triggerRule !== undefined) sigFields.triggerRule = sig.triggerRule;
+        if (sig.triggerMove !== undefined) sigFields.triggerMove = sig.triggerMove;
+        if (sig.topNeuralSaw !== undefined) sigFields.topNeuralSaw = sig.topNeuralSaw;
+        if (sig.knownDoubtCount !== undefined) sigFields.knownDoubtCount = sig.knownDoubtCount;
       }
       clientTelemetry.record(
         'hydrogen_call',
@@ -455,7 +463,9 @@ export function useControllerStore() {
           model: entry.model ?? null,
           details: entry.details ?? null,
           engineId: engineIdRef.current,
-          phase: stateMachineRef.current?.getSnapshot().phase ?? 'IDLE',
+          phase: entry.phase ?? stateMachineRef.current?.getSnapshot().phase ?? 'IDLE',
+          requestPhase: entry.requestPhase ?? null,
+          disposition: entry.disposition ?? null,
           ...sigFields,
         },
         { severity: entry.outcome === 'error' ? 'warn' : 'info' }
@@ -534,6 +544,7 @@ export function useControllerStore() {
       consecutiveUnchangedRef,
       consecutiveResyncMismatchRef,
       resyncVerifiedCurrentPosKeyRef,
+      knownDoubtBaselineRef,
       lastHandSeenAtMsRef,
       haloHoldStartedAtMsRef,
       prevHaloGrayRef,

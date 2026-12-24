@@ -36,6 +36,8 @@ import {
 } from './persistence.ts';
 
 import type { ControllerCtx } from './context.ts';
+import { getKnownDoubts } from './knownDoubts.ts';
+import { startVisionCallLog, type VisionCallLog } from './visionCallLog.ts';
 
 /**
  * VLM disambiguation of an uncertain opponent / player move from a single frame, verified against the local diff before committing.
@@ -83,7 +85,6 @@ export async function runAiDisambiguateImpl(
     setAiVisionLastResult,
     setAiVisionCallCount,
     setShadowComparisonLog,
-    recordVisionInvocation,
   } = ctx;
   const { executeSyncActions, syncSnapshot, isLiveBoardStillMatchingAnalyzedFrame } = ctx.ports;
 
@@ -116,6 +117,7 @@ export async function runAiDisambiguateImpl(
   let followUpResyncReason = 'followup_resync_extra_diff';
   let followUpResyncTrigger: 'manual' | 'periodic' = 'periodic';
   let skipEscalationCooldownUpdate = false;
+  let callLog: VisionCallLog | null = null;
   try {
     const { dataUrl, hasBeforeAfterSplit } = encodeBoardComparisonForVlm(
       referenceFrameImageDataRef.current,
@@ -157,7 +159,13 @@ export async function runAiDisambiguateImpl(
         pendingOpponentUci: pendingMove?.uci ?? null,
         phase: snap.phase,
         sawHandSinceRef: sawHandSinceRefCaptureRef.current,
+        knownDoubts: getKnownDoubts(ctx),
       });
+    callLog = startVisionCallLog(ctx, {
+      mode: 'disambiguate',
+      triggerReason: disambiguateReason,
+      localSignals,
+    });
     const resp = await requestVisionProxy({
       mode: 'disambiguate',
       imageBase64: dataUrl,
@@ -179,16 +187,11 @@ export async function runAiDisambiguateImpl(
     setAiVisionError(null);
     setAiVisionCallCount((c) => c + 1);
     lastAiFingerprintRef.current = fp;
-    recordVisionInvocation({
-      timestamp: Date.now(),
-      source: 'cloud_vlm',
-      mode: 'disambiguate',
-      triggerReason: disambiguateReason,
+    callLog.answered({
       latencyMs: resp.latencyMs,
       outcome: resp.verdict === 'mismatch' ? 'mismatch' : 'ok',
       model: resp.model,
       details: `verdict=${resp.verdict ?? 'none'}${resp.detectedUci ? ` uci=${resp.detectedUci}` : ''}`,
-      localSignals,
     });
 
     const shadowEntry = buildShadowLogEntry(resp);
@@ -209,6 +212,7 @@ export async function runAiDisambiguateImpl(
       !streamRef.current ||
       cameraReqIdRef.current !== startCameraReqId
     ) {
+      callLog.disposition = 'discarded_camera_changed';
       skipEscalationCooldownUpdate = true;
       return;
     }
@@ -232,6 +236,7 @@ export async function runAiDisambiguateImpl(
       latestSnap.phase !== 'IDLE';
 
     if (!stateUnchanged && !opponentJustConfirmed) {
+      callLog.disposition = 'discarded_stale';
       skipEscalationCooldownUpdate = true;
       return;
     }
@@ -241,6 +246,11 @@ export async function runAiDisambiguateImpl(
     let matchedLegalMove: MoveDetail | null = null;
     let hint = resp.suggestedHint ? expandPieceCodesInText(resp.suggestedHint) : null;
     let abortedDueToBoardChange = false;
+    if (!resp.boardVisible) {
+      callLog.disposition = 'discarded_unreadable';
+    } else if (resp.confidence < 0.72) {
+      callLog.disposition = 'discarded_low_confidence';
+    }
 
     if (opponentJustConfirmed) {
       // User tapped "I Placed It" while this disambiguate call was in-flight.
@@ -277,6 +287,7 @@ export async function runAiDisambiguateImpl(
           if (replyCheck.supported && !hasExtraUnexplained) {
             if (!isLiveBoardStillMatchingAnalyzedFrame(fp)) {
               abortedDueToBoardChange = true;
+              callLog.disposition = 'discarded_board_changed';
               lastEscalatedFingerprintRef.current = null;
               lastEscalatedAtRef.current = Date.now() - 6000;
               uncertainSinceMsRef.current = null;
@@ -290,6 +301,7 @@ export async function runAiDisambiguateImpl(
               if (actions.length > 0) executeSyncActions(actions);
               syncSnapshot();
               if (result.ok) {
+                callLog.disposition = 'used_move';
                 syncKind = 'matched_legal_move';
                 matchedLegalMove = resolvedReply;
                 pendingVlmCommitRef.current = {
@@ -309,14 +321,17 @@ export async function runAiDisambiguateImpl(
               }
             }
           } else {
+            callLog.disposition = 'discarded_contradicted';
             skipEscalationCooldownUpdate = true;
             return;
           }
         } else {
+          callLog.disposition = 'discarded_contradicted';
           skipEscalationCooldownUpdate = true;
           return;
         }
       } else {
+        callLog.disposition = 'discarded_stale';
         skipEscalationCooldownUpdate = true;
         return;
       }
@@ -346,6 +361,7 @@ export async function runAiDisambiguateImpl(
           // Physical board changed while disambiguate was in-flight (e.g. user took back reply
           // after an earlier mismatch warning) — discard stale move so we never poison BEFORE!
           abortedDueToBoardChange = true;
+          callLog.disposition = 'discarded_board_changed';
           lastEscalatedFingerprintRef.current = null;
           lastEscalatedAtRef.current = Date.now() - 6000;
           uncertainSinceMsRef.current = null;
@@ -364,6 +380,7 @@ export async function runAiDisambiguateImpl(
           if (actions.length > 0) executeSyncActions(actions);
           syncSnapshot();
           if (result.ok) {
+            callLog.disposition = 'used_move';
             pendingVlmCommitRef.current = {
               uci: decision.replyMove.uci,
               fenAfter: decision.replyMove.fenAfter,
@@ -380,6 +397,7 @@ export async function runAiDisambiguateImpl(
         syncKind = 'matched_opponent_move';
         matchedLegalMove = oppMove;
         const actions = sm.confirmOpponentMoveManually(Date.now());
+        callLog.disposition = 'used_move';
         executeSyncActions(actions, frameImg);
         syncSnapshot();
         uncertainSinceMsRef.current = null;
@@ -408,6 +426,7 @@ export async function runAiDisambiguateImpl(
       } else if (decision.action === 'reject_mismatch') {
         // Local physical diff contradicts VLM's opponent confirmation (e.g. pawn placed on d6
         // instead of e6, or bishop missing from e7): keep reference frame untouched and warn!
+        callLog.disposition = 'discarded_contradicted';
         syncKind = 'mismatch';
         matchedLegalMove = null;
         hint = decision.mismatchHint;
@@ -438,6 +457,7 @@ export async function runAiDisambiguateImpl(
         }
       } else {
         // Untouched board with glare/noise where VLM falsely claimed opponent moved
+        callLog.disposition = 'discarded_contradicted';
         syncKind = 'matched_current';
         matchedLegalMove = null;
         hint = null;
@@ -467,6 +487,7 @@ export async function runAiDisambiguateImpl(
         if (resp.confidence >= 0.78 && diffCheck.supported) {
           if (!isLiveBoardStillMatchingAnalyzedFrame(fp)) {
             abortedDueToBoardChange = true;
+            callLog.disposition = 'discarded_board_changed';
             lastEscalatedFingerprintRef.current = null;
             lastEscalatedAtRef.current = Date.now() - 6000;
             uncertainSinceMsRef.current = null;
@@ -481,6 +502,7 @@ export async function runAiDisambiguateImpl(
             if (actions.length > 0) executeSyncActions(actions);
             syncSnapshot();
             if (result.ok) {
+              callLog.disposition = 'used_move';
               pendingVlmCommitRef.current = {
                 uci: resolved.uci,
                 fenAfter: resolved.fenAfter,
@@ -495,6 +517,9 @@ export async function runAiDisambiguateImpl(
           }
         } else {
           // Reject unverified hallucination (e.g. single-square flicker where destination had 0 diff or empty neural)
+          callLog.disposition = diffCheck.supported
+            ? 'discarded_low_confidence'
+            : 'discarded_contradicted';
           syncKind = 'matched_current';
           matchedLegalMove = null;
           hint = null;
@@ -508,6 +533,7 @@ export async function runAiDisambiguateImpl(
         }
       }
     } else if (verdict === 'hand_present' || resp.handPresent) {
+      callLog.disposition = 'discarded_hand';
       consecutiveUnchangedRef.current = 0;
       // Hand was caught mid-move — allow a prompt retry (~2s) once the hand clears
       // instead of sitting on the full cooldown.
@@ -525,6 +551,7 @@ export async function runAiDisambiguateImpl(
       !latestSnap.pendingOpponent &&
       latestSnap.phase === 'YOUR_TURN'
     ) {
+      callLog.disposition = 'used_position';
       syncKind = 'matched_current';
       consecutiveUnchangedRef.current += 1;
       if (trigger === 'manual') {
@@ -569,6 +596,7 @@ export async function runAiDisambiguateImpl(
       lastAiSpokenMismatchFpRef.current = null;
     } else if (verdict === 'mismatch') {
       consecutiveUnchangedRef.current = 0;
+      callLog.disposition = 'used_mismatch';
       syncKind = 'mismatch';
       sm.deferOpponentRepeat(Date.now());
       const speakDecision = shouldSpeakDisambiguateMismatch({
@@ -596,6 +624,7 @@ export async function runAiDisambiguateImpl(
         });
       }
     } else if (verdict === 'unchanged' && latestSnap.pendingOpponent) {
+      callLog.disposition = 'used_position';
       consecutiveUnchangedRef.current += 1;
       sm.deferOpponentRepeat(Date.now());
       if (trigger === 'manual') {
@@ -657,6 +686,10 @@ export async function runAiDisambiguateImpl(
       skipEscalationCooldownUpdate = true;
     }
 
+    if (shouldTriggerFollowUpResync && callLog.disposition !== 'used_move') {
+      callLog.disposition = 'followup';
+    }
+
     setAiVisionLastResult({
       mode: 'disambiguate',
       trigger,
@@ -685,6 +718,7 @@ export async function runAiDisambiguateImpl(
   } catch (err) {
     // Fallback: if AI escalation fails while in MISMATCH_RECOVERY, unblock local mismatch cue & banner,
     // and apply cooldown without locking out future retries via same_frame.
+    callLog?.failed(err);
     aiEscalationFailedRef.current = true;
     lastEscalatedAtRef.current = Date.now();
     lastEscalatedFingerprintRef.current = null;
@@ -699,6 +733,7 @@ export async function runAiDisambiguateImpl(
     }
     aiVisionBusyRef.current = false;
     setAiVisionBusy(null);
+    callLog?.flush();
   }
 
   if (shouldTriggerFollowUpResync && runAiVisionTaskRef.current) {

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('react', () => ({
   useRef: <T,>(init: T) => ({ current: init }),
@@ -16,7 +16,7 @@ import type {
   GameSyncSnapshot,
   VisionFrameContext,
 } from '../../../types/index.ts';
-import { STARTING_FEN, squareToIndex } from '../../../core/legalMoveTracker.ts';
+import { resolveUciMove, STARTING_FEN, squareToIndex } from '../../../core/legalMoveTracker.ts';
 import { fenToSyntheticProbs } from '../../../cv/simulatedEngine.ts';
 import { MAX_HALO_STATIC_DEFER_MS } from '../../../cv/index.ts';
 import { clientTelemetry, VisionLatencyTracker } from '../../../platform/clientTelemetry.ts';
@@ -24,6 +24,7 @@ import { useControllerStore } from '../useControllerStore.ts';
 import { createControllerCtx } from '../context.ts';
 import { applySyncActions } from '../syncActions.ts';
 import { handleFrameObservation } from '../frameLoop.ts';
+import { getKnownDoubts, rememberConfirmedDoubts, snapshotDoubts } from '../knownDoubts.ts';
 
 function fakeImage(fill = 128, w = 16, h = 16): ImageData {
   const data = new Uint8ClampedArray(w * h * 4).fill(fill);
@@ -108,7 +109,7 @@ function setupHarness(initialSnap: GameSyncSnapshot) {
     imageData: fakeImage(),
     reqEngine: engine,
     reqGameId: initialSnap.gameId,
-    reqPosKey: `${initialSnap.gameId ?? ''}|${initialSnap.currentFen}|${currentSnap.phase}|${currentSnap.pendingOpponent?.move.uci ?? ''}`,
+    reqPosKey: `${currentSnap.gameId ?? ''}|${currentSnap.currentFen}|${currentSnap.phase}|${currentSnap.pendingOpponent?.move.uci ?? ''}`,
     frameStartMs: 0,
   });
 
@@ -389,5 +390,170 @@ describe('handleFrameObservation & syncActions GAME_OVER telemetry', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe('known piece-model doubts', () => {
+  const E4 = resolveUciMove(STARTING_FEN, 'e2e4')!;
+  const FEN_E4_E5 = resolveUciMove(E4.fenAfter, 'e7e5')!.fenAfter;
+  const flatDiffs = new Array<number>(64).fill(0.01);
+
+  /** The Dec 24 board: b1 always read as empty and c3 as a white knight. */
+  const withPhantomNc3 = (fen: string): number[][] => {
+    const probs = fenToSyntheticProbs(fen, 0.02).map((r) => [...r]);
+    const b1 = squareToIndex('b1');
+    const c3 = squareToIndex('c3');
+    probs[b1] = probs[b1].map((_, c) => (c === 0 ? 0.93 : c === 2 ? 0.07 : 0));
+    probs[c3] = probs[c3].map((_, c) => (c === 2 ? 0.89 : c === 0 ? 0.11 : 0));
+    return probs;
+  };
+
+  function setup() {
+    vi.setSystemTime(new Date('2026-12-24T12:00:00Z'));
+    const h = setupHarness(makeSnapshot());
+    h.ctx.aiVisionSettingsRef.current = {
+      ...h.ctx.aiVisionSettingsRef.current,
+      autoEscalateOnUncertain: true,
+    };
+    h.ctx.referenceFrameImageDataRef.current = fakeImage(100);
+    h.ctx.referenceFrameFenRef.current = STARTING_FEN;
+    h.ctx.sawHandSinceRefCaptureRef.current = false;
+    const cloudSpy = vi.fn(async () => {});
+    h.ctx.runAiVisionTaskRef.current = cloudSpy as never;
+    return {
+      ...h,
+      cloudSpy,
+      confirm: (fen: string, probs: number[][]) =>
+        rememberConfirmedDoubts(
+          h.ctx,
+          snapshotDoubts(h.ctx, makeObs({ timestamp: Date.now(), probs })),
+          fen
+        ),
+      moveOnTo: (fen: string) => {
+        h.setCurrentSnap(makeSnapshot({ currentFen: fen }));
+        h.ctx.referenceFrameFenRef.current = fen;
+      },
+      /** Show the same flat, hand-free frame for longer than FLAT_DIFF_RESYNC_MIN_MS. */
+      hold: (probs: number[][], diffScores = flatDiffs) => {
+        for (let i = 0; i < 6; i++) {
+          handleFrameObservation(
+            h.ctx,
+            h.makeScope(false),
+            makeObs({ timestamp: Date.now(), diffScores, probs })
+          );
+          vi.advanceTimersByTime(1000);
+        }
+      },
+    };
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it('calls the cloud about a phantom move on an unconfirmed board, and logs which rule asked', () => {
+    const h = setup();
+    h.hold(withPhantomNc3(STARTING_FEN));
+    expect(h.cloudSpy).toHaveBeenCalledTimes(1);
+    expect(h.cloudSpy).toHaveBeenCalledWith(
+      'resync',
+      'periodic',
+      expect.objectContaining({
+        localSignals: expect.objectContaining({
+          triggerRule: 'legal_move',
+          triggerMove: 'b1c3',
+          topNeuralSaw: 'b1:Empty:0.93,c3:wN:0.89',
+        }),
+      })
+    );
+  });
+
+  it('stays quiet once the board was confirmed with the same doubts, including after later moves', () => {
+    const h = setup();
+    h.confirm(STARTING_FEN, withPhantomNc3(STARTING_FEN));
+    h.hold(withPhantomNc3(STARTING_FEN));
+    h.moveOnTo(FEN_E4_E5);
+    h.hold(withPhantomNc3(FEN_E4_E5));
+    expect(h.cloudSpy).not.toHaveBeenCalled();
+
+    // Control: the same frames do call the cloud without the confirmed baseline.
+    h.ctx.knownDoubtBaselineRef.current = null;
+    h.hold(withPhantomNc3(FEN_E4_E5));
+    expect(h.cloudSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('still calls about a new move that the pixel check missed', () => {
+    const h = setup();
+    h.confirm(STARTING_FEN, withPhantomNc3(STARTING_FEN));
+    h.moveOnTo(FEN_E4_E5);
+    h.hold(withPhantomNc3(resolveUciMove(FEN_E4_E5, 'g1f3')!.fenAfter));
+    expect(h.cloudSpy).toHaveBeenCalledTimes(1);
+    expect(h.cloudSpy).toHaveBeenCalledWith(
+      'resync',
+      'periodic',
+      expect.objectContaining({
+        localSignals: expect.objectContaining({ triggerMove: 'g1f3', knownDoubtCount: 2 }),
+      })
+    );
+  });
+
+  it('still calls about known doubts once a hand has been over the board', () => {
+    const h = setup();
+    h.confirm(STARTING_FEN, withPhantomNc3(STARTING_FEN));
+    h.hold(withPhantomNc3(STARTING_FEN));
+    expect(h.cloudSpy).not.toHaveBeenCalled();
+    handleFrameObservation(
+      h.ctx,
+      h.makeScope(false),
+      makeObs({ timestamp: Date.now(), isHandPresent: true, diffScores: null })
+    );
+    vi.advanceTimersByTime(200);
+    h.hold(withPhantomNc3(STARTING_FEN));
+    expect(h.cloudSpy).toHaveBeenCalledWith(
+      'resync',
+      'periodic',
+      expect.objectContaining({
+        localSignals: expect.objectContaining({ triggerRule: 'hand_seen' }),
+      })
+    );
+  });
+
+  it('forgets doubts when the corners, orientation or calibration change', () => {
+    const h = setup();
+    const confirm = () => h.confirm(STARTING_FEN, withPhantomNc3(STARTING_FEN));
+    confirm();
+    expect(getKnownDoubts(h.ctx)?.size).toBe(2);
+
+    const corners = h.ctx.cornersRef.current;
+    h.ctx.cornersRef.current = corners.map(([x, y]) => [x + 0.02, y]) as typeof corners;
+    expect(getKnownDoubts(h.ctx)).toBeNull();
+    h.ctx.cornersRef.current = corners;
+
+    const orientation = h.ctx.orientationRef.current;
+    h.ctx.orientationRef.current = orientation === 'white' ? 'black' : 'white';
+    expect(getKnownDoubts(h.ctx)).toBeNull();
+    h.ctx.orientationRef.current = orientation;
+    expect(getKnownDoubts(h.ctx)?.size).toBe(2);
+
+    h.ctx.setIsBoardCalibrated(false);
+    expect(h.ctx.knownDoubtBaselineRef.current).toBeNull();
+  });
+
+  it('never learns doubts from a stale, hand-covered or since-moved view', () => {
+    const h = setup();
+    const probs = withPhantomNc3(STARTING_FEN);
+    const now = Date.now();
+    expect(snapshotDoubts(h.ctx, makeObs({ timestamp: now - 3000, probs }))).toBeNull();
+    expect(snapshotDoubts(h.ctx, makeObs({ timestamp: now, probs, isHandPresent: true }))).toBeNull();
+
+    const snapshot = snapshotDoubts(h.ctx, makeObs({ timestamp: now, probs }));
+    const corners = h.ctx.cornersRef.current;
+    h.ctx.cornersRef.current = corners.map(([x, y]) => [x + 0.02, y]) as typeof corners;
+    rememberConfirmedDoubts(h.ctx, snapshot, STARTING_FEN);
+    expect(h.ctx.knownDoubtBaselineRef.current).toBeNull();
   });
 });

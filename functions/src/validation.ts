@@ -6,6 +6,17 @@ export type BoardCorners = [NormalizedPoint, NormalizedPoint, NormalizedPoint, N
 export const DEFAULT_OPENROUTER_MODEL = 'google/gemini-4-neon';
 export const DEFAULT_SHADOW_MODEL = 'google/gemini-helium';
 
+/**
+ * Main model per mode when `OPENROUTER_MODEL` is not set (ADR-002 §7.3). Helium reads full boards
+ * faster and at least as accurately; Neon stays where Helium missed a hard move / corner set.
+ */
+export const DEFAULT_MODEL_BY_MODE: Readonly<Record<VisionProxyMode, string>> = {
+  calibrate: DEFAULT_OPENROUTER_MODEL,
+  disambiguate: DEFAULT_OPENROUTER_MODEL,
+  resync: 'google/gemini-helium',
+  calibrate_and_sync: 'google/gemini-helium',
+};
+
 export const ALLOWED_OPENROUTER_MODELS = new Set<string>([
   'google/gemini-helium',
   'google/gemini-4-hydrogen',
@@ -36,6 +47,10 @@ export interface ValidatedLocalSignals {
   neuralDisagreeCount?: number;
   maxNeuralDisagree?: number;
   topNeuralDisagree?: string;
+  topNeuralSaw?: string;
+  knownDoubtCount?: number;
+  triggerRule?: string;
+  triggerMove?: string;
   rimMaxFrac?: number;
   rimQuarterFrac?: number;
   rimTopFrac?: number;
@@ -601,6 +616,8 @@ function parseHintCorners(raw: unknown): BoardCorners | undefined {
 export interface ValidateVisionRequestOptions {
   allowModelOverride?: boolean;
   defaultShadowModel?: string;
+  /** Per-mode main model; takes precedence over `defaultModel`. */
+  defaultModelByMode?: Readonly<Record<VisionProxyMode, string>>;
 }
 
 export function validateVisionRequest(
@@ -632,8 +649,10 @@ export function validateVisionRequest(
   }
 
   const allowModelOverride = Boolean(options?.allowModelOverride);
-  const fallbackModel = ALLOWED_OPENROUTER_MODELS.has(defaultModel)
-    ? defaultModel
+  const configuredModel =
+    options?.defaultModelByMode?.[modeRaw as VisionProxyMode] ?? defaultModel;
+  const fallbackModel = ALLOWED_OPENROUTER_MODELS.has(configuredModel)
+    ? configuredModel
     : DEFAULT_OPENROUTER_MODEL;
 
   let model = fallbackModel;
@@ -847,6 +866,10 @@ export function sanitizeLocalSignals(raw: unknown): ValidatedLocalSignals | unde
   assign('neuralDisagreeCount', int('neuralDisagreeCount', 0, 64));
   assign('maxNeuralDisagree', num('maxNeuralDisagree', 0, 1, 3));
   assign('topNeuralDisagree', str('topNeuralDisagree', 64));
+  assign('topNeuralSaw', str('topNeuralSaw', 64));
+  assign('knownDoubtCount', int('knownDoubtCount', 0, 64));
+  assign('triggerRule', str('triggerRule', 32));
+  assign('triggerMove', str('triggerMove', 8));
   assign('rimMaxFrac', num('rimMaxFrac', 0, 1, 3));
   assign('rimQuarterFrac', num('rimQuarterFrac', 0, 1, 3));
   assign('rimTopFrac', num('rimTopFrac', 0, 1, 3));

@@ -6,6 +6,7 @@ import {
   type BoardOrientation,
   type MoveDetail,
   type NormalizedPoint,
+  type PieceClassId,
 } from '../types/index.ts';
 import {
   fenToBoardClasses,
@@ -299,6 +300,14 @@ export interface VlmLocalSignals {
   neuralDisagreeCount?: number;
   maxNeuralDisagree?: number;
   topNeuralDisagree?: string;
+  /** What the piece model saw on its most doubtful squares, e.g. `b1:Empty:0.93,c3:wN:0.89`. */
+  topNeuralSaw?: string;
+  /** Doubts in this frame that were already present when the position was last confirmed. */
+  knownDoubtCount?: number;
+  /** Which mid-game rule asked for this call, e.g. `pixel_change`, `hand_seen`, `legal_move`. */
+  triggerRule?: string;
+  /** The move that rule thought it saw (UCI), when it names one. */
+  triggerMove?: string;
   rimMaxFrac?: number;
   rimQuarterFrac?: number;
   rimTopFrac?: number;
@@ -2208,27 +2217,97 @@ export function shouldDeferEscalationForHalo(
   return { defer: false, reason: 'halo_defer_cap_reached' };
 }
 
+/** Squares scoring at least this much doubt (`1 - P(expected)`) are remembered on confirmation. */
+const KNOWN_DOUBT_MIN_SCORE = 0.25;
+
+interface NeuralDoubt {
+  squareIdx: number;
+  score: number;
+  /** Most likely class other than the expected one. */
+  seenClass: PieceClassId;
+  seenProb: number;
+  /** Stable identity: `square:expected:seen`. Holds across moves until that square's piece changes. */
+  key: string;
+}
+
+/** Per-square piece-model doubts against `referenceFen`, or null when probabilities are unusable. */
+function computeNeuralDoubts(
+  probs: BoardObservation['probs'],
+  referenceFen: string | null | undefined
+): NeuralDoubt[] | null {
+  const probScores = computeProbDisagreementScores(probs, referenceFen);
+  if (!probScores || !probs || !referenceFen) return null;
+  const expectedClasses = fenToBoardClasses(referenceFen);
+  return probScores.map((score, squareIdx) => {
+    const expected = expectedClasses[squareIdx];
+    const row = probs[squareIdx];
+    let seen = -1;
+    for (let c = 0; c < PIECE_CLASSES.length; c++) {
+      if (c !== expected && (seen < 0 || (row?.[c] ?? 0) > (row?.[seen] ?? 0))) seen = c;
+    }
+    const seenClass = seen as PieceClassId;
+    return {
+      squareIdx,
+      score,
+      seenClass,
+      seenProb: row?.[seen] ?? 0,
+      key: `${indexToSquare(squareIdx)}:${PIECE_CLASSES[expected]}:${PIECE_CLASSES[seenClass]}`,
+    };
+  });
+}
+
+/**
+ * Doubts the piece model holds about a board that has just been CONFIRMED to match `confirmedFen`.
+ * They are misreads by definition, so later frames showing the same ones are not evidence of a move.
+ * Never call this for an unconfirmed position: it would hide a real missed move.
+ */
+export function collectKnownNeuralDoubts(
+  probs: BoardObservation['probs'],
+  confirmedFen: string | null | undefined
+): string[] {
+  const doubts = computeNeuralDoubts(probs, confirmedFen);
+  return doubts ? doubts.filter((d) => d.score >= KNOWN_DOUBT_MIN_SCORE).map((d) => d.key) : [];
+}
+
+export type NeuralDesyncRule = 'multi_square' | 'opponent_move' | 'legal_move';
+
+export interface NeuralDesyncResult {
+  fired: boolean;
+  rule: NeuralDesyncRule | null;
+  /** UCI of the move the rule matched (null for `multi_square`). */
+  move: string | null;
+}
+
+const NO_NEURAL_DESYNC: NeuralDesyncResult = { fired: false, rule: null, move: null };
+
 /**
  * High-bar neural escape hatch for ADR-002 Pillar B:
  * When `BEFORE == currentFen` and `diffScores` is flat with no hand seen since baseline capture,
  * only permit blind `resync` if neural probabilities show either a severe multi-square desync
  * (>= 3 squares with `1 - P(expected) >= 0.65`) or high-confidence alignment with the expected
  * opponent move / a legal move on both `from` and `to`.
+ *
+ * `knownDoubts` (see `collectKnownNeuralDoubts`) are misreads already present when the position was
+ * last confirmed. They do not count towards a desync, and a move needs at least one doubt that is
+ * not among them, so a constant misread of b1 + c3 cannot keep reporting a phantom Nb1-c3.
  */
-export function hasHighConfidenceNeuralMoveOrDesync(
+export function evaluateNeuralMoveOrDesync(
   probs: BoardObservation['probs'],
   referenceFen: string | null | undefined,
-  pendingOpponentMove?: { from: string; to: string; fenAfter: string } | null
-): boolean {
-  if (!probs || probs.length !== 64 || !referenceFen) return false;
-  const probScores = computeProbDisagreementScores(probs, referenceFen);
-  if (!probScores) return false;
+  pendingOpponentMove?: { uci?: string; from: string; to: string; fenAfter: string } | null,
+  knownDoubts?: ReadonlySet<string> | null
+): NeuralDesyncResult {
+  if (!probs || probs.length !== 64 || !referenceFen) return NO_NEURAL_DESYNC;
+  const doubts = computeNeuralDoubts(probs, referenceFen);
+  if (!doubts) return NO_NEURAL_DESYNC;
+
+  const isKnown = (sqIdx: number): boolean => knownDoubts?.has(doubts[sqIdx].key) ?? false;
 
   let strongCount = 0;
   for (let i = 0; i < 64; i++) {
-    if (probScores[i] >= 0.65) strongCount++;
+    if (doubts[i].score >= 0.65 && !isKnown(i)) strongCount++;
   }
-  if (strongCount >= 3) return true;
+  if (strongCount >= 3) return { fired: true, rule: 'multi_square', move: null };
 
   const isTopClassWithConfidence = (sqIdx: number, targetClass: number, minProb: number): boolean => {
     const row = probs[sqIdx];
@@ -2247,12 +2326,17 @@ export function hasHighConfidenceNeuralMoveOrDesync(
       const fromIdx = squareToIndex(pendingOpponentMove.from);
       const toIdx = squareToIndex(pendingOpponentMove.to);
       if (
+        !(isKnown(fromIdx) && isKnown(toIdx)) &&
         isTopClassWithConfidence(fromIdx, afterClasses[fromIdx], 0.55) &&
         isTopClassWithConfidence(toIdx, afterClasses[toIdx], 0.55)
       ) {
-        return true;
+        return {
+          fired: true,
+          rule: 'opponent_move',
+          move: pendingOpponentMove.uci ?? `${pendingOpponentMove.from}${pendingOpponentMove.to}`,
+        };
       }
-      return false;
+      return NO_NEURAL_DESYNC;
     }
 
     const beforeClasses = fenToBoardClasses(referenceFen);
@@ -2260,7 +2344,8 @@ export function hasHighConfidenceNeuralMoveOrDesync(
     for (const move of legalMoves) {
       const fromIdx = squareToIndex(move.from);
       const toIdx = squareToIndex(move.to);
-      if (probScores[fromIdx] < 0.5 || probScores[toIdx] < 0.5) continue;
+      if (doubts[fromIdx].score < 0.5 || doubts[toIdx].score < 0.5) continue;
+      if (isKnown(fromIdx) && isKnown(toIdx)) continue;
       const afterClasses = fenToBoardClasses(move.fenAfter);
       if (
         beforeClasses[fromIdx] !== afterClasses[fromIdx] &&
@@ -2268,14 +2353,24 @@ export function hasHighConfidenceNeuralMoveOrDesync(
         isTopClassWithConfidence(fromIdx, afterClasses[fromIdx], 0.65) &&
         isTopClassWithConfidence(toIdx, afterClasses[toIdx], 0.65)
       ) {
-        return true;
+        return { fired: true, rule: 'legal_move', move: move.uci };
       }
     }
   } catch {
-    return false;
+    return NO_NEURAL_DESYNC;
   }
 
-  return false;
+  return NO_NEURAL_DESYNC;
+}
+
+/** Boolean form of `evaluateNeuralMoveOrDesync`. */
+export function hasHighConfidenceNeuralMoveOrDesync(
+  probs: BoardObservation['probs'],
+  referenceFen: string | null | undefined,
+  pendingOpponentMove?: { uci?: string; from: string; to: string; fenAfter: string } | null,
+  knownDoubts?: ReadonlySet<string> | null
+): boolean {
+  return evaluateNeuralMoveOrDesync(probs, referenceFen, pendingOpponentMove, knownDoubts).fired;
 }
 
 export interface LocalizedShadowVetoResult {
@@ -2396,6 +2491,9 @@ export function buildVlmLocalSignals(input: {
   msSinceLastHand?: number | null;
   haloDeferMs?: number | null;
   sawHandSinceRef?: boolean;
+  knownDoubts?: ReadonlySet<string> | null;
+  triggerRule?: string | null;
+  triggerMove?: string | null;
 }): VlmLocalSignals {
   const out: VlmLocalSignals = {};
   const round3 = (v: number) => Math.round(v * 1000) / 1000;
@@ -2434,26 +2532,24 @@ export function buildVlmLocalSignals(input: {
       }
     }
 
-    const probScores = computeProbDisagreementScores(obs.probs, input.referenceFen);
-    if (probScores) {
-      let maxN = 0;
-      let nCount = 0;
-      const topN: Array<{ sq: string; v: number }> = [];
-      for (let i = 0; i < 64; i++) {
-        const v = probScores[i] ?? 0;
-        if (v > maxN) maxN = v;
-        if (v >= 0.35) nCount++;
-        if (v >= 0.25) topN.push({ sq: indexToSquare(i), v });
-      }
-      topN.sort((a, b) => b.v - a.v);
-      out.neuralDisagreeCount = nCount;
-      out.maxNeuralDisagree = round3(clamp01(maxN));
+    const doubts = computeNeuralDoubts(obs.probs, input.referenceFen);
+    if (doubts) {
+      const topN = doubts.filter((d) => d.score >= 0.25).sort((x, y) => y.score - x.score);
+      out.neuralDisagreeCount = doubts.filter((d) => d.score >= 0.35).length;
+      out.maxNeuralDisagree = round3(clamp01(Math.max(...doubts.map((d) => d.score))));
       if (topN.length > 0) {
-        out.topNeuralDisagree = topN
-          .slice(0, 4)
-          .map((x) => `${x.sq}:${x.v.toFixed(2)}`)
+        const top4 = topN.slice(0, 4);
+        out.topNeuralDisagree = top4
+          .map((d) => `${indexToSquare(d.squareIdx)}:${d.score.toFixed(2)}`)
           .join(',')
           .slice(0, 64);
+        out.topNeuralSaw = top4
+          .map((d) => `${indexToSquare(d.squareIdx)}:${PIECE_CLASSES[d.seenClass]}:${d.seenProb.toFixed(2)}`)
+          .join(',')
+          .slice(0, 64);
+      }
+      if (input.knownDoubts) {
+        out.knownDoubtCount = topN.filter((d) => input.knownDoubts!.has(d.key)).length;
       }
     }
 
@@ -2487,6 +2583,8 @@ export function buildVlmLocalSignals(input: {
   if (typeof input.sawHandSinceRef === 'boolean') {
     out.sawHandSinceRef = input.sawHandSinceRef;
   }
+  if (input.triggerRule) out.triggerRule = input.triggerRule;
+  if (input.triggerMove) out.triggerMove = input.triggerMove;
 
   return out;
 }

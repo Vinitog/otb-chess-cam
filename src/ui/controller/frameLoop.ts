@@ -11,7 +11,7 @@ import {
   computeObservationSquareChangeScores,
   detectCameraShiftFromObservation,
   FLAT_DIFF_RESYNC_MIN_MS,
-  hasHighConfidenceNeuralMoveOrDesync,
+  evaluateNeuralMoveOrDesync,
   hasMeaningfulBoardChange,
   hasNeuralBoardDisagreement,
   hasObservationBoardChange,
@@ -28,6 +28,7 @@ import {
 } from './types.ts';
 
 import type { ControllerCtx } from './context.ts';
+import { getKnownDoubts } from './knownDoubts.ts';
 import type { VisionFrameContext } from '../../types/index.ts';
 import type { GameSyncStateMachine } from '../../core/gameSyncStateMachine.ts';
 
@@ -466,14 +467,17 @@ export function handleFrameObservation(ctx: ControllerCtx, scope: { cancelled: b
     escalationMode === 'resync' &&
     !hasDiffChange &&
     nextSnap.phase !== 'MISMATCH_RECOVERY';
-  const hasHighBarNeuralDesync =
+  // Misreads already present when this view was last confirmed are not evidence of a move.
+  const neuralDesync =
     isUntouchedFlatDiffResync && !sawHandSinceRefCaptureRef.current
-      ? hasHighConfidenceNeuralMoveOrDesync(
+      ? evaluateNeuralMoveOrDesync(
           obs.probs,
           nextSnap.currentFen,
-          nextSnap.pendingOpponent?.move ?? null
+          nextSnap.pendingOpponent?.move ?? null,
+          getKnownDoubts(ctx)
         )
-      : false;
+      : null;
+  const hasHighBarNeuralDesync = neuralDesync?.fired ?? false;
   const hasBoardChange = hasDiffChange
     ? true
     : isUntouchedFlatDiffResync
@@ -498,6 +502,16 @@ export function handleFrameObservation(ctx: ControllerCtx, scope: { cancelled: b
         !nextSnap.candidateMove));
 
   if (localUncertain) {
+    // Logged with the call. Taken before the halo check below, which may set the hand flag itself.
+    const triggerRule =
+      nextSnap.phase === 'MISMATCH_RECOVERY'
+        ? 'mismatch_recovery'
+        : !beforeMatchesCurrent
+          ? 'stale_reference'
+          : hasDiffChange
+            ? 'pixel_change'
+            : (neuralDesync?.rule ??
+              (sawHandSinceRefCaptureRef.current ? 'hand_seen' : 'neural_doubt'));
     // ADR-002 Pillar A: bounded outer-halo hand deferral (cloud escalation path only).
     const haloMetrics =
       beforeMatchesCurrent && referenceFrameImageDataRef.current && isBoardCalibratedRef.current
@@ -589,6 +603,9 @@ export function handleFrameObservation(ctx: ControllerCtx, scope: { cancelled: b
             : undefined,
         haloDeferMs: haloDeferElapsedMs,
         sawHandSinceRef: sawHandSinceRefCaptureRef.current,
+        knownDoubts: getKnownDoubts(ctx),
+        triggerRule,
+        triggerMove: neuralDesync?.move,
       });
       if (escalationMode === 'resync' && runAiVisionTaskRef.current) {
         lastEscalatedAtRef.current = nowMs;
@@ -600,6 +617,7 @@ export function handleFrameObservation(ctx: ControllerCtx, scope: { cancelled: b
           overrideFrame: imageData,
           fromAutoEscalation: true,
           localSignals,
+          obs,
         });
       } else if (runAiDisambiguateRef.current) {
         void runAiDisambiguateRef.current(imageData, obs, { localSignals });

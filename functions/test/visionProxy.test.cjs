@@ -1052,7 +1052,7 @@ test('validateVisionRequest keeps a sanitized gameId for log correlation', () =>
   assert.equal(none.value.gameId, undefined);
 });
 
-test('visionProxy uses Neon default, temperature 0, per-mode max_tokens, and injects perspectiveLeanAxis', async () => {
+test('visionProxy uses per-mode default models, temperature 0, per-mode max_tokens, and injects perspectiveLeanAxis', async () => {
   assert.equal(DEFAULT_OPENROUTER_MODEL, 'google/gemini-4-neon');
 
   const prevEmu = process.env.FUNCTIONS_EMULATOR;
@@ -1121,7 +1121,7 @@ test('visionProxy uses Neon default, temperature 0, per-mode max_tokens, and inj
       capturedCalls.map((c) => [c.model, c.temperature, c.max_tokens]),
       [
         ['google/gemini-4-neon', 0, 8192],
-        ['google/gemini-4-neon', 0, 12288],
+        ['google/gemini-helium', 0, 12288],
         ['google/gemini-4-neon', 0, 8192],
       ]
     );
@@ -1328,6 +1328,10 @@ test('ALLOWED_OPENROUTER_MODELS includes google/gemini-helium and sanitizeLocalS
     haloDeferMs: -50,
     wouldShadowVeto: true,
     sawHandSinceRef: false,
+    topNeuralSaw: 'b1:Empty:0.93,c3:wN:0.89',
+    knownDoubtCount: 2,
+    triggerRule: 'legal_move',
+    triggerMove: 'b1c3',
     evilField: 'drop-me',
   });
   assert.deepEqual(sanitized, {
@@ -1342,6 +1346,10 @@ test('ALLOWED_OPENROUTER_MODELS includes google/gemini-helium and sanitizeLocalS
     haloDeferMs: 0,
     wouldShadowVeto: true,
     sawHandSinceRef: false,
+    topNeuralSaw: 'b1:Empty:0.93,c3:wN:0.89',
+    knownDoubtCount: 2,
+    triggerRule: 'legal_move',
+    triggerMove: 'b1c3',
   });
   assert.equal(sanitizeLocalSignals({ evilOnly: 123 }), undefined);
   assert.equal(sanitizeLocalSignals(null), undefined);
@@ -1674,3 +1682,95 @@ test('visionProxy logs shadow grace_timeout to debug metadata while keeping prim
   }
 });
 
+test('full-board checks run on Helium alone; OPENROUTER_MODEL applies to every mode; debug override still wins', async () => {
+  const keys = [
+    'FUNCTIONS_EMULATOR',
+    'VISION_ALLOW_CLIENT_MODEL_OVERRIDE',
+    'OPENROUTER_SHADOW_MODEL',
+    'OPENROUTER_MODEL',
+  ];
+  const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  for (const k of keys) delete process.env[k];
+  process.env.OPENROUTER_SHADOW_MODEL = 'google/gemini-helium';
+
+  try {
+    let requested = [];
+    const handler = createVisionProxyHandler({
+      rateLimiterImpl: new SlidingWindowRateLimiter(100, 500),
+      getOpenRouterApiKey: () => 'sk-test',
+      verifyAppCheckToken: async () => true,
+      saveDebugCaptureImpl: async () => null,
+      fetchImpl: async (_url, init) => {
+        requested.push(JSON.parse(init.body).model);
+        return openRouterJsonResponse({
+          verdict: 'unchanged',
+          uci: null,
+          boardVisible: true,
+          handPresent: false,
+          orientation: 'white',
+          matchesExpected: true,
+          changes: [],
+          confidence: 0.95,
+          issues: [],
+        });
+      },
+    });
+    const modelsFor = async (mode, extra = {}) => {
+      requested = [];
+      const res = await invokeHandler(handler, {
+        headers: { origin: 'https://otb-chess-cam.web.app', 'x-firebase-appcheck': 'ok' },
+        body: {
+          mode,
+          imageBase64: VALID_JPEG_DATA_URL,
+          expectedFen: 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1',
+          legalMoves: ['e2e4 (e4)'],
+          ...extra,
+        },
+      });
+      assert.equal(res.statusCode, 200);
+      return { main: res.body.model, requested: requested.slice().sort() };
+    };
+    const health = async () =>
+      (await invokeHandler(handler, { method: 'GET', path: '/api/vision/health' })).body;
+    const NEON = 'google/gemini-4-neon';
+    const HELIUM = 'google/gemini-helium';
+
+    // The live configuration: Helium set as shadow, no OPENROUTER_MODEL.
+    assert.deepEqual(await modelsFor('resync'), { main: HELIUM, requested: [HELIUM] });
+    assert.deepEqual(await modelsFor('disambiguate'), { main: NEON, requested: [NEON, HELIUM] });
+    assert.deepEqual(await modelsFor('calibrate'), { main: NEON, requested: [NEON, HELIUM] });
+    let body = await health();
+    assert.deepEqual(body.modelByMode, {
+      calibrate: NEON,
+      disambiguate: NEON,
+      resync: HELIUM,
+      calibrate_and_sync: HELIUM,
+    });
+    assert.deepEqual(body.shadowModelByMode, {
+      calibrate: HELIUM,
+      disambiguate: HELIUM,
+      resync: null,
+      calibrate_and_sync: null,
+    });
+
+    // Setting OPENROUTER_MODEL is the one-line way back to a single model everywhere.
+    process.env.OPENROUTER_MODEL = NEON;
+    assert.deepEqual(await modelsFor('resync'), { main: NEON, requested: [NEON, HELIUM] });
+    body = await health();
+    assert.equal(body.modelByMode.resync, NEON);
+    assert.equal(body.shadowModelByMode.resync, HELIUM);
+
+    // An unknown model is ignored rather than switching every mode to Neon.
+    process.env.OPENROUTER_MODEL = 'evil/model';
+    assert.equal((await modelsFor('resync')).main, HELIUM);
+
+    delete process.env.OPENROUTER_MODEL;
+    process.env.VISION_ALLOW_CLIENT_MODEL_OVERRIDE = 'true';
+    assert.equal((await modelsFor('resync', { model: NEON })).main, NEON);
+  } finally {
+    for (const k of keys) {
+      if (prev[k] === undefined) delete process.env[k];
+      else process.env[k] = prev[k];
+    }
+  }
+});
