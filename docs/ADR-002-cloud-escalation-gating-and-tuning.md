@@ -338,3 +338,21 @@ The guard (`src/ui/controller/replyGuard.ts`) covers both steps:
 A constant misread looks exactly like a move (b1 "empty", c3 "knight" in `maia3-1-1798089445520`), so the guard needs proof of a change: in this camera view, both squares must have been read as unmoved on at least 3 clean frames, or in the earlier picture. That proof is dropped with the view, so recalibrating cannot make a constant misread look new. The guard never plays a move. It only decides which picture to keep and whether to ask again.
 
 Call records note `guard=kept_earlier_before`, `guard=recheck_n/2`, `guard=give_up` or `guard=misread`, with the move. Not covered: a BEFORE saved from the live camera right after a move that was confirmed without the cloud. The second rule still catches that case if the phone read the squares correctly earlier.
+
+### 7.7 Full-Size, Clean Photos for the Cloud (2026-12-24)
+The cloud was judging pieces from pictures that were too small and covered in text. An upright phone films at 720x1280, but the vision loop scales each frame to fit 1280x720, which leaves 405x720, and the cloud photos were made from that. The board crop was about 405 pixels wide, with a coordinate label stamped on all 64 squares, often over the piece itself.
+
+Before/after checks, full-board checks and the setup check now send two images:
+
+- **Image 1, labelled:** same layout as before (before/after, or expected diagram plus live photo), with the grid and with coordinates only around the edge. Edge labels are kept inside the picture when the board nearly fills it.
+- **Image 2, clean:** the same photo or before/after pair with nothing drawn on it, without the diagram.
+
+The prompt tells the model to use image 2 for what is standing on the board and image 1 for which square it is on.
+
+- **The phone's own vision is unchanged.** Its thresholds are tuned to 405x720. Each small frame gets a full-size twin, drawn in the same tick and kept on a canvas (`src/ui/controller/cloudPhotos.ts`), which only the cloud checks use. Canvases are reused; BEFORE, the last clean frame and the last two checked frames are always kept, with at most 10 in total (about 37 MB).
+- **Before and after always match in size.** If one full-size picture is missing, both sides use the small frame. The call record's `details` say `photo=full` or `photo=small`.
+- **Labels and prompt change together.** The request carries `labelStyle: 'edge'` and `cleanImageBase64`. Without them the server uses the old prompt, word for word, so phones with an older app version are unaffected. The reverse is not true: an old server would tell the model that every square is labelled. Deploy functions before or together with the app.
+- **A missing clean photo never fails a check.** It is left out if it is unusable or if both images together are too big, and the prompt then does not mention it.
+- **Review:** the server saves `clean.jpg` beside `frame.jpg`, and logs `labelStyle`, `hasCleanPhoto` and both image sizes.
+
+The corner-finding check (`calibrate`) is unchanged. Sending enlarged crops of the doubtful squares was left out on purpose: it would point the model at the phone's own suspicion, and it should be judged separately. Whether the new photos give better answers, and what they add in cost and time, is not measured yet. Captures saved before this change are small and already labelled, so they cannot be used to test it.

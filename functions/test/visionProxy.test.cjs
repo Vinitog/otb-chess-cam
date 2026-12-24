@@ -1774,3 +1774,143 @@ test('full-board checks run on Helium alone; OPENROUTER_MODEL applies to every m
     }
   }
 });
+
+test('clean photo: both images reach the main and shadow models, are saved and logged; older clients are unchanged', async () => {
+  const prevEmu = process.env.FUNCTIONS_EMULATOR;
+  process.env.FUNCTIONS_EMULATOR = 'true';
+  const CLEAN = VALID_JPEG_DATA_URL.replace(/.{8}$/, 'BBBBBBBB');
+  assert.notEqual(CLEAN, VALID_JPEG_DATA_URL);
+  try {
+    const sent = [];
+    const saved = [];
+    const handler = createVisionProxyHandler({
+      rateLimiterImpl: new SlidingWindowRateLimiter(100, 500),
+      getOpenRouterApiKey: () => 'sk-test-key',
+      saveDebugCaptureImpl: async (entry) => {
+        saved.push(entry);
+        return null;
+      },
+      fetchImpl: async (_url, init) => {
+        sent.push(JSON.parse(init.body));
+        return openRouterJsonResponse({
+          verdict: 'unchanged',
+          uci: null,
+          handPresent: false,
+          confidence: 0.95,
+          issues: [],
+        });
+      },
+    });
+    const ask = async (extra) => {
+      sent.length = 0;
+      saved.length = 0;
+      const res = await invokeHandler(handler, {
+        headers: { origin: 'http://localhost:5173' },
+        body: {
+          mode: 'disambiguate',
+          imageBase64: VALID_JPEG_DATA_URL,
+          hasBeforeAfterSplit: true,
+          hasGridOverlay: true,
+          expectedFen: 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1',
+          legalMoves: ['e2e4 (e4)'],
+          ...extra,
+        },
+      });
+      assert.equal(res.statusCode, 200);
+      assert.ok(sent.length >= 1);
+      return sent.map((b) => ({
+        system: b.messages[0].content,
+        prompt: b.messages[1].content[0].text,
+        images: b.messages[1].content.filter((c) => c.type === 'image_url').map((c) => c.image_url.url),
+      }));
+    };
+
+    for (const call of await ask({ cleanImageBase64: CLEAN, labelStyle: 'edge' })) {
+      assert.deepEqual(call.images, [VALID_JPEG_DATA_URL, CLEAN]);
+      assert.match(call.prompt, /IMAGE 2 shows the same BEFORE/);
+      assert.match(call.prompt, /around the edge of the board/);
+      assert.doesNotMatch(call.prompt + call.system, /per-square coordinate labels|coordinate badge/);
+    }
+    assert.equal(saved[0].cleanImageDataUrl, CLEAN);
+    assert.equal(saved[0].metadata.labelStyle, 'edge');
+    assert.equal(saved[0].metadata.hasCleanPhoto, true);
+
+    // An unusable clean photo is left out; the check itself still runs, and the prompt stays true.
+    for (const call of await ask({ cleanImageBase64: 'not an image', labelStyle: 'edge' })) {
+      assert.deepEqual(call.images, [VALID_JPEG_DATA_URL]);
+      assert.doesNotMatch(call.prompt, /IMAGE 2/);
+      assert.match(call.prompt, /around the edge of the board/);
+    }
+
+    for (const call of await ask({})) {
+      assert.deepEqual(call.images, [VALID_JPEG_DATA_URL]);
+      assert.doesNotMatch(call.prompt, /IMAGE 2/);
+      assert.match(call.prompt, /per-square coordinate labels/);
+    }
+  } finally {
+    if (prevEmu === undefined) delete process.env.FUNCTIONS_EMULATOR;
+    else process.env.FUNCTIONS_EMULATOR = prevEmu;
+  }
+});
+
+test('saveDebugCapture stores the clean photo beside the frame, and keeps the capture if only that upload fails', async () => {
+  const origFetch = global.fetch;
+  try {
+    for (const cleanFails of [false, true]) {
+      invalidateGcpAccessToken();
+      const uploaded = [];
+      global.fetch = async (url) => {
+        const u = String(url);
+        if (u.includes('metadata.google.internal')) {
+          return { ok: true, status: 200, json: async () => ({ access_token: 't', expires_in: 3600 }) };
+        }
+        const name = new URL(u).searchParams.get('name');
+        if (cleanFails && name.includes('/clean.')) {
+          return { ok: false, status: 500, statusText: 'x', text: async () => 'x' };
+        }
+        uploaded.push(name.split('/').pop());
+        return { ok: true, status: 200, text: async () => '' };
+      };
+      const uri = await saveDebugCapture({
+        requestId: 'abc123def456',
+        imageDataUrl: VALID_JPEG_DATA_URL,
+        cleanImageDataUrl: VALID_JPEG_DATA_URL,
+        metadata: {},
+      });
+      assert.ok(uri);
+      assert.deepEqual(
+        uploaded.sort(),
+        cleanFails ? ['frame.jpg', 'result.json'] : ['clean.jpg', 'frame.jpg', 'result.json']
+      );
+    }
+  } finally {
+    global.fetch = origFetch;
+    invalidateGcpAccessToken();
+  }
+});
+
+test('edge-label prompts never say that a square carries its own label, in any mode or camera angle', () => {
+  const { buildSystemPrompt, buildUserPrompt } = require('../lib/prompts.js');
+  for (const mode of ['disambiguate', 'resync', 'calibrate_and_sync']) {
+    for (const perspectiveLeanAxis of ['1_to_8', 'overhead']) {
+      for (const hasExpectedDiagram of [false, true]) {
+        for (const hasBeforeAfterSplit of [false, true]) {
+          const text =
+            buildSystemPrompt(mode, perspectiveLeanAxis, 'edge') +
+            buildUserPrompt({
+              mode,
+              perspectiveLeanAxis,
+              hasExpectedDiagram,
+              hasBeforeAfterSplit,
+              labelStyle: 'edge',
+              hasCleanPhoto: true,
+              hasGridOverlay: true,
+              expectedFen: 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1',
+              legalMoves: ['e2e4 (e4)'],
+            });
+          assert.doesNotMatch(text, /per-square|coordinate badge|labeled|undefined/);
+        }
+      }
+    }
+  }
+});

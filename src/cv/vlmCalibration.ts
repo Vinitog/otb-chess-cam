@@ -322,9 +322,16 @@ export interface VlmLocalSignals {
   sawHandSinceRef?: boolean;
 }
 
+/** A camera picture: the small frame the phone's vision uses, or its full-size twin on a canvas. */
+export type VlmPhoto = ImageData | HTMLCanvasElement;
+
 export interface VlmVisionRequestPayload {
   mode: VlmMode;
   imageBase64: string;
+  /** The same view as `imageBase64`, larger and with nothing drawn on it. */
+  cleanImageBase64?: string;
+  /** Where `imageBase64` has coordinates: around the board only, or also in every square. */
+  labelStyle?: 'edge' | 'every_square';
   model?: VlmModelId;
   shadowModel?: VlmModelId;
   expectedFen?: string;
@@ -399,12 +406,31 @@ export function isValidFenPlacement(placement: string): boolean {
   return true;
 }
 
+function photoToCanvas(photo: VlmPhoto): HTMLCanvasElement {
+  if (!('data' in photo)) return photo;
+  const canvas = document.createElement('canvas');
+  canvas.width = photo.width;
+  canvas.height = photo.height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    throw new Error('Could not obtain 2D canvas context for VLM image encoding.');
+  }
+  ctx.putImageData(photo, 0, 0);
+  return canvas;
+}
+
+/** Edge labels grow with the picture when they are the only coordinates on it. */
+function edgeLabelFontPx(panelW: number, panelH: number, showSquareLabels: boolean): number {
+  if (showSquareLabels) return 11;
+  return Math.max(11, Math.min(18, Math.round(Math.max(panelW, panelH) / 45)));
+}
+
 /**
- * Resize an ImageData frame to at most `maxDim` pixels on its longest side
+ * Resize a frame to at most `maxDim` pixels on its longest side
  * and encode as a compact JPEG data URL for fast, low-token VLM transmission.
  */
 export function encodeFrameForVlm(
-  imageData: ImageData,
+  imageData: VlmPhoto,
   maxDim = 768,
   quality = 0.82
 ): string {
@@ -412,14 +438,7 @@ export function encodeFrameForVlm(
     throw new Error('Canvas encoding requires a browser environment.');
   }
 
-  const srcCanvas = document.createElement('canvas');
-  srcCanvas.width = imageData.width;
-  srcCanvas.height = imageData.height;
-  const srcCtx = srcCanvas.getContext('2d');
-  if (!srcCtx) {
-    throw new Error('Could not obtain 2D canvas context for VLM image encoding.');
-  }
-  srcCtx.putImageData(imageData, 0, 0);
+  const srcCanvas = photoToCanvas(imageData);
 
   const longest = Math.max(imageData.width, imageData.height);
   const scale = longest > maxDim ? maxDim / longest : 1;
@@ -487,14 +506,16 @@ export function computeBoardCropRect(
  * base without miscounting angled ranks.
  */
 export function encodeBoardComparisonForVlm(
-  beforeFrame: ImageData | null,
-  afterFrame: ImageData,
+  beforeFrame: VlmPhoto | null,
+  afterFrame: VlmPhoto,
   corners: BoardCorners | null | undefined,
   options?: {
     maxPanelDim?: number;
     quality?: number;
     padFraction?: number;
     showSquareLabels?: boolean;
+    /** False leaves the photo clean: no grid, no coordinates, no BEFORE/AFTER captions. */
+    overlay?: boolean;
   }
 ): { dataUrl: string; hasBeforeAfterSplit: boolean } {
   if (typeof document === 'undefined') {
@@ -556,6 +577,7 @@ export function encodeBoardComparisonForVlm(
     panelOffsetX: number,
     panelOffsetY: number
   ) => {
+    if (options?.overlay === false) return;
     if (!corners || !isConvexQuad(corners, 0.01)) return;
     const srcBoard: [Point2D, Point2D, Point2D, Point2D] = [
       [0, 0],
@@ -601,12 +623,17 @@ export function encodeBoardComparisonForVlm(
 
     // Crisp rank (1-8) and file (a-h) badges right outside the grid perimeter
     const files = 'abcdefgh';
-    ctx.font = '700 11px Inter, system-ui, sans-serif';
+    const badgePx = edgeLabelFontPx(panelW, panelH, options?.showSquareLabels ?? false);
+    const badgeHalf = badgePx / 2 + 1.5;
+    ctx.font = `700 ${badgePx}px Inter, system-ui, sans-serif`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    const badge = (txt: string, x: number, y: number) => {
+    const badge = (txt: string, rawX: number, rawY: number) => {
+      // A board that nearly fills the photo would otherwise push its edge labels out of the picture.
+      const x = Math.max(panelOffsetX + badgeHalf, Math.min(panelOffsetX + panelW - badgeHalf, rawX));
+      const y = Math.max(panelOffsetY + badgeHalf, Math.min(panelOffsetY + panelH - badgeHalf, rawY));
       ctx.fillStyle = 'rgba(2, 6, 23, 0.84)';
-      ctx.fillRect(x - 7, y - 7, 14, 14);
+      ctx.fillRect(x - badgeHalf, y - badgeHalf, badgeHalf * 2, badgeHalf * 2);
       ctx.fillStyle = '#38bdf8';
       ctx.fillText(txt, x, y + 0.5);
     };
@@ -656,16 +683,7 @@ export function encodeBoardComparisonForVlm(
     ctx.restore();
   };
 
-  const makeSourceCanvas = (img: ImageData) => {
-    const c = document.createElement('canvas');
-    c.width = img.width;
-    c.height = img.height;
-    const ctx = c.getContext('2d');
-    if (ctx) ctx.putImageData(img, 0, 0);
-    return c;
-  };
-
-  const afterCanvas = makeSourceCanvas(afterFrame);
+  const afterCanvas = photoToCanvas(afterFrame);
   const canSplit =
     Boolean(beforeFrame) &&
     beforeFrame!.width === afterFrame.width &&
@@ -686,7 +704,7 @@ export function encodeBoardComparisonForVlm(
     return { dataUrl: out.toDataURL('image/jpeg', quality), hasBeforeAfterSplit: false };
   }
 
-  const beforeCanvas = makeSourceCanvas(beforeFrame);
+  const beforeCanvas = photoToCanvas(beforeFrame);
   const dividerPx = 4;
   // Stack BEFORE on top / AFTER on bottom when upright panels are wide landscape so the final
   // composite stays near-square and maximizes resolution on far-side ranks/files.
@@ -715,8 +733,10 @@ export function encodeBoardComparisonForVlm(
   drawRotatedCrop(ctx, afterCanvas, afterOffsetX, afterOffsetY);
   drawSubtleGrid(ctx, afterOffsetX, afterOffsetY);
 
-  drawLabel(ctx, 'BEFORE', 6, 6);
-  drawLabel(ctx, 'AFTER', afterOffsetX + 6, afterOffsetY + 6);
+  if (options?.overlay !== false) {
+    drawLabel(ctx, 'BEFORE', 6, 6);
+    drawLabel(ctx, 'AFTER', afterOffsetX + 6, afterOffsetY + 6);
+  }
 
   return { dataUrl: out.toDataURL('image/jpeg', quality), hasBeforeAfterSplit: true };
 }
@@ -876,7 +896,7 @@ function parseFenBoardMap(fen: string): Map<string, string> {
  */
 export function encodeBoardExpectedVsLiveForVlm(
   expectedFen: string,
-  liveFrame: ImageData,
+  liveFrame: VlmPhoto,
   corners: BoardCorners | null | undefined,
   options?: {
     maxPanelDim?: number;
@@ -1041,11 +1061,7 @@ export function encodeBoardExpectedVsLiveForVlm(
   const liveOffsetX = stackVertically ? 0 : expW + dividerPx;
   const liveOffsetY = stackVertically ? expH + dividerPx : 0;
 
-  const srcCanvas = document.createElement('canvas');
-  srcCanvas.width = liveFrame.width;
-  srcCanvas.height = liveFrame.height;
-  const srcCtx = srcCanvas.getContext('2d');
-  if (srcCtx) srcCtx.putImageData(liveFrame, 0, 0);
+  const srcCanvas = photoToCanvas(liveFrame);
 
   const mapPointToPanel = (u: number, v: number): Point2D => {
     if (rotDeg === 90) return [liveOffsetX + (rawH - v), liveOffsetY + u];
@@ -1110,12 +1126,17 @@ export function encodeBoardExpectedVsLiveForVlm(
       }
 
       const files = 'abcdefgh';
-      ctx.font = '700 11px Inter, system-ui, sans-serif';
+      const badgePx = edgeLabelFontPx(liveW, liveH, options?.showSquareLabels ?? true);
+      const badgeHalf = badgePx / 2 + 1.5;
+      ctx.font = `700 ${badgePx}px Inter, system-ui, sans-serif`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      const badge = (txt: string, x: number, y: number) => {
+      const badge = (txt: string, rawX: number, rawY: number) => {
+        // A board that nearly fills the photo would otherwise push its edge labels out of the picture.
+        const x = Math.max(liveOffsetX + badgeHalf, Math.min(liveOffsetX + liveW - badgeHalf, rawX));
+        const y = Math.max(liveOffsetY + badgeHalf, Math.min(liveOffsetY + liveH - badgeHalf, rawY));
         ctx.fillStyle = 'rgba(2, 6, 23, 0.84)';
-        ctx.fillRect(x - 7, y - 7, 14, 14);
+        ctx.fillRect(x - badgeHalf, y - badgeHalf, badgeHalf * 2, badgeHalf * 2);
         ctx.fillStyle = '#38bdf8';
         ctx.fillText(txt, x, y + 0.5);
       };
@@ -4513,6 +4534,16 @@ export async function checkVisionProxyHealth(
   }
 }
 
+/** The server refuses bodies over 2.5 MB. Leave room for the rest of the request. */
+const MAX_COMBINED_IMAGE_CHARS = 2_300_000;
+
+/** Drop the clean photo rather than have the whole check refused for its size. */
+function cleanImageWithinBudget(payload: VlmVisionRequestPayload): string | undefined {
+  const clean = payload.cleanImageBase64;
+  if (!clean) return undefined;
+  return payload.imageBase64.length + clean.length <= MAX_COMBINED_IMAGE_CHARS ? clean : undefined;
+}
+
 export async function requestVisionProxy(
   payload: VlmVisionRequestPayload,
   options?: {
@@ -4551,6 +4582,8 @@ export async function requestVisionProxy(
       body: JSON.stringify({
         mode: payload.mode,
         imageBase64: payload.imageBase64,
+        cleanImageBase64: cleanImageWithinBudget(payload),
+        labelStyle: payload.labelStyle,
         model: payload.model,
         shadowModel: payload.shadowModel,
         expectedFen: payload.expectedFen,

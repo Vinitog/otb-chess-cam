@@ -68,6 +68,10 @@ export interface ValidatedLocalSignals {
 export interface ValidatedVisionRequest {
   mode: VisionProxyMode;
   imageDataUrl: string;
+  /** The same view as `imageDataUrl`, larger and with nothing drawn on it. */
+  cleanImageDataUrl?: string;
+  /** `edge`: coordinates only around the board. Older clients label every square and send nothing. */
+  labelStyle?: 'edge' | 'every_square';
   model: string;
   shadowModel?: string;
   expectedFen?: string;
@@ -648,6 +652,12 @@ export function validateVisionRequest(
     };
   }
 
+  // Optional extra: a bad clean photo is left out rather than failing a check mid-game. The prompt
+  // only mentions it when it is there.
+  const cleanImageDataUrl = normalizeImageDataUrl(rec.cleanImageBase64) ?? undefined;
+  const labelStyle =
+    rec.labelStyle === 'edge' || rec.labelStyle === 'every_square' ? rec.labelStyle : undefined;
+
   const allowModelOverride = Boolean(options?.allowModelOverride);
   const configuredModel =
     options?.defaultModelByMode?.[modeRaw as VisionProxyMode] ?? defaultModel;
@@ -795,6 +805,8 @@ export function validateVisionRequest(
     value: {
       mode: modeRaw as VisionProxyMode,
       imageDataUrl,
+      cleanImageDataUrl,
+      labelStyle,
       model,
       shadowModel,
       expectedFen,

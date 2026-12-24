@@ -65,6 +65,7 @@ import {
   type WakeLockSentinelLike,
 } from './types.ts';
 import type { KnownDoubtBaseline } from './knownDoubts.ts';
+import type { FullFrames } from './cloudPhotos.ts';
 import type { CleanAnchor, SquareSightings, SuspectedMove } from './replyGuard.ts';
 import {
   AI_INVOCATION_LOG_STORAGE_KEY,
@@ -344,6 +345,8 @@ export function useControllerStore() {
   const lastObservationRef = useRef<BoardObservation | null>(null);
   const lastCleanFrameRef = useRef<{ imageData: ImageData; timestamp: number } | null>(null);
   const referenceFrameImageDataRef = useRef<ImageData | null>(null);
+  /** Full-size twins of the small vision frames, used only for cloud photos. */
+  const fullFramesRef = useRef<FullFrames>({ slots: [], cloudFrames: [] });
   const referenceFrameFenRef = useRef<string | null>(null);
   const uncertainSinceMsRef = useRef<number | null>(null);
   const lastEscalatedAtRef = useRef<number>(0);
@@ -541,6 +544,7 @@ export function useControllerStore() {
       hasCalibratedWithAiRef,
       lastObservationRef,
       lastCleanFrameRef,
+      fullFramesRef,
       referenceFrameImageDataRef,
       referenceFrameFenRef,
       uncertainSinceMsRef,

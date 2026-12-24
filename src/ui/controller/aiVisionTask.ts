@@ -14,8 +14,6 @@ import {
   computeFrameFingerprint,
   computeMeanCornerShift,
   computePerspectiveBleedDir,
-  computePerspectiveLeanAxis,
-  encodeBoardExpectedVsLiveForVlm,
   encodeFrameForVlm,
   hasMeaningfulBoardChange,
   hasNeuralBoardDisagreement,
@@ -39,6 +37,7 @@ import {
   MAX_SHADOW_LOG_ENTRIES,
 } from './persistence.ts';
 
+import { buildFullBoardPhotos } from './cloudPhotos.ts';
 import type { ControllerCtx } from './context.ts';
 import { getKnownDoubts, rememberConfirmedDoubts, snapshotDoubts } from './knownDoubts.ts';
 import {
@@ -329,15 +328,7 @@ export async function runAiVisionTaskImpl(
       // Step 2 (calibrate_and_sync): audit pieces on Expected vs Live diagram + upright cyan-gridded board
       if (mode === 'calibrate_and_sync' && calResp.boardVisible && !calResp.handPresent) {
         const hasValidCorners = isConvexQuad(activeCorners, 0.01);
-        const diagramRes =
-          hasValidCorners && expectedFenForLog
-            ? encodeBoardExpectedVsLiveForVlm(expectedFenForLog, img, activeCorners, {
-                maxPanelDim: 720,
-                quality: 0.87,
-                showSquareLabels: true,
-              })
-            : null;
-        const syncImageBase64 = diagramRes ? diagramRes.dataUrl : rawImageBase64;
+        const photos = buildFullBoardPhotos(ctx, expectedFenForLog, img, activeCorners);
         const syncExpectedOrientation = hasValidCorners
           ? inferUprightPanelOrientation(
               activeCorners,
@@ -363,14 +354,7 @@ export async function runAiVisionTaskImpl(
         });
         const syncResp = await requestVisionProxy({
           mode: 'resync',
-          imageBase64: syncImageBase64,
-          hasGridOverlay: hasValidCorners,
-          hasExpectedDiagram: diagramRes?.hasExpectedDiagram ?? false,
-          diagramLayout: diagramRes?.diagramLayout,
-          perspectiveLeanAxis: hasValidCorners
-            ? (diagramRes?.perspectiveLeanAxis ??
-              computePerspectiveLeanAxis(activeCorners, img.width, img.height))
-            : undefined,
+          ...photos.fields,
           pendingOpponentMove: snap.pendingOpponent
             ? `${snap.pendingOpponent.move.uci} (${snap.pendingOpponent.move.san})`
             : undefined,
@@ -388,6 +372,7 @@ export async function runAiVisionTaskImpl(
           model: syncResp.model,
           details: `conf=${syncResp.confidence.toFixed(2)}`,
         });
+        callLog.note(photos.note);
         resp = syncResp;
         if (isCameraOrEngineStale()) {
           callLog.disposition = 'discarded_camera_changed';
@@ -397,17 +382,7 @@ export async function runAiVisionTaskImpl(
     } else {
       // Pure resync: send Expected Diagram vs Live Camera comparison when calibrated
       const hasValidCorners = isConvexQuad(activeCorners, 0.01);
-      const diagramRes =
-        hasValidCorners && expectedFenForLog
-          ? encodeBoardExpectedVsLiveForVlm(expectedFenForLog, img, activeCorners, {
-              maxPanelDim: 720,
-              quality: 0.87,
-              showSquareLabels: true,
-            })
-          : null;
-      const syncImageBase64 = diagramRes
-        ? diagramRes.dataUrl
-        : encodeFrameForVlm(img, 768, 0.82);
+      const photos = buildFullBoardPhotos(ctx, expectedFenForLog, img, activeCorners);
       const syncExpectedOrientation = hasValidCorners
         ? inferUprightPanelOrientation(
             activeCorners,
@@ -434,14 +409,7 @@ export async function runAiVisionTaskImpl(
       });
       resp = await requestVisionProxy({
         mode: 'resync',
-        imageBase64: syncImageBase64,
-        hasGridOverlay: hasValidCorners,
-        hasExpectedDiagram: diagramRes?.hasExpectedDiagram ?? false,
-        diagramLayout: diagramRes?.diagramLayout,
-        perspectiveLeanAxis: hasValidCorners
-          ? (diagramRes?.perspectiveLeanAxis ??
-            computePerspectiveLeanAxis(activeCorners, img.width, img.height))
-          : undefined,
+        ...photos.fields,
         pendingOpponentMove: snap.pendingOpponent
           ? `${snap.pendingOpponent.move.uci} (${snap.pendingOpponent.move.san})`
           : undefined,
@@ -459,6 +427,7 @@ export async function runAiVisionTaskImpl(
         model: resp.model,
         details: `conf=${resp.confidence.toFixed(2)}`,
       });
+      callLog.note(photos.note);
       if (isCameraOrEngineStale()) {
         callLog.disposition = 'discarded_camera_changed';
         skipEscalationCooldownUpdate = true;

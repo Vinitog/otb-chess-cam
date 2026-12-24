@@ -63,6 +63,7 @@ import {
 } from './cameraUtils.ts';
 
 import { useControllerStore } from './controller/useControllerStore.ts';
+import { rememberFullFrame } from './controller/cloudPhotos.ts';
 import { createControllerCtx, type ControllerCtx } from './controller/context.ts';
 import { applySyncActions } from './controller/syncActions.ts';
 import { runAiVisionTaskImpl } from './controller/aiVisionTask.ts';
@@ -179,6 +180,7 @@ export function useOtbGameController(): OtbGameController {
     hasCalibratedWithAiRef,
     lastObservationRef,
     lastCleanFrameRef,
+    fullFramesRef,
     referenceFrameImageDataRef,
     referenceFrameFenRef,
     uncertainSinceMsRef,
@@ -778,7 +780,8 @@ export function useOtbGameController(): OtbGameController {
     return () => window.clearInterval(timer);
   }, [ctx]);
 
-  // Capture current video frame into an ImageData object (capped at 720p)
+  // Capture current video frame into an ImageData object (capped at 720p). The phone's vision is
+  // tuned to this size; cloud checks use the full-size twin kept by rememberFullFrame.
   const captureCurrentFrameImageData = useCallback((): ImageData | null => {
     const video = captureVideoRef.current;
     if (!video || video.readyState < 2 || video.videoWidth <= 0 || video.videoHeight <= 0) {
@@ -802,8 +805,10 @@ export function useOtbGameController(): OtbGameController {
     const canvasCtx = canvas.getContext('2d', { willReadFrequently: true });
     if (!canvasCtx) return null;
     canvasCtx.drawImage(video, 0, 0, w, h);
-    return canvasCtx.getImageData(0, 0, w, h);
-  }, []);
+    const small = canvasCtx.getImageData(0, 0, w, h);
+    rememberFullFrame(ctx, small, video);
+    return small;
+  }, [ctx]);
 
   // Vision processing loop: ~12 FPS (~85ms) for camera engines
   useEffect(() => {
@@ -879,6 +884,7 @@ export function useOtbGameController(): OtbGameController {
     streamRef.current = null;
     referenceFrameImageDataRef.current = null;
     referenceFrameFenRef.current = null;
+    fullFramesRef.current = { slots: [], cloudFrames: [] };
     if (captureVideoRef.current) {
       captureVideoRef.current.srcObject = null;
     }

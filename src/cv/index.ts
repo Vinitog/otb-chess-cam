@@ -165,6 +165,7 @@ export {
   type ShadowComparisonSummary,
   type VlmDiscrepancy,
   type VlmVisionResponse,
+  type VlmPhoto,
   type VlmVisionRequestPayload,
   type CornerRefinementOptions,
   type CornerRefinementResult,

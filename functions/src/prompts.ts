@@ -21,9 +21,16 @@ export interface PromptContext {
   hasExpectedDiagram?: boolean;
   perspectiveLeanAxis?: PerspectiveLeanAxis;
   diagramLayout?: DiagramLayoutKey;
+  /** Where the labelled image has coordinates. Missing means every square (older clients). */
+  labelStyle?: 'edge' | 'every_square';
+  /** A second image shows the same view larger, with nothing drawn on it. */
+  hasCleanPhoto?: boolean;
 }
 
-export function describeLeanAxis(axis?: PerspectiveLeanAxis): string {
+export function describeLeanAxis(
+  axis?: PerspectiveLeanAxis,
+  labelStyle?: PromptContext['labelStyle']
+): string {
   switch (axis) {
     case 'h_to_a':
       return 'On this oblique angle, tall pieces lean 1-2 squares UPWARD toward the top of the image along the file axis (from file h toward file a: h->g->f->e->d->c->b->a).';
@@ -34,7 +41,7 @@ export function describeLeanAxis(axis?: PerspectiveLeanAxis): string {
     case '8_to_1':
       return 'On this oblique angle, tall pieces lean 1-2 squares UPWARD toward the top of the image along the rank axis (from rank 8 toward rank 1: 8->7->6->5->4->3->2->1).';
     case 'overhead':
-      return 'The camera is nearly top-down with minimal lean; still verify each piece circular BASE inside its labeled blue cell.';
+      return `The camera is nearly top-down with minimal lean; still verify each piece circular BASE inside its ${labeledWord(labelStyle)}blue cell.`;
     default:
       return 'On angled views, tall pieces (kings, queens, bishops, knights, rooks) lean 1-2 squares toward the top of the image.';
   }
@@ -73,8 +80,13 @@ CRITICAL 2D & 3D GEOMETRY RULES:
   3. White pieces start on ranks 1-2 (between a1 and h1); Black pieces start on ranks 7-8 (between a8 and h8).
 - Set "orientation": "white" if White's side (ranks 1-2) is closer to the bottom or left of the photo; "black" if Black's side (ranks 7-8) is closer to the bottom.`;
 
+const PER_SQUARE_LABELS_PHRASE =
+  '(with an optional calibrated 8x8 blue square grid and per-square coordinate labels)';
+const EDGE_LABELS_PHRASE =
+  '(one with a calibrated 8x8 blue square grid and rank/file labels around the edge, and usually a second, clean copy)';
+
 export const PIECE_AUDIT_SYSTEM_PROMPT = `You are a precision computer-vision assistant for an Over-The-Board (OTB) chess camera app.
-You analyze cropped chessboard images (with an optional calibrated 8x8 blue square grid and per-square coordinate labels) and ALWAYS return ONLY a single valid JSON object (no markdown fences, no commentary).
+You analyze cropped chessboard images ${PER_SQUARE_LABELS_PHRASE} and ALWAYS return ONLY a single valid JSON object (no markdown fences, no commentary).
 
 CRITICAL 3D PIECE-BASE & PARALLAX RULES:
 - On angled views, tall pieces (kings, queens, bishops, knights, rooks, and even pawns) lean 1-2 squares toward the top of the image.
@@ -83,15 +95,42 @@ CRITICAL 3D PIECE-BASE & PARALLAX RULES:
 - NEVER double-count a leaning piece as two pieces on adjacent squares!
 - Keep internal reasoning brief and focused strictly on changed or suspicious squares rather than narrating every unchanged square.`;
 
+/** Only the older style writes the coordinate inside each square. */
+function labeledWord(labelStyle: PromptContext['labelStyle']): string {
+  return labelStyle === 'edge' ? '' : 'labeled ';
+}
+
+/** How the labelled image shows coordinates, e.g. for "with the calibrated 8x8 blue square grid, ...". */
+function describeSquareLabels(labelStyle: PromptContext['labelStyle'], where: string): string {
+  return labelStyle === 'edge'
+    ? 'and rank/file labels (a-h, 1-8) around the edge of the board. The squares themselves carry no text: find a square by following its file and rank in from the edge labels'
+    : `outer rank/file labels (a-h, 1-8), and per-square coordinate labels (a8..h1) stamped ${where}`;
+}
+
+/** Tells the model what the second, clean image is for. Empty when there is none. */
+function describeCleanPhoto(ctx: PromptContext, contents: string): string {
+  if (!ctx.hasCleanPhoto) return '';
+  return `
+- YOU GET TWO IMAGES MADE FROM THE SAME CAMERA PHOTOS. IMAGE 1 is the labelled image described above. IMAGE 2 shows ${contents}: same crop, same direction, but with nothing drawn on it and usually sharper.
+- Use IMAGE 2 to see WHAT is standing on the board (piece type, color, bare square, hand). Use IMAGE 1 to work out WHICH square it is. If a grid line or label makes something hard to see in IMAGE 1, trust IMAGE 2.`;
+}
+
 export function buildSystemPrompt(
   mode: VisionProxyMode,
-  perspectiveLeanAxis?: PerspectiveLeanAxis
+  perspectiveLeanAxis?: PerspectiveLeanAxis,
+  labelStyle?: PromptContext['labelStyle']
 ): string {
   if (mode === 'resync' || mode === 'disambiguate') {
+    const audit =
+      labelStyle === 'edge'
+        ? PIECE_AUDIT_SYSTEM_PROMPT.replace(PER_SQUARE_LABELS_PHRASE, EDGE_LABELS_PHRASE)
+            .replace(' (or overlaps its coordinate badge)', '')
+            .replace('the exact labeled square', 'the exact square')
+        : PIECE_AUDIT_SYSTEM_PROMPT;
     if (perspectiveLeanAxis) {
-      return `${PIECE_AUDIT_SYSTEM_PROMPT}\n- CAMERA ANGLE: ${describeLeanAxis(perspectiveLeanAxis)}`;
+      return `${audit}\n- CAMERA ANGLE: ${describeLeanAxis(perspectiveLeanAxis, labelStyle)}`;
     }
-    return PIECE_AUDIT_SYSTEM_PROMPT;
+    return audit;
   }
   return SYSTEM_PROMPT;
 }
@@ -189,7 +228,7 @@ export function buildUserPrompt(ctx: PromptContext): string {
   }
 
   const hintBlock = hints.length > 0 ? `\nContext:\n- ${hints.join('\n- ')}\n` : '';
-  const leanGuidance = describeLeanAxis(ctx.perspectiveLeanAxis);
+  const leanGuidance = describeLeanAxis(ctx.perspectiveLeanAxis, ctx.labelStyle);
 
   if (ctx.mode === 'calibrate') {
     return `Task: Calibrate the chessboard 8x8 playing-grid corners on the flat board plane and determine orientation.${hintBlock}
@@ -227,7 +266,7 @@ Rules:
         : '';
 
       return `Task: Visually compare the clean 2D EXPECTED POSITION diagram (first/top panel) against the cropped LIVE CAMERA photo (second/bottom panel), oriented in the EXACT same direction (${layoutDesc}), and list ONLY the squares where the live board VISIBLY differs from the expected diagram!
-${leanGuidance}${hintBlock}
+${ctx.labelStyle === 'edge' ? `The LIVE CAMERA photo has the calibrated 8x8 blue square grid ${describeSquareLabels('edge', '')}.\n` : ''}${leanGuidance}${describeCleanPhoto(ctx, 'only the LIVE CAMERA photo, without the diagram')}${hintBlock}
 - Expected piece counts (for sanity checking): ${expectedCounts ?? 'standard set'}${pendingNote}
 
 Return ONLY this JSON object:
@@ -255,7 +294,7 @@ Rules:
     }
 
     const gridDesc = ctx.hasGridOverlay
-      ? 'The image is cropped upright around the chessboard with the calibrated 8x8 blue square grid, outer rank/file labels (a-h, 1-8), and per-square coordinate labels (a8..h1) stamped in the corner of every cell. For EVERY piece, trace down to its circular BASE on the flat board surface to read the exact labeled cell it stands on — never assign a piece to the empty cell its leaning head/crown overlaps!'
+      ? `The image is cropped upright around the chessboard with the calibrated 8x8 blue square grid, ${describeSquareLabels(ctx.labelStyle, 'in the corner of every cell')}. For EVERY piece, trace down to its circular BASE on the flat board surface to read the exact ${labeledWord(ctx.labelStyle)}cell it stands on — never assign a piece to the empty cell its leaning head/crown overlaps!${describeCleanPhoto(ctx, 'the same photo')}`
       : 'Read every physical piece directly from the 8x8 chessboard in the photo, tracing each piece down to its circular BASE on the flat board surface.';
 
     if (expectedPlacement && expectedList) {
@@ -282,8 +321,8 @@ Rules:
 - PIECE CONSERVATION (CRITICAL ANTI-DOUBLE-COUNT): On a real chess board, pieces can move or be captured, NEVER multiply! Before outputting "fenPlacement", count every piece type: NEVER exceed 8 pawns or 16 pieces per side, and if your draft FEN has more pieces/pawns than Expected piece counts (${expectedCounts ?? 'expected'}), re-inspect leaning heads vs circular bases and remove the phantom duplicate!
 - MANDATORY 2-PASS SKEPTICAL AUDIT:
   1. EMPTY-SQUARE SWEEP (ANTI-BIAS): Scan EVERY square that is expected to be EMPTY (especially foreground and open lines) for a piece's circular BASE actually sitting on that cell! If a piece's circular base is visibly standing on an expected-empty cell, you MUST report that piece there in "fenPlacement" — NEVER blindly copy Expected FEN!
-  2. OCCUPIED-SQUARE VERIFICATION (ANTI-PARALLAX + ANTI-BIAS): Check EVERY expected piece at its exact labeled blue grid cell on the flat board plane:
-     - If a piece's circular base stands on its expected labeled cell, KEEP it on that cell — NEVER shift pieces toward the top of the image because their upper bodies lean into the neighboring row!
+  2. OCCUPIED-SQUARE VERIFICATION (ANTI-PARALLAX + ANTI-BIAS): Check EVERY expected piece at its exact ${labeledWord(ctx.labelStyle)}blue grid cell on the flat board plane:
+     - If a piece's circular base stands on its expected ${labeledWord(ctx.labelStyle)}cell, KEEP it on that cell — NEVER shift pieces toward the top of the image because their upper bodies lean into the neighboring row!
      - If an expected-occupied cell is visibly BARE/EMPTY, or clearly holds the wrong color or piece type, update "fenPlacement" to report what is truly there.`;
     }
 
@@ -302,7 +341,7 @@ Return ONLY this JSON object:
 Rules:
 - If a hand, fingers, or forearm is visibly over the board or holding a piece, set "handPresent": true and "fenPlacement": null.
 - "fenPlacement" MUST be a valid 8-rank FEN piece-placement string from rank 8 down to rank 1, files a to h (uppercase = White PNBRQK, lowercase = Black pnbrqk, digits 1-8 = empty squares, each rank sums to exactly 8).
-- Scan methodically rank by rank from rank 8 down to rank 1, file a through file h, verifying each piece's color, silhouette (Pawn, Knight, Bishop, Rook, Queen, King), and the exact labeled cell containing its circular BASE.
+- Scan methodically rank by rank from rank 8 down to rank 1, file a through file h, verifying each piece's color, silhouette (Pawn, Knight, Bishop, Rook, Queen, King), and the exact ${labeledWord(ctx.labelStyle)}cell containing its circular BASE.
 - Do NOT assume any standard opening or expected position — report ONLY what is visibly standing on each square in this photo.
 - If a square only shows a tall neighboring piece leaning across it (no circular base on that square), that square is EMPTY.`;
   }
@@ -311,8 +350,8 @@ Rules:
     // Intentionally omit raw changedSquaresHint from the prompt text so noisy pixel-diff
     // shadows/rim jitter never anchor the VLM into hallucinating moves on unchanged boards.
     const splitDesc = ctx.hasBeforeAfterSplit
-      ? 'The image shows BEFORE (top/first panel) and AFTER (bottom/second panel) of the cropped chessboard with the calibrated 8x8 blue square grid, outer rank/file labels (a-h, 1-8), and per-square coordinate labels (a8..h1) stamped inside every cell. Compare BEFORE vs AFTER directly, tracing EVERY piece down to its circular BASE on the flat board plane.'
-      : 'The image shows the current live cropped chessboard with the calibrated 8x8 blue square grid, outer rank/file labels (a-h, 1-8), and per-square coordinate labels (a8..h1) stamped inside every cell.';
+      ? `The image shows BEFORE (top/first panel) and AFTER (bottom/second panel) of the cropped chessboard with the calibrated 8x8 blue square grid, ${describeSquareLabels(ctx.labelStyle, 'inside every cell')}. Compare BEFORE vs AFTER directly, tracing EVERY piece down to its circular BASE on the flat board plane.${describeCleanPhoto(ctx, 'the same BEFORE (top/first panel) and AFTER (bottom/second panel)')}`
+      : `The image shows the current live cropped chessboard with the calibrated 8x8 blue square grid, ${describeSquareLabels(ctx.labelStyle, 'inside every cell')}.${describeCleanPhoto(ctx, 'the same photo')}`;
 
     if (ctx.pendingOpponentMove) {
       const oppUci = ctx.pendingOpponentMove.trim().split(/[\s(]+/)[0] || ctx.pendingOpponentMove;

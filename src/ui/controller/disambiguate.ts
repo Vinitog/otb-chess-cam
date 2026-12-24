@@ -17,8 +17,6 @@ import {
   computeBoardFingerprint,
   computeFingerprintDiff,
   computeObservationSquareChangeScores,
-  computePerspectiveLeanAxis,
-  encodeBoardComparisonForVlm,
   extractDisambiguationChangedSquares,
   hasUnexplainedExtraBoardChange,
   inferUprightPanelOrientation,
@@ -37,6 +35,7 @@ import {
   MAX_SHADOW_LOG_ENTRIES,
 } from './persistence.ts';
 
+import { buildBeforeAfterPhotos } from './cloudPhotos.ts';
 import type { ControllerCtx } from './context.ts';
 import { getKnownDoubts, snapshotDoubts } from './knownDoubts.ts';
 import type { CleanAnchor } from './replyGuard.ts';
@@ -135,11 +134,11 @@ export async function runAiDisambiguateImpl(
   let skipEscalationCooldownUpdate = false;
   let callLog: VisionCallLog | null = null;
   try {
-    const { dataUrl, hasBeforeAfterSplit } = encodeBoardComparisonForVlm(
+    const photos = buildBeforeAfterPhotos(
+      ctx,
       referenceFrameImageDataRef.current,
       frameImg,
-      cornersRef.current,
-      { showSquareLabels: true }
+      cornersRef.current
     );
 
     const pendingMove = snap.pendingOpponent?.move ?? null;
@@ -160,9 +159,6 @@ export async function runAiDisambiguateImpl(
           orientationRef.current
         )
       : orientationRef.current;
-    const perspectiveLeanAxis = hasValidCorners
-      ? computePerspectiveLeanAxis(cornersRef.current, frameImg.width, frameImg.height)
-      : undefined;
 
     const disambiguateReason =
       opts?.triggerReason ??
@@ -184,10 +180,7 @@ export async function runAiDisambiguateImpl(
     });
     const resp = await requestVisionProxy({
       mode: 'disambiguate',
-      imageBase64: dataUrl,
-      hasBeforeAfterSplit,
-      hasGridOverlay: hasValidCorners,
-      perspectiveLeanAxis,
+      ...photos.fields,
       expectedFen: snap.currentFen,
       expectedOrientation: panelExpectedOrientation,
       pendingOpponentMove: pendingMove
@@ -209,6 +202,7 @@ export async function runAiDisambiguateImpl(
       model: resp.model,
       details: `verdict=${resp.verdict ?? 'none'}${resp.detectedUci ? ` uci=${resp.detectedUci}` : ''}`,
     });
+    callLog.note(photos.note);
 
     const shadowEntry = buildShadowLogEntry(resp);
     if (shadowEntry) {
