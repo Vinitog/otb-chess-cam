@@ -333,7 +333,7 @@ In the same game (`maia3-1-1798098795314`) White's Ne4 could not be registered a
 The guard (`src/ui/controller/replyGuard.ts`) covers both steps:
 
 - **Hand-over:** the follow-up check carries the earlier picture. If the phone sees a legal reply in the newer picture and read both squares as unmoved in the earlier one, the opponent's move is confirmed with the **earlier** picture as BEFORE. The reply then shows up as an ordinary pixel change and goes through the normal before/after check.
-- **"Matches" on a flat picture:** if the phone sees a legal move that it has not always seen, the position is not marked verified and the doubts are not learned. The app asks again, at most twice per position. If the same doubt is still there after the game has moved on, it is a misread and is learned as in 7.3.
+- **"Matches" on a flat picture:** if the phone sees a legal move that it has not always seen, the position is not marked verified and the doubts are not learned. The app asks again, at most twice per position. If the same doubt is still there after the game has moved on, it is a misread and is learned as in 7.3. If the suspected move is sent, the suspicion is dropped, so playing the same move again later is not taken for a misread. When the player asked for the check, the app names the possible move and says whether it is checking again or needs another scan.
 
 A constant misread looks exactly like a move (b1 "empty", c3 "knight" in `maia3-1-1798089445520`), so the guard needs proof of a change: in this camera view, both squares must have been read as unmoved on at least 3 clean frames, or in the earlier picture. That proof is dropped with the view, so recalibrating cannot make a constant misread look new. The guard never plays a move. It only decides which picture to keep and whether to ask again.
 
@@ -349,7 +349,7 @@ Before/after checks, full-board checks and the setup check now send two images:
 
 The prompt tells the model to use image 2 for what is standing on the board and image 1 for which square it is on.
 
-- **The phone's own vision is unchanged.** Its thresholds are tuned to 405x720. Each small frame gets a full-size twin, drawn in the same tick and kept on a canvas (`src/ui/controller/cloudPhotos.ts`), which only the cloud checks use. Canvases are reused; BEFORE, the last clean frame and the last two checked frames are always kept, with at most 10 in total (about 37 MB).
+- **The phone's own vision is unchanged.** Its thresholds are tuned to 405x720. Each small frame gets a full-size twin, drawn in the same tick and kept on a canvas (`src/ui/controller/cloudPhotos.ts`), which only the cloud checks use. Canvases are reused; BEFORE, the last clean frame and the last two checked frames (from the moment a check starts, corner checks included) are always kept, with at most 10 in total (about 37 MB).
 - **Before and after always match in size.** If one full-size picture is missing, both sides use the small frame. The call record's `details` say `photo=full` or `photo=small`.
 - **Labels and prompt change together.** The request carries `labelStyle: 'edge'` and `cleanImageBase64`. Without them the server uses the old prompt, word for word, so phones with an older app version are unaffected. The reverse is not true: an old server would tell the model that every square is labelled. Deploy functions before or together with the app.
 - **A missing clean photo never fails a check.** It is left out if it is unusable or if both images together are too big, and the prompt then does not mention it.

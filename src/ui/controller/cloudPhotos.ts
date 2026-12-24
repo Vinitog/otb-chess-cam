@@ -86,7 +86,8 @@ function fullFrameOf(ctx: FullFrameCtx, small: ImageData): HTMLCanvasElement | n
   return ctx.fullFramesRef.current.slots.find((slot) => slot.owner === small)?.canvas ?? null;
 }
 
-function noteCloudFrame(ctx: FullFrameCtx, small: ImageData): void {
+/** Keep the full-size twin of a frame that a cloud check is using. Call before the first await. */
+export function noteCloudFrame(ctx: FullFrameCtx, small: ImageData): void {
   const store = ctx.fullFramesRef.current;
   store.cloudFrames = [...store.cloudFrames.filter((f) => f !== small), small].slice(-2);
 }

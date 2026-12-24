@@ -37,7 +37,7 @@ import {
   MAX_SHADOW_LOG_ENTRIES,
 } from './persistence.ts';
 
-import { buildFullBoardPhotos } from './cloudPhotos.ts';
+import { buildFullBoardPhotos, noteCloudFrame } from './cloudPhotos.ts';
 import type { ControllerCtx } from './context.ts';
 import { getKnownDoubts, rememberConfirmedDoubts, snapshotDoubts } from './knownDoubts.ts';
 import {
@@ -210,6 +210,8 @@ export async function runAiVisionTaskImpl(
 
     // Step 1 (calibrate or calibrate_and_sync): locate outer board corners on the raw full frame
     if (mode === 'calibrate' || mode === 'calibrate_and_sync') {
+      // The corner answer takes seconds, and this frame is still needed after it.
+      noteCloudFrame(ctx, img);
       const rawImageBase64 = encodeFrameForVlm(img, 768, 0.82);
       callLog = startVisionCallLog(ctx, {
         mode: 'calibrate',
@@ -695,7 +697,13 @@ export async function runAiVisionTaskImpl(
               callLog?.note(
                 `guard=recheck_${step.n}/${MAX_SUSPECTED_MOVE_RECHECKS} move=${suspectedMove!.uci}`
               );
-              hint = null;
+              // Someone who asked for this check must get an answer; automatic checks stay quiet.
+              hint =
+                trigger === 'manual'
+                  ? `A move from ${suspectedMove!.from} to ${suspectedMove!.to} may have been played — ${
+                      settings.autoEscalateOnUncertain ? 'checking again.' : 'scan again to confirm.'
+                    }`
+                  : null;
               // No fingerprint = the still picture is not held back as "already checked".
               lastEscalatedFingerprintRef.current = null;
               skipEscalationCooldownUpdate = true;

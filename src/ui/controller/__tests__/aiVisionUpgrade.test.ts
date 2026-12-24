@@ -34,6 +34,8 @@ import {
   MAX_SUSPECTED_MOVE_RECHECKS,
   recordSightings,
 } from '../replyGuard.ts';
+import { rememberFullFrame } from '../cloudPhotos.ts';
+import { applySyncActions } from '../syncActions.ts';
 import { runStartSetupCheckImpl } from '../setupCheck.ts';
 import { MAX_REJECTED_MOVE_RETRIES, runAiDisambiguateImpl } from '../disambiguate.ts';
 
@@ -1036,6 +1038,35 @@ describe('AI Vision Upgrade & Smart Manual Rescan', () => {
     });
   });
 
+  it('a corner check keeps its picture full size for the full-board check that follows', async () => {
+    const { ctx, frame } = makeHarness();
+    const logSpy = vi.fn();
+    ctx.recordVisionInvocation = logSpy;
+    const video = { videoWidth: 720, videoHeight: 1280 } as HTMLVideoElement;
+    rememberFullFrame(ctx, frame, video);
+    const { calls, fetchMock } = mockVisionFetch({
+      boardVisible: true,
+      handPresent: false,
+      orientation: 'white',
+      corners: VALID_CORNERS,
+      fenPlacement: FEN_AFTER_E4.split(' ')[0],
+      matchesExpected: true,
+      discrepancies: [],
+      suggestedHint: null,
+      confidence: 0.95,
+      issues: [],
+    });
+    const answer = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementationOnce(async (url, init) => {
+      // The camera keeps running while the corner answer is on its way.
+      for (let i = 0; i < 100; i++) rememberFullFrame(ctx, fakeImage(), video);
+      return answer(url, init);
+    });
+    await runAiVisionTaskImpl(ctx, 'calibrate_and_sync', 'manual');
+    expect(calls.map((c) => c.body.mode)).toEqual(['calibrate', 'resync']);
+    expect(logSpy.mock.lastCall![0].details).toContain('photo=full');
+  });
+
   // Rebuilt from the logged readings of the 2026-12-24 07:53 UTC game (the logs keep only the four
   // strongest doubts per check, so the other squares are assumed to read correctly).
   describe('reply guard: a move the phone has just seen is not saved away', () => {
@@ -1210,6 +1241,55 @@ describe('AI Vision Upgrade & Smart Manual Rescan', () => {
         'c3:wN:Empty',
         'e4:Empty:wN',
       ]);
+    });
+
+    it('a suspected move that was then played is not called a misread when it is played again', async () => {
+      const play = (fen: string, ...ucis: string[]) =>
+        ucis.reduce((f, uci) => resolveUciMove(f, uci)!.fenAfter, fen);
+      const again = play(QD6.fenAfter, 'c3e4', 'f8e8', 'e4c3', 'e8f8');
+      for (const [submitted, expected] of [
+        [NE4, 'guard=recheck_1/2 move=c3e4'],
+        [resolveUciMove(QD6.fenAfter, 'h2h3')!, 'guard=misread move=c3e4'],
+      ] as const) {
+        const { ctx, sm, frame } = makeHarness(makeSnapshot({ currentFen: QD6.fenAfter }));
+        ctx.ports.getActivePlatform = vi.fn(() => ({ submitMove: vi.fn(async () => {}) })) as never;
+        const logSpy = vi.fn();
+        ctx.recordVisionInvocation = logSpy;
+        see(ctx, read(QD6.fenAfter));
+        await resyncSaysMatches(ctx, frame, QD6.fenAfter, read(NE4.fenAfter));
+        applySyncActions(ctx, [{ type: 'SUBMIT_MOVE', uci: submitted.uci, move: submitted }]);
+
+        sm.getSnapshot.mockReturnValue(makeSnapshot({ currentFen: again }));
+        await resyncSaysMatches(ctx, frame, again, read(play(again, 'c3e4')));
+        expect(logSpy.mock.lastCall![0].details, submitted.uci).toContain(expected);
+      }
+    });
+
+    it('a rescan the player asked for always gets an answer; automatic checks stay quiet', async () => {
+      const cases = [
+        ['manual', true, 'A move from c3 to e4 may have been played — checking again.'],
+        ['manual', false, 'A move from c3 to e4 may have been played — scan again to confirm.'],
+        ['periodic', true, null],
+      ] as const;
+      for (const [trigger, autoEscalateOnUncertain, text] of cases) {
+        const { ctx, audio } = makeHarness(makeSnapshot({ currentFen: QD6.fenAfter }));
+        ctx.aiVisionSettingsRef.current = { ...ctx.aiVisionSettingsRef.current, autoEscalateOnUncertain };
+        see(ctx, read(QD6.fenAfter));
+        ctx.lastObservationRef.current = makeObs({ diffScores: flat(), probs: read(NE4.fenAfter) });
+        mockVisionFetch(matches(QD6.fenAfter, 0.95));
+        await runAiVisionTaskImpl(ctx, 'resync', trigger);
+        if (text) {
+          expect(audio.playCue).toHaveBeenCalledTimes(1);
+          expect(audio.playCue).toHaveBeenCalledWith(
+            expect.objectContaining({ type: 'GAME_EVENT', text })
+          );
+        } else {
+          expect(audio.playCue).not.toHaveBeenCalled();
+        }
+        expect(ctx.setAiVisionLastResult).toHaveBeenLastCalledWith(
+          expect.objectContaining({ hint: text })
+        );
+      }
     });
 
     it('05:17 UTC game: the all-game b1/c3 misread never triggers it, even right after recalibration', async () => {

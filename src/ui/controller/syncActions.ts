@@ -146,6 +146,8 @@ export function applySyncActions(
         const adapter = getActivePlatform();
         const submitGameId = snap.gameId;
         const submittedUci = action.uci.trim().toLowerCase();
+        // The suspected move was real. Seeing it again later is a new move, not a misread.
+        if (ctx.suspectedMoveRef.current?.uci === submittedUci) ctx.suspectedMoveRef.current = null;
         const submitStartedAt = Date.now();
         void adapter.submitMove(action.uci).catch((err) => {
           const reason = err instanceof Error ? err.message : String(err);
