@@ -548,6 +548,19 @@ export interface PendingOutgoingMove {
   source?: 'local' | 'vlm';
 }
 
+/** Why a pending outgoing move was cancelled (logged as `send_canceled`). */
+export type SendCancelReason =
+  /** The camera check said the board went back to the position before the move. */
+  | 'board_went_back'
+  /** The camera check saw a different legal move during the undo window. */
+  | 'different_move'
+  /** The board stayed unreadable or illegal for too long. */
+  | 'board_unclear'
+  /** The picture changed after the cloud confirmed the move. */
+  | 'board_moved_after_cloud'
+  | 'user_tapped'
+  | 'camera_stopped';
+
 export interface PendingOpponentMove {
   move: MoveDetail;
   receivedAtMs: number;

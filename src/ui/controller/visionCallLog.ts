@@ -17,6 +17,8 @@ export interface VisionCallLog {
     model?: string;
     details?: string;
   }): void;
+  /** Append why the answer was or was not used, e.g. `rejected=destination_empty_neural`. */
+  note(text: string): void;
   /** Record an exception: an unanswered call becomes an error, an answered one keeps its outcome. */
   failed(err: unknown): void;
   flush(): void;
@@ -38,6 +40,9 @@ export function startVisionCallLog(
     answered(result) {
       this.disposition = 'no_action';
       answer = { ...result, timestamp: Date.now(), phase: phaseNow() };
+    },
+    note(text) {
+      if (answer) answer.details = answer.details ? `${answer.details} ${text}` : text;
     },
     failed(err) {
       this.disposition = 'failed';

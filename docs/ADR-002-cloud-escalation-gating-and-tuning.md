@@ -316,3 +316,25 @@ Each cloud call now writes one `hydrogen_call` record after the app has decided 
 - **Why not everywhere:** Helium's two misses in §7.2 were a `disambiguate` and a `calibrate` capture.
 - **Trade-off:** full-board checks have no shadow, so there is no side-by-side comparison and no shadow answer to fall back on if Helium fails. The app retries after its normal cooldown.
 - **To revert without a code change:** set `OPENROUTER_MODEL=google/gemini-4-neon`, which applies to every mode. `/api/vision/health` reports `modelByMode` and `shadowModelByMode`.
+
+### 7.5 Cancel Reasons and Re-Checking a Rejected Cloud Move (2026-12-24)
+Two gaps from a live game against Maia (`maia3-1-1798098795314`).
+
+- **Cancel reasons:** every cancelled send now writes a `send_canceled` record with `reason` (`board_went_back`, `different_move`, `board_unclear`, `board_moved_after_cloud`, `user_tapped`, `camera_stopped`), the time since the move was announced, the pixel changes, and how strongly the piece model saw the piece on its old and new squares. `board_went_back` with a high `pOnTarget` is a false cancel: the piece never left, so the saved BEFORE picture probably already contained the move. The deployed `clientlog` function drops event types it does not know, so deploy functions together with the app.
+- **Rejected cloud moves:** Neon read Bxb8 correctly at 0.98, but the piece model saw b8 as empty, so the move was refused and not asked about again while the picture stayed the same. When the cloud is at least 0.95 sure, the old square is at least 0.90 empty, and `destination_empty_neural` is the only objection, the app now asks again after about 3 seconds, at most 3 times per position. The acceptance checks are unchanged, because a capture in progress can look exactly the same. If the piece model keeps seeing an empty square, the move is still refused. The call record's `details` now include `rejected=<reason>` and `retry=n/3`.
+
+### 7.6 Reply Guard: Never Save a Move Into BEFORE (2026-12-24)
+In the same game (`maia3-1-1798098795314`) White's Ne4 could not be registered and the game was lost on time. The phone had read it correctly (c3 empty 1.00, e4 white knight 0.99). It was lost in the hand-over between two cloud checks:
+
+1. A before/after check confirmed the opponent's Qd6, but other squares had changed too, so it asked for a full-board check on a fresh picture.
+2. White played Ne4 in between. The full-board check answered "matches the position after Qd6", and that fresh picture, with the knight already on e4, was saved as BEFORE.
+3. From then on nothing appeared to change. A second full-board check also said "matches", which marked the position as verified and stopped further checks.
+
+The guard (`src/ui/controller/replyGuard.ts`) covers both steps:
+
+- **Hand-over:** the follow-up check carries the earlier picture. If the phone sees a legal reply in the newer picture and read both squares as unmoved in the earlier one, the opponent's move is confirmed with the **earlier** picture as BEFORE. The reply then shows up as an ordinary pixel change and goes through the normal before/after check.
+- **"Matches" on a flat picture:** if the phone sees a legal move that it has not always seen, the position is not marked verified and the doubts are not learned. The app asks again, at most twice per position. If the same doubt is still there after the game has moved on, it is a misread and is learned as in 7.3.
+
+A constant misread looks exactly like a move (b1 "empty", c3 "knight" in `maia3-1-1798089445520`), so the guard needs proof of a change: in this camera view, both squares must have been read as unmoved on at least 3 clean frames, or in the earlier picture. That proof is dropped with the view, so recalibrating cannot make a constant misread look new. The guard never plays a move. It only decides which picture to keep and whether to ask again.
+
+Call records note `guard=kept_earlier_before`, `guard=recheck_n/2`, `guard=give_up` or `guard=misread`, with the move. Not covered: a BEFORE saved from the live camera right after a move that was confirmed without the cloud. The second rule still catches that case if the phone read the squares correctly earlier.

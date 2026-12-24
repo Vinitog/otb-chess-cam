@@ -74,6 +74,7 @@ import {
   handlePlatformEvent as applyPlatformEvent,
 } from './controller/platformEvents.ts';
 import { runSyncTick } from './controller/tickLoop.ts';
+import type { CleanAnchor } from './controller/replyGuard.ts';
 import {
   DEFAULT_BOARD_SETUP_CHECK,
   DEFAULT_NEURAL_PROGRESS,
@@ -190,6 +191,8 @@ export function useOtbGameController(): OtbGameController {
     consecutiveResyncMismatchRef,
     resyncVerifiedCurrentPosKeyRef,
     knownDoubtBaselineRef,
+    squareSightingsRef,
+    suspectedMoveRef,
     haloHoldStartedAtMsRef,
     prevHaloGrayRef,
     sawHandSinceRefCaptureRef,
@@ -887,7 +890,10 @@ export function useOtbGameController(): OtbGameController {
     // Never let a PENDING_SEND countdown blindly commit after the camera stopped or disconnected.
     const sm = stateMachineRef.current;
     if (sm && sm.getSnapshot().phase === 'PENDING_SEND') {
-      const actions = sm.cancelPendingSend(Date.now(), { holdMove: false });
+      const actions = sm.cancelPendingSend(Date.now(), {
+        holdMove: false,
+        reason: 'camera_stopped',
+      });
       if (actions.length > 0) executeSyncActions(actions);
       syncSnapshot();
     }
@@ -1423,6 +1429,7 @@ export function useOtbGameController(): OtbGameController {
         fromAutoEscalation?: boolean;
         localSignals?: VlmLocalSignals;
         obs?: BoardObservation | null;
+        cleanAnchor?: CleanAnchor | null;
       }) => runAiVisionTaskImpl(ctx, mode, trigger, opts),
     [ctx]
   );
@@ -2136,6 +2143,8 @@ export function useOtbGameController(): OtbGameController {
     consecutiveResyncMismatchRef.current = 0;
     resyncVerifiedCurrentPosKeyRef.current = null;
     knownDoubtBaselineRef.current = null;
+    squareSightingsRef.current = null;
+    suspectedMoveRef.current = null;
     pendingVlmCommitRef.current = null;
     lastCleanFrameRef.current = null;
     pendingStartSetupCheckGameIdRef.current = null;

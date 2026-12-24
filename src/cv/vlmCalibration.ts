@@ -2269,6 +2269,65 @@ export function collectKnownNeuralDoubts(
   return doubts ? doubts.filter((d) => d.score >= KNOWN_DOUBT_MIN_SCORE).map((d) => d.key) : [];
 }
 
+/** True when `targetClass` is the piece model's top read of the square, with at least `minProb`. */
+function isTopClassWithConfidence(
+  probs: NonNullable<BoardObservation['probs']>,
+  sqIdx: number,
+  targetClass: number,
+  minProb: number
+): boolean {
+  const row = probs[sqIdx];
+  if (!row) return false;
+  const targetProb = row[targetClass] ?? 0;
+  if (targetProb < minProb) return false;
+  for (let c = 0; c < row.length; c++) {
+    if (c !== targetClass && (row[c] ?? 0) > targetProb) return false;
+  }
+  return true;
+}
+
+/**
+ * The legal move from `referenceFen` that the piece model sees as already played: its origin and
+ * destination both read as they would AFTER the move. At least one of the two must be a new doubt,
+ * not one of `knownDoubts`. `accept` can add conditions; the first accepted move is returned.
+ *
+ * Unlike `evaluateNeuralMoveOrDesync` this does not stop at "three or more doubtful squares", so an
+ * unrelated misread elsewhere cannot hide the move.
+ */
+export function findNeuralLegalMove(
+  probs: BoardObservation['probs'],
+  referenceFen: string | null | undefined,
+  knownDoubts?: ReadonlySet<string> | null,
+  accept?: (move: MoveDetail) => boolean
+): MoveDetail | null {
+  if (!probs || probs.length !== 64 || !referenceFen) return null;
+  try {
+    const doubts = computeNeuralDoubts(probs, referenceFen);
+    if (!doubts) return null;
+    const isKnown = (sqIdx: number): boolean => knownDoubts?.has(doubts[sqIdx].key) ?? false;
+    const beforeClasses = fenToBoardClasses(referenceFen);
+    for (const move of enumerateLegalMoves(referenceFen)) {
+      const fromIdx = squareToIndex(move.from);
+      const toIdx = squareToIndex(move.to);
+      if (doubts[fromIdx].score < 0.5 || doubts[toIdx].score < 0.5) continue;
+      if (isKnown(fromIdx) && isKnown(toIdx)) continue;
+      const afterClasses = fenToBoardClasses(move.fenAfter);
+      if (
+        beforeClasses[fromIdx] !== afterClasses[fromIdx] &&
+        beforeClasses[toIdx] !== afterClasses[toIdx] &&
+        isTopClassWithConfidence(probs, fromIdx, afterClasses[fromIdx], 0.65) &&
+        isTopClassWithConfidence(probs, toIdx, afterClasses[toIdx], 0.65) &&
+        (!accept || accept(move))
+      ) {
+        return move;
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 export type NeuralDesyncRule = 'multi_square' | 'opponent_move' | 'legal_move';
 
 export interface NeuralDesyncResult {
@@ -2309,17 +2368,6 @@ export function evaluateNeuralMoveOrDesync(
   }
   if (strongCount >= 3) return { fired: true, rule: 'multi_square', move: null };
 
-  const isTopClassWithConfidence = (sqIdx: number, targetClass: number, minProb: number): boolean => {
-    const row = probs[sqIdx];
-    if (!row) return false;
-    const targetProb = row[targetClass] ?? 0;
-    if (targetProb < minProb) return false;
-    for (let c = 0; c < row.length; c++) {
-      if (c !== targetClass && (row[c] ?? 0) > targetProb) return false;
-    }
-    return true;
-  };
-
   try {
     if (pendingOpponentMove) {
       const afterClasses = fenToBoardClasses(pendingOpponentMove.fenAfter);
@@ -2327,8 +2375,8 @@ export function evaluateNeuralMoveOrDesync(
       const toIdx = squareToIndex(pendingOpponentMove.to);
       if (
         !(isKnown(fromIdx) && isKnown(toIdx)) &&
-        isTopClassWithConfidence(fromIdx, afterClasses[fromIdx], 0.55) &&
-        isTopClassWithConfidence(toIdx, afterClasses[toIdx], 0.55)
+        isTopClassWithConfidence(probs, fromIdx, afterClasses[fromIdx], 0.55) &&
+        isTopClassWithConfidence(probs, toIdx, afterClasses[toIdx], 0.55)
       ) {
         return {
           fired: true,
@@ -2339,23 +2387,8 @@ export function evaluateNeuralMoveOrDesync(
       return NO_NEURAL_DESYNC;
     }
 
-    const beforeClasses = fenToBoardClasses(referenceFen);
-    const legalMoves = enumerateLegalMoves(referenceFen);
-    for (const move of legalMoves) {
-      const fromIdx = squareToIndex(move.from);
-      const toIdx = squareToIndex(move.to);
-      if (doubts[fromIdx].score < 0.5 || doubts[toIdx].score < 0.5) continue;
-      if (isKnown(fromIdx) && isKnown(toIdx)) continue;
-      const afterClasses = fenToBoardClasses(move.fenAfter);
-      if (
-        beforeClasses[fromIdx] !== afterClasses[fromIdx] &&
-        beforeClasses[toIdx] !== afterClasses[toIdx] &&
-        isTopClassWithConfidence(fromIdx, afterClasses[fromIdx], 0.65) &&
-        isTopClassWithConfidence(toIdx, afterClasses[toIdx], 0.65)
-      ) {
-        return { fired: true, rule: 'legal_move', move: move.uci };
-      }
-    }
+    const move = findNeuralLegalMove(probs, referenceFen, knownDoubts);
+    if (move) return { fired: true, rule: 'legal_move', move: move.uci };
   } catch {
     return NO_NEURAL_DESYNC;
   }

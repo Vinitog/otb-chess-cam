@@ -41,6 +41,13 @@ import {
 
 import type { ControllerCtx } from './context.ts';
 import { getKnownDoubts, rememberConfirmedDoubts, snapshotDoubts } from './knownDoubts.ts';
+import {
+  findReplyMissingFromAnchor,
+  findSuspectedMove,
+  MAX_SUSPECTED_MOVE_RECHECKS,
+  stepSuspectedMove,
+  type CleanAnchor,
+} from './replyGuard.ts';
 import { startVisionCallLog, type VisionCallLog } from './visionCallLog.ts';
 
 /**
@@ -66,6 +73,8 @@ export async function runAiVisionTaskImpl(
         localSignals?: VlmLocalSignals;
         /** Local vision's reading of `overrideFrame`. Without it, nothing is learned from the answer. */
         obs?: BoardObservation | null;
+        /** Earlier frame that already shows the opponent's move. BEFORE if this one shows a reply. */
+        cleanAnchor?: CleanAnchor | null;
       }
 ) {
   const {
@@ -145,6 +154,8 @@ export async function runAiVisionTaskImpl(
   const doubtSnapshot = hasMeaningfulBoardChange(checkedObs?.diffScores)
     ? null
     : snapshotDoubts(ctx, checkedObs);
+  // Only the reply guard uses this one: the reading closest to the checked frame, moved or not.
+  const startReading = snapshotDoubts(ctx, opts?.obs ?? lastObservationRef.current);
 
   const isCameraOrEngineStale = () =>
     !streamRef.current ||
@@ -547,9 +558,18 @@ export async function runAiVisionTaskImpl(
           latestSnap.pendingOpponent
         ) {
           clearStartSetupIfBlocking();
+          // The opponent's move is right, but the player may have replied before this frame was
+          // taken. Saving it as BEFORE would hide the reply for good, so use the earlier frame.
+          const hiddenReply = findReplyMissingFromAnchor(
+            ctx,
+            opts?.cleanAnchor,
+            [startReading, snapshotDoubts(ctx, lastObservationRef.current)],
+            latestSnap.pendingOpponent.move.fenAfter
+          );
+          if (hiddenReply) callLog?.note(`guard=kept_earlier_before move=${hiddenReply.uci}`);
           const actions = sm.confirmOpponentMoveManually(Date.now());
           setDisposition('used_move');
-          executeSyncActions(actions, img);
+          executeSyncActions(actions, hiddenReply ? opts!.cleanAnchor!.frame : img);
           syncSnapshot();
           uncertainSinceMsRef.current = null;
           lastEscalatedAtRef.current = 0;
@@ -646,11 +666,21 @@ export async function runAiVisionTaskImpl(
           const neuralDisagreesWithCurrent =
             obsFreshAndClean &&
             hasNeuralBoardDisagreement(currentObs!.probs, latestSnap.currentFen);
-          const confirmPosition = () => {
-            setDisposition('used_position');
-            rememberConfirmedDoubts(ctx, doubtSnapshot, latestSnap.currentFen);
-          };
           const verifiedPosKey = `${latestSnap.gameId ?? ''}|${latestSnap.currentFen}|${latestSnap.pendingOpponent?.move.uci ?? ''}`;
+          const suspectedMove =
+            neuralDisagreesWithCurrent &&
+            !latestSnap.pendingOpponent &&
+            latestSnap.phase === 'YOUR_TURN'
+              ? findSuspectedMove(
+                  ctx,
+                  [doubtSnapshot, snapshotDoubts(ctx, currentObs)],
+                  latestSnap.currentFen
+                )
+              : null;
+          const confirmPosition = (learnDoubts = true) => {
+            setDisposition('used_position');
+            if (learnDoubts) rememberConfirmedDoubts(ctx, doubtSnapshot, latestSnap.currentFen);
+          };
 
           if (!neuralDisagreesWithCurrent) {
             if (resp.confidence >= 0.85) confirmPosition();
@@ -682,16 +712,32 @@ export async function runAiVisionTaskImpl(
             // ADR-002 Pillar B: high-confidence cloud resync confirmed the position on a flat diff.
             // Keep BEFORE untouched (never poison baseline while neural disagrees), but mark this
             // position verified so chronic oblique neural noise cannot re-trigger resync in a loop.
-            confirmPosition();
-            hint =
-              'Cloud vision confirmed the current position while local neural tracking sees static uncertainty — kept baseline reference.';
+            // Exception: the phone has just seen a piece change squares. Ask again a few times first.
+            const step = suspectedMove
+              ? stepSuspectedMove(ctx, suspectedMove, verifiedPosKey)
+              : null;
             consecutiveUnchangedRef.current = 0;
             consecutiveResyncMismatchRef.current = 0;
             uncertainSinceMsRef.current = null;
             lastAiSpokenMismatchFpRef.current = null;
-            resyncVerifiedCurrentPosKeyRef.current = verifiedPosKey;
             lastEscalatedAtRef.current = Date.now();
-            lastEscalatedFingerprintRef.current = boardFp;
+            if (step?.action === 'recheck') {
+              setDisposition('followup');
+              callLog?.note(
+                `guard=recheck_${step.n}/${MAX_SUSPECTED_MOVE_RECHECKS} move=${suspectedMove!.uci}`
+              );
+              hint = null;
+              // No fingerprint = the still picture is not held back as "already checked".
+              lastEscalatedFingerprintRef.current = null;
+              skipEscalationCooldownUpdate = true;
+            } else {
+              confirmPosition(step?.action !== 'give_up');
+              if (step) callLog?.note(`guard=${step.action} move=${suspectedMove!.uci}`);
+              hint =
+                'Cloud vision confirmed the current position while local neural tracking sees static uncertainty — kept baseline reference.';
+              resyncVerifiedCurrentPosKeyRef.current = verifiedPosKey;
+              lastEscalatedFingerprintRef.current = boardFp;
+            }
           } else {
             setDisposition('discarded_contradicted');
             hint =

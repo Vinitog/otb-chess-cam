@@ -107,6 +107,7 @@ export {
   shouldDeferEscalationForHalo,
   hasHighConfidenceNeuralMoveOrDesync,
   evaluateNeuralMoveOrDesync,
+  findNeuralLegalMove,
   collectKnownNeuralDoubts,
   evaluateLocalizedShadowVeto,
   isLocalizedShadowVetoedByNeural,

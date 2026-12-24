@@ -29,6 +29,7 @@ import {
 
 import type { ControllerCtx } from './context.ts';
 import { getKnownDoubts } from './knownDoubts.ts';
+import { recordSightings } from './replyGuard.ts';
 import type { VisionFrameContext } from '../../types/index.ts';
 import type { GameSyncStateMachine } from '../../core/gameSyncStateMachine.ts';
 
@@ -137,6 +138,7 @@ export function handleFrameObservation(ctx: ControllerCtx, scope: { cancelled: b
   if (isStillCleanFrame && hasConfidentBoardRead) {
     lastCleanFrameRef.current = { imageData, timestamp: obs.timestamp };
   }
+  if (isStillCleanFrame) recordSightings(ctx, obs);
   setLastObservation(obs);
   lastObservationRef.current = obs;
   setLastHeatmap(extractSquareHeatmap(obs));
@@ -265,7 +267,9 @@ export function handleFrameObservation(ctx: ControllerCtx, scope: { cancelled: b
       lastEscalatedFingerprintRef.current = null;
       lastEscalatedAtRef.current = Date.now() - 6000;
       uncertainSinceMsRef.current = null;
-      const cancelActs = sm.cancelPendingSend(obs.timestamp);
+      const cancelActs = sm.cancelPendingSend(obs.timestamp, {
+        reason: 'board_moved_after_cloud',
+      });
       if (cancelActs.length > 0) executeSyncActions(cancelActs);
       setSnapshot(sm.getSnapshot());
       return;

@@ -17,14 +17,25 @@ import type {
   GameSyncSnapshot,
 } from '../../../types/index.ts';
 import { STARTING_FEN, resolveUciMove, squareToIndex } from '../../../core/legalMoveTracker.ts';
-import { DEFAULT_SHADOW_VLM_MODEL, DEFAULT_VLM_MODEL } from '../../../cv/index.ts';
+import {
+  DEFAULT_SHADOW_VLM_MODEL,
+  DEFAULT_VLM_MODEL,
+  computeBoardFingerprint,
+  computeFingerprintDiff,
+  shouldAutoEscalateToVlm,
+} from '../../../cv/index.ts';
 import { fenToSyntheticProbs } from '../../../cv/simulatedEngine.ts';
 import { useControllerStore } from '../useControllerStore.ts';
 import { createControllerCtx, type ControllerCtx } from '../context.ts';
 import { AI_VISION_SETTINGS_STORAGE_KEY, loadSavedAiVisionSettings } from '../persistence.ts';
 import { runAiVisionTaskImpl } from '../aiVisionTask.ts';
+import {
+  findSuspectedMove,
+  MAX_SUSPECTED_MOVE_RECHECKS,
+  recordSightings,
+} from '../replyGuard.ts';
 import { runStartSetupCheckImpl } from '../setupCheck.ts';
-import { runAiDisambiguateImpl } from '../disambiguate.ts';
+import { MAX_REJECTED_MOVE_RETRIES, runAiDisambiguateImpl } from '../disambiguate.ts';
 
 const FEN_AFTER_E4 = 'rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1';
 const FEN_AFTER_E4_E5 = 'rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2';
@@ -753,6 +764,100 @@ describe('AI Vision Upgrade & Smart Manual Rescan', () => {
     });
   });
 
+  describe('a confident cloud move the phone rejects (Bxb8 in game maia3-1-1798098795314)', () => {
+    const FEN = '1r1q1rk1/3bbpp1/p4n1p/2p5/2BP1B2/P1N1PQ2/1P3PPP/1R2K2R w K - 0 15';
+    const BXB8 = {
+      mode: 'disambiguate',
+      verdict: 'matched_legal_move',
+      detectedUci: 'f4b8',
+      boardVisible: true,
+      handPresent: false,
+      orientation: 'white',
+      discrepancies: [],
+      suggestedHint: null,
+      confidence: 0.98,
+      issues: [],
+    };
+
+    /** The reading from the game: f4 clearly empty, and glare making b8 look empty as well. */
+    function setup(b8Empty: number, f4Empty = 1) {
+      const probs = fenToSyntheticProbs(resolveUciMove(FEN, 'f4b8')!.fenAfter, 0.02).map((r) => [...r]);
+      const set = (sq: string, empty: number, other: number) => {
+        const i = squareToIndex(sq);
+        probs[i] = probs[i].map((_, c) => (c === 0 ? empty : c === other ? 1 - empty : 0));
+      };
+      set('b8', b8Empty, 10);
+      set('f4', f4Empty, 3);
+      const diffScores = new Array<number>(64).fill(0.02);
+      diffScores[squareToIndex('b8')] = 0.87;
+      diffScores[squareToIndex('f4')] = 0.87;
+      const h = makeHarness(makeSnapshot({ currentFen: FEN }));
+      h.ctx.referenceFrameImageDataRef.current = fakeImage(50);
+      h.ctx.referenceFrameFenRef.current = FEN;
+      const logSpy = vi.fn();
+      h.ctx.recordVisionInvocation = logSpy;
+      const run = (response: Record<string, unknown> = BXB8) => {
+        mockVisionFetch(response);
+        return runAiDisambiguateImpl(h.ctx, h.frame, makeObs({ probs, diffScores }));
+      };
+      /** Would the frame loop ask again `ms` from now about this same, unchanged picture? */
+      const asksAgainAfter = (ms: number) => {
+        const fpDiff = computeFingerprintDiff(
+          h.ctx.lastEscalatedFingerprintRef.current,
+          computeBoardFingerprint(h.frame, VALID_CORNERS)
+        );
+        return shouldAutoEscalateToVlm({
+          enabled: true,
+          cameraActive: true,
+          tabVisible: true,
+          isBusy: false,
+          isHandPresent: false,
+          phase: 'YOUR_TURN',
+          uncertainDurationMs: ms,
+          nowMs: Date.now() + ms,
+          lastEscalatedAtMs: h.ctx.lastEscalatedAtRef.current,
+          frameDiffSinceLastEscalation: fpDiff,
+          cooldownMs: fpDiff >= 0.022 ? 2500 : 8000,
+        }).shouldRun;
+      };
+      return { ...h, logSpy, run, asksAgainAfter };
+    }
+
+    it('asks again after a few seconds on an unchanged picture, at most 3 times', async () => {
+      const h = setup(0.82);
+      for (let i = 1; i <= MAX_REJECTED_MOVE_RETRIES; i++) {
+        await h.run();
+        expect(h.logSpy.mock.lastCall![0]).toMatchObject({
+          disposition: 'discarded_contradicted',
+          details: expect.stringContaining(`rejected=destination_empty_neural retry=${i}/3`),
+        });
+        expect(h.asksAgainAfter(1000)).toBe(false);
+        expect(h.asksAgainAfter(3000)).toBe(true);
+      }
+      await h.run();
+      expect(h.logSpy.mock.lastCall![0].details).not.toContain('retry=');
+      expect(h.asksAgainAfter(60_000)).toBe(false);
+      // Asking again never loosens the check itself.
+      expect(h.sm.startPendingSendFromVlm).not.toHaveBeenCalled();
+    });
+
+    it('plays the move once the phone no longer contradicts it', async () => {
+      const h = setup(0.61);
+      await h.run();
+      expect(h.sm.startPendingSendFromVlm).toHaveBeenCalledWith('f4b8', expect.any(Number));
+    });
+
+    it('does not ask again when the cloud is less sure or the piece may not have left', async () => {
+      const unsure = setup(0.82);
+      await unsure.run({ ...BXB8, confidence: 0.9 });
+      expect(unsure.asksAgainAfter(60_000)).toBe(false);
+
+      const maybeStillThere = setup(0.82, 0.7);
+      await maybeStillThere.run();
+      expect(maybeStillThere.asksAgainAfter(60_000)).toBe(false);
+    });
+  });
+
   describe('one log entry per cloud call, with what happened to the answer', () => {
     const MATCHING_BOARD = {
       mode: 'resync',
@@ -928,6 +1033,212 @@ describe('AI Vision Upgrade & Smart Manual Rescan', () => {
       expect(cloud[0]).toMatchObject({ disposition: 'used_position', outcome: 'ok' });
       expect(cloud[0].localSignals.topNeuralSaw).toBe('b1:Empty:0.93,c3:wN:0.89');
       expect(ctx.knownDoubtBaselineRef.current?.doubts.has('b1:wN:Empty')).toBe(true);
+    });
+  });
+
+  // Rebuilt from the logged readings of the 2026-12-24 07:53 UTC game (the logs keep only the four
+  // strongest doubts per check, so the other squares are assumed to read correctly).
+  describe('reply guard: a move the phone has just seen is not saved away', () => {
+    const BEFORE_QD6 = '1q3rk1/3bbpp1/p4n1p/2p5/2BP4/P1N1PQ2/1P3PPP/1R3RK1 b - - 1 16';
+    const QD6 = resolveUciMove(BEFORE_QD6, 'b8d6')!;
+    const NE4 = resolveUciMove(QD6.fenAfter, 'c3e4')!;
+
+    /** The board after `fen`, with some squares misread as `[piece class index, probability]`. */
+    const read = (fen: string, misreads: Record<string, [number, number]> = {}) => {
+      const probs = fenToSyntheticProbs(fen, 0.02).map((r) => [...r]);
+      for (const [sq, [cls, p]] of Object.entries(misreads)) {
+        const i = squareToIndex(sq as never);
+        const was = probs[i].indexOf(Math.max(...probs[i]));
+        probs[i] = probs[i].map((_, c) => (c === cls ? p : c === was ? 1 - p : 0));
+      }
+      return probs;
+    };
+    const CHRONIC = { d7: [0, 0.86], d4: [0, 0.78] } as Record<string, [number, number]>;
+    const flat = () => new Array<number>(64).fill(0.05);
+    const see = (ctx: ControllerCtx, probs: number[][], frames = 3) => {
+      for (let i = 0; i < frames; i++) recordSightings(ctx, makeObs({ probs }));
+    };
+    const matches = (fen: string, confidence: number) => ({
+      mode: 'resync',
+      boardVisible: true,
+      handPresent: false,
+      orientation: 'white',
+      fenPlacement: fen.split(' ')[0],
+      matchesExpected: true,
+      discrepancies: [],
+      suggestedHint: null,
+      confidence,
+      issues: [],
+    });
+    const awaitingQd6 = () =>
+      makeSnapshot({
+        phase: 'AWAITING_OPPONENT_EXECUTION',
+        currentFen: BEFORE_QD6,
+        pendingOpponent: { move: QD6 } as never,
+      });
+
+    it('Ne4 played while Qd6 was being checked: keeps the earlier picture as BEFORE', async () => {
+      const { ctx, sm, frame: newer } = makeHarness(awaitingQd6());
+      const earlier = fakeImage(90);
+      ctx.referenceFrameImageDataRef.current = fakeImage(50);
+      ctx.referenceFrameFenRef.current = BEFORE_QD6;
+      ctx.ports.isLiveBoardStillMatchingAnalyzedFrame = vi.fn(() => false);
+      const logSpy = vi.fn();
+      ctx.recordVisionInvocation = logSpy;
+      ctx.runAiVisionTaskRef.current = (mode, trigger, opts) =>
+        runAiVisionTaskImpl(ctx, mode, trigger, opts);
+
+      const diffScores = flat();
+      for (const [sq, v] of [['b8', 1], ['c8', 0.99], ['d8', 0.96], ['c6', 0.95], ['d6', 0.9]] as const) {
+        diffScores[squareToIndex(sq)] = v;
+      }
+      const { fetchMock } = mockVisionFetch(matches(QD6.fenAfter, 0.9));
+      fetchMock.mockImplementationOnce(async () => {
+        // Ne4 happens while the first answer is on its way.
+        ctx.lastObservationRef.current = makeObs({
+          diffScores,
+          probs: read(NE4.fenAfter, CHRONIC),
+        });
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            latencyMs: 7000,
+            model: DEFAULT_VLM_MODEL,
+            mode: 'disambiguate',
+            boardVisible: true,
+            handPresent: false,
+            verdict: 'matched_opponent_move',
+            detectedUci: 'b8d6',
+            confidence: 0.97,
+            issues: [],
+            discrepancies: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      });
+
+      await runAiDisambiguateImpl(
+        ctx,
+        earlier,
+        makeObs({ diffScores, probs: read(QD6.fenAfter, { d7: [0, 0.76] }) })
+      );
+      await vi.waitFor(() => expect(logSpy).toHaveBeenCalledTimes(2));
+
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(sm.confirmOpponentMoveManually).toHaveBeenCalledTimes(1);
+      expect(ctx.ports.executeSyncActions).toHaveBeenCalledTimes(1);
+      const saved = vi.mocked(ctx.ports.executeSyncActions).mock.calls[0][1];
+      expect(saved).toBe(earlier);
+      expect(saved).not.toBe(newer);
+      expect(logSpy.mock.calls[1][0].details).toContain('guard=kept_earlier_before move=c3e4');
+      // The guard never plays the move itself.
+      expect(sm.startPendingSendFromVlm).not.toHaveBeenCalled();
+      expect(sm.confirmOpponentAndStartPendingSend).not.toHaveBeenCalled();
+    });
+
+    it('uses the newer picture when there is no reply, or the earlier one cannot vouch for it', async () => {
+      const VIEW = { orientation: 'white' as const, engineId: 'hybrid-neural' as const };
+      const same = { corners: VALID_CORNERS, ...VIEW };
+      const moved = { corners: VALID_CORNERS.map(([x, y]) => [x + 0.03, y]) as BoardCorners, ...VIEW };
+      const cases: Array<[string, number[][], { view: typeof same; probs: number[][] } | null]> = [
+        ['no reply yet', read(QD6.fenAfter, CHRONIC), { view: same, probs: read(QD6.fenAfter) }],
+        ['earlier picture has the reply too', read(NE4.fenAfter), { view: same, probs: read(NE4.fenAfter) }],
+        ['camera view changed since', read(NE4.fenAfter), { view: moved, probs: read(QD6.fenAfter) }],
+        ['no reading of the earlier picture', read(NE4.fenAfter), null],
+      ];
+      for (const [name, live, reading] of cases) {
+        const { ctx, frame } = makeHarness(awaitingQd6());
+        ctx.lastObservationRef.current = makeObs({ diffScores: flat(), probs: live });
+        mockVisionFetch(matches(QD6.fenAfter, 0.9));
+        await runAiVisionTaskImpl(ctx, 'resync', 'periodic', {
+          overrideFrame: frame,
+          fromAutoEscalation: true,
+          cleanAnchor: { frame: fakeImage(90), reading },
+        });
+        expect(vi.mocked(ctx.ports.executeSyncActions).mock.calls[0][1], name).toBe(frame);
+      }
+    });
+
+    async function resyncSaysMatches(ctx: ControllerCtx, frame: ImageData, fen: string, probs: number[][]) {
+      ctx.lastObservationRef.current = makeObs({ diffScores: flat(), probs });
+      mockVisionFetch(matches(fen, 0.95));
+      await runAiVisionTaskImpl(ctx, 'resync', 'periodic', {
+        overrideFrame: frame,
+        obs: ctx.lastObservationRef.current,
+        fromAutoEscalation: true,
+      });
+    }
+
+    it('flat picture, phone sees Ne4: asks again twice, then stops without learning it as a misread', async () => {
+      const { ctx, sm, frame } = makeHarness(makeSnapshot({ currentFen: QD6.fenAfter }));
+      const logSpy = vi.fn();
+      ctx.recordVisionInvocation = logSpy;
+      see(ctx, read(QD6.fenAfter, CHRONIC));
+
+      for (let n = 1; n <= MAX_SUSPECTED_MOVE_RECHECKS; n++) {
+        await resyncSaysMatches(ctx, frame, QD6.fenAfter, read(NE4.fenAfter, CHRONIC));
+        expect(logSpy).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            disposition: 'followup',
+            details: expect.stringContaining(`guard=recheck_${n}/2 move=c3e4`),
+          })
+        );
+        expect(ctx.resyncVerifiedCurrentPosKeyRef.current).toBeNull();
+        // Otherwise the unchanged picture would be held back as already checked.
+        expect(ctx.lastEscalatedFingerprintRef.current).toBeNull();
+      }
+      await resyncSaysMatches(ctx, frame, QD6.fenAfter, read(NE4.fenAfter, CHRONIC));
+      expect(logSpy.mock.lastCall![0]).toMatchObject({ disposition: 'used_position' });
+      expect(logSpy.mock.lastCall![0].details).toContain('guard=give_up');
+      expect(ctx.resyncVerifiedCurrentPosKeyRef.current).toContain(QD6.fenAfter);
+      expect(ctx.knownDoubtBaselineRef.current).toBeNull();
+      expect(sm.startPendingSendFromVlm).not.toHaveBeenCalled();
+    });
+
+    it('a doubt that outlives the position is learned as a misread after all', async () => {
+      const snap = makeSnapshot({ currentFen: QD6.fenAfter });
+      const { ctx, sm, frame } = makeHarness(snap);
+      see(ctx, read(QD6.fenAfter));
+      await resyncSaysMatches(ctx, frame, QD6.fenAfter, read(NE4.fenAfter));
+      expect(ctx.knownDoubtBaselineRef.current).toBeNull();
+
+      const h3 = resolveUciMove(QD6.fenAfter, 'h2h3')!;
+      const later = resolveUciMove(h3.fenAfter, 'f8e8')!.fenAfter;
+      sm.getSnapshot.mockReturnValue(makeSnapshot({ currentFen: later }));
+      await resyncSaysMatches(ctx, frame, later, read(resolveUciMove(later, 'c3e4')!.fenAfter));
+      expect([...ctx.knownDoubtBaselineRef.current!.doubts].sort()).toEqual([
+        'c3:wN:Empty',
+        'e4:Empty:wN',
+      ]);
+    });
+
+    it('05:17 UTC game: the all-game b1/c3 misread never triggers it, even right after recalibration', async () => {
+      const phantomNc3 = read(STARTING_FEN, { b1: [0, 0.93], c3: [2, 0.89] });
+      const { ctx, frame } = makeHarness(makeSnapshot({ currentFen: STARTING_FEN }));
+      const logSpy = vi.fn();
+      ctx.recordVisionInvocation = logSpy;
+      see(ctx, phantomNc3, 50);
+      await resyncSaysMatches(ctx, frame, STARTING_FEN, phantomNc3);
+      expect(logSpy.mock.lastCall![0]).toMatchObject({ disposition: 'used_position' });
+      expect(logSpy.mock.lastCall![0].details).not.toContain('guard=');
+
+      // Moving the corners forgets both the known misreads and the sightings.
+      ctx.cornersRef.current = VALID_CORNERS.map(([x, y]) => [x + 0.03, y]) as BoardCorners;
+      see(ctx, phantomNc3, 50);
+      ctx.resyncVerifiedCurrentPosKeyRef.current = null;
+      await resyncSaysMatches(ctx, frame, STARTING_FEN, phantomNc3);
+      expect(logSpy.mock.lastCall![0]).toMatchObject({ disposition: 'used_position' });
+      expect(logSpy.mock.lastCall![0].details).not.toContain('guard=');
+      expect(ctx.suspectedMoveRef.current).toBeNull();
+    });
+
+    it('one flickering frame is not proof that the piece was there', () => {
+      const { ctx } = makeHarness();
+      see(ctx, read(QD6.fenAfter), 2);
+      const reading = { view: { corners: VALID_CORNERS, orientation: 'white' as const, engineId: 'hybrid-neural' as const }, probs: read(NE4.fenAfter) };
+      expect(findSuspectedMove(ctx, [reading], QD6.fenAfter)).toBeNull();
+      see(ctx, read(QD6.fenAfter), 1);
+      expect(findSuspectedMove(ctx, [reading], QD6.fenAfter)?.uci).toBe('c3e4');
     });
   });
 });

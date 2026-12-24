@@ -1284,6 +1284,57 @@ describe('GameSyncStateMachine — Adversarial review regressions (C3/M2, C5, M1
     ).toBe(true);
   });
 
+  it('every cancel says why, with enough evidence to spot a false one', () => {
+    // Real game maia3-1-1798098795314, move 17: the saved "before" picture already had the knight
+    // on e4, so replaying Ne4 looked like taking it back.
+    const fen = '5rk1/3bbpp1/p2q1n1p/2p5/2BP4/P1N1PQ2/1P3PPP/1R3RK1 w - - 2 17';
+    const ne4 = resolveUciMove(fen, 'c3e4')!;
+    const nd5 = resolveUciMove(fen, 'c3d5')!;
+    const diffs = (changed: Partial<Record<SquareName, number>>) => {
+      const d = new Array<number>(64).fill(0.02);
+      for (const [sq, v] of Object.entries(changed)) d[squareToIndex(sq)] = v ?? 0;
+      return d;
+    };
+    const pendingNe4 = () => {
+      const cues: AudioCue[] = [];
+      const sm = new GameSyncStateMachine({}, { onAudioCue: (c) => cues.push(c) });
+      sm.startGame({ gameId: 'g-cancel-why', playerColor: 'w', initialFen: fen, nowMs: 0 });
+      for (const t of [100, 700, 1200]) {
+        sm.onObservation(obs(t, ne4.fenAfter, { diffScores: diffs({ c3: 0.8, e4: 0.8 }) }));
+      }
+      expect(sm.getSnapshot().phase).toBe('PENDING_SEND');
+      return { sm, why: () => cues.find((c) => c.type === 'SEND_CANCELED')?.details };
+    };
+
+    const falseCancel = pendingNe4();
+    for (const t of [1300, 1600]) {
+      falseCancel.sm.onObservation(obs(t, ne4.fenAfter, { diffScores: diffs({}) }));
+    }
+    expect(falseCancel.why()).toMatchObject({
+      reason: 'board_went_back',
+      source: 'local',
+      pendingMs: 400,
+      fenBefore: fen,
+      maxDiff: 0.02,
+    });
+    expect(falseCancel.why()?.pOnTarget).toBeGreaterThan(0.9);
+
+    const changedMind = pendingNe4();
+    changedMind.sm.onObservation(
+      obs(1300, nd5.fenAfter, { diffScores: diffs({ c3: 0.8, d5: 0.8 }) })
+    );
+    expect(changedMind.why()).toMatchObject({ reason: 'different_move', replacedBy: 'c3d5' });
+
+    const unclear = pendingNe4();
+    for (const t of [1300, 2400, 3400]) unclear.sm.onObservation(obs(t, STARTING_FEN));
+    expect(unclear.why()).toMatchObject({ reason: 'board_unclear' });
+    expect(unclear.why()?.boardRead).toBeTruthy();
+
+    const tapped = pendingNe4();
+    tapped.sm.cancelPendingSend(1500);
+    expect(tapped.why()).toMatchObject({ reason: 'user_tapped', pendingMs: 300 });
+  });
+
   it('auto-cancels PENDING_SEND back to YOUR_TURN on sustained MISMATCH/AMBIGUOUS instead of deadlocking halfway', () => {
     const submitted: string[] = [];
     const sm = new GameSyncStateMachine(
