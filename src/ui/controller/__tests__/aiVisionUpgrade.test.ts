@@ -1265,6 +1265,63 @@ describe('AI Vision Upgrade & Smart Manual Rescan', () => {
       }
     });
 
+    it('a suspected move that was taken back is not called a misread when it is played later', async () => {
+      const h3 = resolveUciMove(QD6.fenAfter, 'h2h3')!;
+      const later = resolveUciMove(h3.fenAfter, 'f8e8')!.fenAfter;
+      const played = read(resolveUciMove(later, 'c3e4')!.fenAfter);
+      for (const [unmovedReadings, expected] of [
+        [3, 'guard=recheck_1/2 move=c3e4'],
+        // Too few in a row: a flickering misread, not a piece that went back.
+        [2, 'guard=misread move=c3e4'],
+      ] as const) {
+        const { ctx, sm, frame } = makeHarness(makeSnapshot({ currentFen: QD6.fenAfter }));
+        const logSpy = vi.fn();
+        ctx.recordVisionInvocation = logSpy;
+        see(ctx, read(QD6.fenAfter));
+        await resyncSaysMatches(ctx, frame, QD6.fenAfter, read(NE4.fenAfter));
+        see(ctx, read(QD6.fenAfter), unmovedReadings);
+        see(ctx, played, 1);
+
+        sm.getSnapshot.mockReturnValue(makeSnapshot({ currentFen: later }));
+        await resyncSaysMatches(ctx, frame, later, played);
+        expect(logSpy.mock.lastCall![0].details, `${unmovedReadings}`).toContain(expected);
+      }
+    });
+
+    it('taking a move back does not buy extra checks in the same position', async () => {
+      const { ctx, frame } = makeHarness(makeSnapshot({ currentFen: QD6.fenAfter }));
+      const logSpy = vi.fn();
+      ctx.recordVisionInvocation = logSpy;
+      for (const expected of ['recheck_1/2', 'recheck_2/2', 'give_up']) {
+        see(ctx, read(QD6.fenAfter), 5);
+        await resyncSaysMatches(ctx, frame, QD6.fenAfter, read(NE4.fenAfter));
+        expect(logSpy.mock.lastCall![0].details).toContain(`guard=${expected}`);
+      }
+    });
+
+    it('a quick recapture is suspected after one reading of the piece that just arrived', () => {
+      const before = 'rnbqkbnr/ppp1pppp/8/3p4/4P3/2N5/PPPP1PPP/R1BQKBNR b KQkq - 1 2';
+      const taken = resolveUciMove(before, 'd5e4')!;
+      const recapture = resolveUciMove(taken.fenAfter, 'c3e4')!;
+      const view = { corners: VALID_CORNERS, orientation: 'white' as const, engineId: 'hybrid-neural' as const };
+      const reading = { view, probs: read(recapture.fenAfter) };
+      const { ctx } = makeHarness();
+      see(ctx, read(before));
+      expect(findSuspectedMove(ctx, [reading], taken.fenAfter)).toBeNull();
+      see(ctx, read(taken.fenAfter), 1);
+      expect(findSuspectedMove(ctx, [reading], taken.fenAfter)?.uci).toBe('c3e4');
+    });
+
+    it('a re-check is not blocked by an earlier check that settled the same position', async () => {
+      const { ctx } = makeHarness(makeSnapshot({ currentFen: QD6.fenAfter }));
+      see(ctx, read(QD6.fenAfter));
+      ctx.resyncVerifiedCurrentPosKeyRef.current = `game-1|${QD6.fenAfter}|`;
+      ctx.lastObservationRef.current = makeObs({ diffScores: flat(), probs: read(NE4.fenAfter) });
+      mockVisionFetch(matches(QD6.fenAfter, 0.95));
+      await runAiVisionTaskImpl(ctx, 'resync', 'manual');
+      expect(ctx.resyncVerifiedCurrentPosKeyRef.current).toBeNull();
+    });
+
     it('a rescan the player asked for always gets an answer; automatic checks stay quiet', async () => {
       const cases = [
         ['manual', true, 'A move from c3 to e4 may have been played — checking again.'],

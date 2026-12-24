@@ -704,6 +704,8 @@ export async function runAiVisionTaskImpl(
                       settings.autoEscalateOnUncertain ? 'checking again.' : 'scan again to confirm.'
                     }`
                   : null;
+              // An earlier check may have settled this position. That would block the next check.
+              resyncVerifiedCurrentPosKeyRef.current = null;
               // No fingerprint = the still picture is not held back as "already checked".
               lastEscalatedFingerprintRef.current = null;
               skipEscalationCooldownUpdate = true;
