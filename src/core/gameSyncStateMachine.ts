@@ -14,6 +14,7 @@ import {
   type PendingOutgoingMove,
   type PlatformEvent,
   type PlayerColor,
+  type SendCancelReason,
   type SyncPhase,
 } from '../types/index.ts';
 import {
@@ -1024,7 +1025,7 @@ export class GameSyncStateMachine {
           // Allowed for both local AND VLM pending moves!
           if (verify.kind === 'MATCH_EXPECTED' && !isPoisonedComboVlm) {
             if (!this.isPendingStayConfirmed(nowMs)) break;
-            const canceledMove = this.pendingOutgoing.move;
+            const canceled = this.pendingOutgoing;
             this.pendingOutgoing = null;
             this.comboBaseFen = null;
             this.comboOpponentMove = null;
@@ -1038,17 +1039,7 @@ export class GameSyncStateMachine {
             this.tracker.resetStability();
             this.requestReferenceFrame(actions);
             this.transitionTo('YOUR_TURN', actions);
-            this.emitAudio(
-              {
-                type: 'SEND_CANCELED',
-                text: `Canceled ${canceledMove.spokenShort}`,
-                priority: 'high',
-                timestamp: nowMs,
-                uci: canceledMove.uci,
-                san: canceledMove.san,
-              },
-              actions
-            );
+            this.emitSendCanceled(canceled, 'board_went_back', nowMs, actions, { observation });
             break;
           }
 
@@ -1061,7 +1052,7 @@ export class GameSyncStateMachine {
             verify.playerReplyCandidate &&
             verify.playerReplyCandidate.move.uci !== this.pendingOutgoing.move.uci
           ) {
-            const canceledMove = this.pendingOutgoing.move;
+            const canceled = this.pendingOutgoing;
             this.pendingOutgoing = null;
             this.canceledComboReplyUci = null;
             this.canceledPendingUci = null;
@@ -1072,17 +1063,10 @@ export class GameSyncStateMachine {
             this.stabilityProgress = 0;
             this.tracker.resetStability();
             this.transitionTo('YOUR_TURN', actions);
-            this.emitAudio(
-              {
-                type: 'SEND_CANCELED',
-                text: `Canceled ${canceledMove.spokenShort}`,
-                priority: 'high',
-                timestamp: nowMs,
-                uci: canceledMove.uci,
-                san: canceledMove.san,
-              },
-              actions
-            );
+            this.emitSendCanceled(canceled, 'different_move', nowMs, actions, {
+              observation,
+              replacedBy: verify.playerReplyCandidate.move.uci,
+            });
             break;
           }
 
@@ -1093,7 +1077,7 @@ export class GameSyncStateMachine {
             verify.kind === 'PARTIAL_CASTLE' ||
             (!isVlmPending && (verify.kind === 'MISMATCH' || verify.kind === 'NO_DATA'))
           ) {
-            this.handlePendingInvalidBoard(nowMs, actions);
+            this.handlePendingInvalidBoard(nowMs, actions, observation, verify.kind);
             break;
           }
 
@@ -1113,7 +1097,7 @@ export class GameSyncStateMachine {
 
           if (evaluation.kind === 'STAY' && !isFlatDiffPoisonedStay) {
             if (!this.isPendingStayConfirmed(nowMs)) break;
-            const canceledMove = this.pendingOutgoing.move;
+            const canceled = this.pendingOutgoing;
             this.pendingOutgoing = null;
             this.canceledPendingUci = null;
             this.undoAccumulatedMs = 0;
@@ -1123,17 +1107,7 @@ export class GameSyncStateMachine {
             this.stabilityProgress = 0;
             this.tracker.resetStability();
             this.transitionTo('YOUR_TURN', actions);
-            this.emitAudio(
-              {
-                type: 'SEND_CANCELED',
-                text: `Canceled ${canceledMove.spokenShort}`,
-                priority: 'high',
-                timestamp: nowMs,
-                uci: canceledMove.uci,
-                san: canceledMove.san,
-              },
-              actions
-            );
+            this.emitSendCanceled(canceled, 'board_went_back', nowMs, actions, { observation });
             break;
           }
 
@@ -1145,7 +1119,7 @@ export class GameSyncStateMachine {
             evaluation.bestCandidate &&
             evaluation.bestCandidate.move.uci !== this.pendingOutgoing.move.uci
           ) {
-            const canceledMove = this.pendingOutgoing.move;
+            const canceled = this.pendingOutgoing;
             this.pendingOutgoing = null;
             this.canceledPendingUci = null;
             this.undoAccumulatedMs = 0;
@@ -1155,17 +1129,10 @@ export class GameSyncStateMachine {
             this.stabilityProgress = 0;
             this.tracker.resetStability();
             this.transitionTo('YOUR_TURN', actions);
-            this.emitAudio(
-              {
-                type: 'SEND_CANCELED',
-                text: `Canceled ${canceledMove.spokenShort}`,
-                priority: 'high',
-                timestamp: nowMs,
-                uci: canceledMove.uci,
-                san: canceledMove.san,
-              },
-              actions
-            );
+            this.emitSendCanceled(canceled, 'different_move', nowMs, actions, {
+              observation,
+              replacedBy: evaluation.bestCandidate.move.uci,
+            });
             break;
           }
 
@@ -1178,7 +1145,7 @@ export class GameSyncStateMachine {
                 evaluation.kind === 'AMBIGUOUS' ||
                 evaluation.kind === 'NO_DATA'))
           ) {
-            this.handlePendingInvalidBoard(nowMs, actions);
+            this.handlePendingInvalidBoard(nowMs, actions, observation, evaluation.kind);
             break;
           }
 
@@ -1620,11 +1587,15 @@ export class GameSyncStateMachine {
    */
   public cancelPendingSend(
     nowMs = Date.now(),
-    { holdMove = true }: { holdMove?: boolean } = {}
+    {
+      holdMove = true,
+      reason = 'user_tapped',
+    }: { holdMove?: boolean; reason?: SendCancelReason } = {}
   ): GameSyncOutputAction[] {
     const actions: GameSyncOutputAction[] = [];
     if (this.phase === 'PENDING_SEND' && this.pendingOutgoing) {
-      const move = this.pendingOutgoing.move;
+      const canceled = this.pendingOutgoing;
+      const move = canceled.move;
       const wasCombo = Boolean(this.comboBaseFen && this.comboOpponentMove);
       this.pendingOutgoing = null;
       this.undoAccumulatedMs = 0;
@@ -1649,17 +1620,7 @@ export class GameSyncStateMachine {
         this.canceledPendingUci = holdMove ? move.uci : null;
       }
       this.transitionTo('YOUR_TURN', actions);
-      this.emitAudio(
-        {
-          type: 'SEND_CANCELED',
-          text: `Canceled ${move.spokenShort}`,
-          priority: 'high',
-          timestamp: nowMs,
-          uci: move.uci,
-          san: move.san,
-        },
-        actions
-      );
+      this.emitSendCanceled(canceled, reason, nowMs, actions);
       this.notifyStateChange();
     }
     return actions;
@@ -1820,9 +1781,50 @@ export class GameSyncStateMachine {
     return true;
   }
 
+  /** Announce a cancelled move, with the evidence needed to explain it from the logs afterwards. */
+  private emitSendCanceled(
+    canceled: PendingOutgoingMove,
+    reason: SendCancelReason,
+    nowMs: number,
+    actions: GameSyncOutputAction[],
+    context: { observation?: BoardObservation; boardRead?: string; replacedBy?: string } = {}
+  ): void {
+    const { move } = canceled;
+    const { probs, diffScores } = context.observation ?? {};
+    const from = squareToIndex(move.from);
+    const to = squareToIndex(move.to);
+    this.emitAudio(
+      {
+        type: 'SEND_CANCELED',
+        text: `Canceled ${move.spokenShort}`,
+        priority: 'high',
+        timestamp: nowMs,
+        uci: move.uci,
+        san: move.san,
+        details: {
+          reason,
+          source: canceled.source ?? 'local',
+          pendingMs: Math.max(0, nowMs - canceled.enteredAtMs),
+          fenBefore: move.fenBefore,
+          boardRead: context.boardRead,
+          replacedBy: context.replacedBy,
+          fromDiff: diffScores?.[from],
+          toDiff: diffScores?.[to],
+          maxDiff: diffScores?.length ? Math.max(...diffScores) : undefined,
+          pStillOnOrigin: probs?.[from]?.[fenToBoardClasses(move.fenBefore)[from]],
+          // High here with `board_went_back` means a false alarm: the piece never left.
+          pOnTarget: probs?.[to]?.[fenToBoardClasses(move.fenAfter)[to]],
+        },
+      },
+      actions
+    );
+  }
+
   private handlePendingInvalidBoard(
     nowMs: number,
-    actions: GameSyncOutputAction[]
+    actions: GameSyncOutputAction[],
+    observation: BoardObservation,
+    boardRead: string
   ): void {
     if (!this.pendingOutgoing) return;
     this.undoPausedByInvalidBoard = true;
@@ -1838,7 +1840,7 @@ export class GameSyncStateMachine {
 
     const cancelAfterMs = this.config.pendingInvalidCancelMs ?? 2000;
     if (cancelAfterMs > 0 && nowMs - this.undoInvalidBoardSinceMs >= cancelAfterMs) {
-      const canceledMove = this.pendingOutgoing.move;
+      const canceled = this.pendingOutgoing;
       this.pendingOutgoing = null;
       this.canceledComboReplyUci = null;
       this.canceledPendingUci = null;
@@ -1849,17 +1851,7 @@ export class GameSyncStateMachine {
       this.stabilityProgress = 0;
       this.tracker.resetStability();
       this.transitionTo('YOUR_TURN', actions);
-      this.emitAudio(
-        {
-          type: 'SEND_CANCELED',
-          text: `Canceled ${canceledMove.spokenShort}`,
-          priority: 'high',
-          timestamp: nowMs,
-          uci: canceledMove.uci,
-          san: canceledMove.san,
-        },
-        actions
-      );
+      this.emitSendCanceled(canceled, 'board_unclear', nowMs, actions, { observation, boardRead });
     }
   }
 

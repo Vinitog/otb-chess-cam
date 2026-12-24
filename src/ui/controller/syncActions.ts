@@ -4,6 +4,7 @@ import type {
 } from '../../types/index.ts';
 import {
   clientTelemetry,
+  type TelemetryData,
 } from '../../platform/clientTelemetry.ts';
 import {
   hasObservationBoardChange,
@@ -60,6 +61,13 @@ export function applySyncActions(
   for (const action of actions) {
     switch (action.type) {
       case 'AUDIO_CUE': {
+        if (action.cue.type === 'SEND_CANCELED') {
+          clientTelemetry.record('send_canceled', {
+            uci: action.cue.uci,
+            engineId: ctx.engineIdRef.current,
+            ...(action.cue.details as TelemetryData | undefined),
+          });
+        }
         const obs = lastObservationRef.current;
         const obsHasBoardChange = hasObservationBoardChange(obs, snap.currentFen);
         const aiEscalationActive = aiVisionSettingsRef.current.autoEscalateOnUncertain;
@@ -138,6 +146,8 @@ export function applySyncActions(
         const adapter = getActivePlatform();
         const submitGameId = snap.gameId;
         const submittedUci = action.uci.trim().toLowerCase();
+        // The suspected move was real. Seeing it again later is a new move, not a misread.
+        if (ctx.suspectedMoveRef.current?.uci === submittedUci) ctx.suspectedMoveRef.current = null;
         const submitStartedAt = Date.now();
         void adapter.submitMove(action.uci).catch((err) => {
           const reason = err instanceof Error ? err.message : String(err);

@@ -9,9 +9,6 @@ import {
   buildVlmLocalSignals,
   computeBoardFingerprint,
   computeFingerprintDiff,
-  computePerspectiveLeanAxis,
-  encodeBoardExpectedVsLiveForVlm,
-  encodeFrameForVlm,
   evaluateStartBoardSetup,
   inferUprightPanelOrientation,
   isConvexQuad,
@@ -28,6 +25,7 @@ import {
   MAX_SHADOW_LOG_ENTRIES,
 } from './persistence.ts';
 
+import { buildFullBoardPhotos } from './cloudPhotos.ts';
 import type { ControllerCtx } from './context.ts';
 import { getKnownDoubts, rememberConfirmedDoubts, snapshotDoubts } from './knownDoubts.ts';
 import { startVisionCallLog, type VisionCallLog } from './visionCallLog.ts';
@@ -269,16 +267,7 @@ export async function runStartSetupCheckImpl(
   const cloudStartMs = Date.now();
   let callLog: VisionCallLog | null = null;
   try {
-    const diagramRes = hasValidCorners
-      ? encodeBoardExpectedVsLiveForVlm(expectedFen, frameImg, activeCorners, {
-          maxPanelDim: 720,
-          quality: 0.87,
-          showSquareLabels: true,
-        })
-      : null;
-    const imageBase64 = diagramRes
-      ? diagramRes.dataUrl
-      : encodeFrameForVlm(frameImg, 768, 0.82);
+    const photos = buildFullBoardPhotos(ctx, expectedFen, frameImg, activeCorners);
     const expectedOrientation = hasValidCorners
       ? inferUprightPanelOrientation(
           activeCorners,
@@ -301,14 +290,7 @@ export async function runStartSetupCheckImpl(
     });
     const resp = await requestVisionProxy({
       mode: 'resync',
-      imageBase64,
-      hasGridOverlay: hasValidCorners,
-      hasExpectedDiagram: diagramRes?.hasExpectedDiagram ?? false,
-      diagramLayout: diagramRes?.diagramLayout,
-      perspectiveLeanAxis: hasValidCorners
-        ? (diagramRes?.perspectiveLeanAxis ??
-          computePerspectiveLeanAxis(activeCorners, frameImg.width, frameImg.height))
-        : undefined,
+      ...photos.fields,
       expectedFen,
       expectedOrientation,
       triggerReason,
@@ -323,7 +305,7 @@ export async function runStartSetupCheckImpl(
         model: resp.model,
         details,
       });
-    logAnswer('ok', `conf=${resp.confidence.toFixed(2)}`);
+    logAnswer('ok', `conf=${resp.confidence.toFixed(2)} ${photos.note}`);
     const shadowEntry = buildShadowLogEntry(resp);
     if (shadowEntry) {
       setShadowComparisonLog((prev) => {

@@ -145,6 +145,8 @@ interface OpenRouterCallParams {
   mode: VisionProxyMode;
   userPrompt: string;
   imageDataUrl: string;
+  cleanImageDataUrl?: string;
+  labelStyle?: 'edge' | 'every_square';
   fallbackOrientation: 'white' | 'black';
   reasoningEffort: 'minimal' | 'low' | 'medium';
   allowedUcis?: ReadonlySet<string>;
@@ -287,15 +289,22 @@ async function callOpenRouterOnce(params: OpenRouterCallParams): Promise<OpenRou
         reasoning: { effort: params.reasoningEffort },
         response_format: { type: 'json_object' },
         messages: [
-          { role: 'system', content: buildSystemPrompt(params.mode, params.perspectiveLeanAxis) },
+          { role: 'system', content: buildSystemPrompt(params.mode, params.perspectiveLeanAxis, params.labelStyle) },
           {
             role: 'user',
             content: [
               { type: 'text', text: params.userPrompt },
+              ...(params.cleanImageDataUrl ? [{ type: 'text', text: 'IMAGE 1 (labelled):' }] : []),
               {
                 type: 'image_url',
                 image_url: { url: params.imageDataUrl },
               },
+              ...(params.cleanImageDataUrl
+                ? [
+                    { type: 'text', text: 'IMAGE 2 (clean):' },
+                    { type: 'image_url', image_url: { url: params.cleanImageDataUrl } },
+                  ]
+                : []),
             ],
           },
         ],
@@ -723,6 +732,8 @@ export function createVisionProxyHandler(deps: VisionProxyHandlerDeps = {}) {
           mode: inferModeFromPath(reqPath, bodyObj.mode),
           imageBase64: bodyObj.imageBase64,
           imageDataUrl: bodyObj.imageDataUrl,
+          cleanImageBase64: bodyObj.cleanImageBase64,
+          labelStyle: bodyObj.labelStyle,
           model: bodyObj.model,
           shadowModel: bodyObj.shadowModel,
           expectedFen: bodyObj.expectedFen,
@@ -771,6 +782,8 @@ export function createVisionProxyHandler(deps: VisionProxyHandlerDeps = {}) {
       hasExpectedDiagram: payload.hasExpectedDiagram,
       perspectiveLeanAxis: payload.perspectiveLeanAxis,
       diagramLayout: payload.diagramLayout,
+      labelStyle: payload.labelStyle,
+      hasCleanPhoto: Boolean(payload.cleanImageDataUrl),
     });
     const fallbackOrientation = payload.expectedOrientation ?? 'white';
     // Use low effort across calibrate, disambiguate, resync, and calibrate_and_sync
@@ -794,6 +807,8 @@ export function createVisionProxyHandler(deps: VisionProxyHandlerDeps = {}) {
         mode: payload.mode,
         userPrompt,
         imageDataUrl: payload.imageDataUrl,
+        cleanImageDataUrl: payload.cleanImageDataUrl,
+        labelStyle: payload.labelStyle,
         fallbackOrientation,
         reasoningEffort,
         allowedUcis,
@@ -866,6 +881,8 @@ export function createVisionProxyHandler(deps: VisionProxyHandlerDeps = {}) {
       mode: payload.mode,
       userPrompt,
       imageDataUrl: payload.imageDataUrl,
+      cleanImageDataUrl: payload.cleanImageDataUrl,
+      labelStyle: payload.labelStyle,
       fallbackOrientation,
       reasoningEffort,
       allowedUcis,
@@ -885,6 +902,10 @@ export function createVisionProxyHandler(deps: VisionProxyHandlerDeps = {}) {
       expectedOrientation: payload.expectedOrientation ?? null,
       pendingOpponentMove: payload.pendingOpponentMove ?? null,
       changedSquaresHint: payload.changedSquaresHint ?? null,
+      labelStyle: payload.labelStyle ?? null,
+      hasCleanPhoto: Boolean(payload.cleanImageDataUrl),
+      imageChars: payload.imageDataUrl.length,
+      cleanImageChars: payload.cleanImageDataUrl?.length ?? 0,
       hasBeforeAfterSplit: payload.hasBeforeAfterSplit ?? false,
       hasGridOverlay: payload.hasGridOverlay ?? false,
       hasExpectedDiagram: payload.hasExpectedDiagram ?? false,
@@ -1000,6 +1021,7 @@ export function createVisionProxyHandler(deps: VisionProxyHandlerDeps = {}) {
       const debugUri = await saveDebugCaptureImpl({
         requestId,
         imageDataUrl: payload.imageDataUrl,
+        cleanImageDataUrl: payload.cleanImageDataUrl,
         metadata: logRecord,
       });
 
@@ -1117,6 +1139,7 @@ export function createVisionProxyHandler(deps: VisionProxyHandlerDeps = {}) {
       const promotedDebugUri = await saveDebugCaptureImpl({
         requestId,
         imageDataUrl: payload.imageDataUrl,
+        cleanImageDataUrl: payload.cleanImageDataUrl,
         metadata: promotedRecord,
       });
 
@@ -1137,6 +1160,7 @@ export function createVisionProxyHandler(deps: VisionProxyHandlerDeps = {}) {
     const errorDebugUri = await saveDebugCaptureImpl({
       requestId,
       imageDataUrl: payload.imageDataUrl,
+      cleanImageDataUrl: payload.cleanImageDataUrl,
       metadata: primaryErrorDiagnostics,
     });
 

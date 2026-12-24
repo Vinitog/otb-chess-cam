@@ -28,7 +28,7 @@ export interface DoubtSnapshot {
   probs: NonNullable<BoardObservation['probs']>;
 }
 
-type DoubtCtx = Pick<
+export type DoubtCtx = Pick<
   ControllerCtx,
   'cornersRef' | 'orientationRef' | 'engineIdRef' | 'knownDoubtBaselineRef'
 >;
@@ -37,7 +37,7 @@ const MAX_OBS_AGE_MS = 2500;
 /** Corner jitter below this is the same view; recalibration that matters moves them further. */
 const SAME_VIEW_MAX_CORNER_SHIFT = 0.006;
 
-function currentView(ctx: DoubtCtx): DoubtView {
+export function currentView(ctx: DoubtCtx): DoubtView {
   return {
     corners: ctx.cornersRef.current,
     orientation: ctx.orientationRef.current,
@@ -45,7 +45,7 @@ function currentView(ctx: DoubtCtx): DoubtView {
   };
 }
 
-function isSameView(a: DoubtView, b: DoubtView): boolean {
+export function isSameView(a: DoubtView, b: DoubtView): boolean {
   return (
     a.orientation === b.orientation &&
     a.engineId === b.engineId &&

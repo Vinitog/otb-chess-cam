@@ -63,6 +63,7 @@ import {
 } from './cameraUtils.ts';
 
 import { useControllerStore } from './controller/useControllerStore.ts';
+import { rememberFullFrame } from './controller/cloudPhotos.ts';
 import { createControllerCtx, type ControllerCtx } from './controller/context.ts';
 import { applySyncActions } from './controller/syncActions.ts';
 import { runAiVisionTaskImpl } from './controller/aiVisionTask.ts';
@@ -74,6 +75,7 @@ import {
   handlePlatformEvent as applyPlatformEvent,
 } from './controller/platformEvents.ts';
 import { runSyncTick } from './controller/tickLoop.ts';
+import type { CleanAnchor } from './controller/replyGuard.ts';
 import {
   DEFAULT_BOARD_SETUP_CHECK,
   DEFAULT_NEURAL_PROGRESS,
@@ -178,6 +180,7 @@ export function useOtbGameController(): OtbGameController {
     hasCalibratedWithAiRef,
     lastObservationRef,
     lastCleanFrameRef,
+    fullFramesRef,
     referenceFrameImageDataRef,
     referenceFrameFenRef,
     uncertainSinceMsRef,
@@ -190,6 +193,8 @@ export function useOtbGameController(): OtbGameController {
     consecutiveResyncMismatchRef,
     resyncVerifiedCurrentPosKeyRef,
     knownDoubtBaselineRef,
+    squareSightingsRef,
+    suspectedMoveRef,
     haloHoldStartedAtMsRef,
     prevHaloGrayRef,
     sawHandSinceRefCaptureRef,
@@ -775,7 +780,8 @@ export function useOtbGameController(): OtbGameController {
     return () => window.clearInterval(timer);
   }, [ctx]);
 
-  // Capture current video frame into an ImageData object (capped at 720p)
+  // Capture current video frame into an ImageData object (capped at 720p). The phone's vision is
+  // tuned to this size; cloud checks use the full-size twin kept by rememberFullFrame.
   const captureCurrentFrameImageData = useCallback((): ImageData | null => {
     const video = captureVideoRef.current;
     if (!video || video.readyState < 2 || video.videoWidth <= 0 || video.videoHeight <= 0) {
@@ -799,8 +805,10 @@ export function useOtbGameController(): OtbGameController {
     const canvasCtx = canvas.getContext('2d', { willReadFrequently: true });
     if (!canvasCtx) return null;
     canvasCtx.drawImage(video, 0, 0, w, h);
-    return canvasCtx.getImageData(0, 0, w, h);
-  }, []);
+    const small = canvasCtx.getImageData(0, 0, w, h);
+    rememberFullFrame(ctx, small, video);
+    return small;
+  }, [ctx]);
 
   // Vision processing loop: ~12 FPS (~85ms) for camera engines
   useEffect(() => {
@@ -876,6 +884,7 @@ export function useOtbGameController(): OtbGameController {
     streamRef.current = null;
     referenceFrameImageDataRef.current = null;
     referenceFrameFenRef.current = null;
+    fullFramesRef.current = { slots: [], cloudFrames: [] };
     if (captureVideoRef.current) {
       captureVideoRef.current.srcObject = null;
     }
@@ -887,7 +896,10 @@ export function useOtbGameController(): OtbGameController {
     // Never let a PENDING_SEND countdown blindly commit after the camera stopped or disconnected.
     const sm = stateMachineRef.current;
     if (sm && sm.getSnapshot().phase === 'PENDING_SEND') {
-      const actions = sm.cancelPendingSend(Date.now(), { holdMove: false });
+      const actions = sm.cancelPendingSend(Date.now(), {
+        holdMove: false,
+        reason: 'camera_stopped',
+      });
       if (actions.length > 0) executeSyncActions(actions);
       syncSnapshot();
     }
@@ -1423,6 +1435,7 @@ export function useOtbGameController(): OtbGameController {
         fromAutoEscalation?: boolean;
         localSignals?: VlmLocalSignals;
         obs?: BoardObservation | null;
+        cleanAnchor?: CleanAnchor | null;
       }) => runAiVisionTaskImpl(ctx, mode, trigger, opts),
     [ctx]
   );
@@ -2136,6 +2149,8 @@ export function useOtbGameController(): OtbGameController {
     consecutiveResyncMismatchRef.current = 0;
     resyncVerifiedCurrentPosKeyRef.current = null;
     knownDoubtBaselineRef.current = null;
+    squareSightingsRef.current = null;
+    suspectedMoveRef.current = null;
     pendingVlmCommitRef.current = null;
     lastCleanFrameRef.current = null;
     pendingStartSetupCheckGameIdRef.current = null;

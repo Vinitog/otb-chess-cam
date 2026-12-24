@@ -1,10 +1,12 @@
-import type {
-  BoardObservation,
-  MoveDetail,
+import {
+  PieceClassIndex,
+  type BoardObservation,
+  type MoveDetail,
 } from '../../types/index.ts';
 import {
   enumerateLegalMoves,
   resolveUciMove,
+  squareToIndex,
 } from '../../core/legalMoveTracker.ts';
 import {
   expandPieceCodesInText,
@@ -15,8 +17,6 @@ import {
   computeBoardFingerprint,
   computeFingerprintDiff,
   computeObservationSquareChangeScores,
-  computePerspectiveLeanAxis,
-  encodeBoardComparisonForVlm,
   extractDisambiguationChangedSquares,
   hasUnexplainedExtraBoardChange,
   inferUprightPanelOrientation,
@@ -35,9 +35,20 @@ import {
   MAX_SHADOW_LOG_ENTRIES,
 } from './persistence.ts';
 
+import { buildBeforeAfterPhotos } from './cloudPhotos.ts';
 import type { ControllerCtx } from './context.ts';
-import { getKnownDoubts } from './knownDoubts.ts';
+import { getKnownDoubts, snapshotDoubts } from './knownDoubts.ts';
+import type { CleanAnchor } from './replyGuard.ts';
 import { startVisionCallLog, type VisionCallLog } from './visionCallLog.ts';
+
+/**
+ * A cloud move is asked about again when the cloud was at least this sure, the phone sees the piece
+ * gone from its old square, and only the phone's "new square looks empty" stood in the way.
+ * Bounded, because each re-check is a paid cloud call.
+ */
+const RETRY_MIN_CLOUD_CONFIDENCE = 0.95;
+const RETRY_MIN_ORIGIN_EMPTY = 0.9;
+export const MAX_REJECTED_MOVE_RETRIES = 3;
 
 /**
  * VLM disambiguation of an uncertain opponent / player move from a single frame, verified against the local diff before committing.
@@ -73,6 +84,7 @@ export async function runAiDisambiguateImpl(
     lastAiSpokenMismatchFpRef,
     consecutiveUnchangedRef,
     consecutiveResyncMismatchRef,
+    rejectedCloudMoveRetryRef,
     haloHoldStartedAtMsRef,
     prevHaloGrayRef,
     sawHandSinceRefCaptureRef,
@@ -112,6 +124,9 @@ export async function runAiDisambiguateImpl(
     setAiVisionError(null);
   }
 
+  // Taken now, so the reading is stored with the camera view it was made in.
+  const frameReading = snapshotDoubts(ctx, obs);
+  let cleanAnchor: CleanAnchor | null = null;
   let shouldTriggerFollowUpResync = false;
   let followUpResyncMode: 'resync' | 'calibrate_and_sync' = 'resync';
   let followUpResyncReason = 'followup_resync_extra_diff';
@@ -119,11 +134,11 @@ export async function runAiDisambiguateImpl(
   let skipEscalationCooldownUpdate = false;
   let callLog: VisionCallLog | null = null;
   try {
-    const { dataUrl, hasBeforeAfterSplit } = encodeBoardComparisonForVlm(
+    const photos = buildBeforeAfterPhotos(
+      ctx,
       referenceFrameImageDataRef.current,
       frameImg,
-      cornersRef.current,
-      { showSquareLabels: true }
+      cornersRef.current
     );
 
     const pendingMove = snap.pendingOpponent?.move ?? null;
@@ -144,9 +159,6 @@ export async function runAiDisambiguateImpl(
           orientationRef.current
         )
       : orientationRef.current;
-    const perspectiveLeanAxis = hasValidCorners
-      ? computePerspectiveLeanAxis(cornersRef.current, frameImg.width, frameImg.height)
-      : undefined;
 
     const disambiguateReason =
       opts?.triggerReason ??
@@ -168,10 +180,7 @@ export async function runAiDisambiguateImpl(
     });
     const resp = await requestVisionProxy({
       mode: 'disambiguate',
-      imageBase64: dataUrl,
-      hasBeforeAfterSplit,
-      hasGridOverlay: hasValidCorners,
-      perspectiveLeanAxis,
+      ...photos.fields,
       expectedFen: snap.currentFen,
       expectedOrientation: panelExpectedOrientation,
       pendingOpponentMove: pendingMove
@@ -193,6 +202,7 @@ export async function runAiDisambiguateImpl(
       model: resp.model,
       details: `verdict=${resp.verdict ?? 'none'}${resp.detectedUci ? ` uci=${resp.detectedUci}` : ''}`,
     });
+    callLog.note(photos.note);
 
     const shadowEntry = buildShadowLogEntry(resp);
     if (shadowEntry) {
@@ -418,6 +428,9 @@ export async function runAiDisambiguateImpl(
         hint = 'Verifying full board state...';
         sm.deferOpponentRepeat(Date.now());
         shouldTriggerFollowUpResync = true;
+        // The opponent's move is in this frame. If the player replies before the follow-up looks,
+        // this frame is still a clean BEFORE for that reply.
+        cleanAnchor = { frame: frameImg, reading: frameReading };
         if (trigger === 'manual') {
           followUpResyncTrigger = 'manual';
           followUpResyncReason = 'manual_rescan_fallback_needs_resync';
@@ -520,6 +533,7 @@ export async function runAiDisambiguateImpl(
           callLog.disposition = diffCheck.supported
             ? 'discarded_low_confidence'
             : 'discarded_contradicted';
+          if (!diffCheck.supported) callLog.note(`rejected=${diffCheck.reason}`);
           syncKind = 'matched_current';
           matchedLegalMove = null;
           hint = null;
@@ -529,6 +543,27 @@ export async function runAiDisambiguateImpl(
             followUpResyncTrigger = 'manual';
             followUpResyncReason = 'manual_rescan_fallback_unverified';
             skipEscalationCooldownUpdate = true;
+          } else if (
+            diffCheck.reason === 'destination_empty_neural' &&
+            resp.confidence >= RETRY_MIN_CLOUD_CONFIDENCE &&
+            (obs.probs?.[squareToIndex(resolved.from)]?.[PieceClassIndex.Empty] ?? 0) >=
+              RETRY_MIN_ORIGIN_EMPTY
+          ) {
+            // The piece has clearly left, and only the phone's read of its new square disagrees.
+            // Look again shortly even though the picture has not changed. The same checks apply.
+            const posKey = `${latestSnap.gameId ?? ''}|${latestSnap.currentFen}`;
+            const spent =
+              rejectedCloudMoveRetryRef.current?.posKey === posKey
+                ? rejectedCloudMoveRetryRef.current.count
+                : 0;
+            if (spent < MAX_REJECTED_MOVE_RETRIES) {
+              rejectedCloudMoveRetryRef.current = { posKey, count: spent + 1 };
+              callLog.note(`retry=${spent + 1}/${MAX_REJECTED_MOVE_RETRIES}`);
+              // No fingerprint = not held back as the same picture; the short cooldown still applies.
+              lastEscalatedFingerprintRef.current = null;
+              lastEscalatedAtRef.current = Date.now();
+              skipEscalationCooldownUpdate = true;
+            }
           }
         }
       }
@@ -744,6 +779,7 @@ export async function runAiDisambiguateImpl(
       triggerReason: followUpResyncReason,
       overrideFrame: fallbackFrame,
       fromAutoEscalation: followUpResyncTrigger !== 'manual',
+      ...(cleanAnchor && fallbackFrame !== frameImg ? { cleanAnchor } : {}),
     });
     if (followUpResyncTrigger === 'manual') {
       await followUpPromise;

@@ -202,12 +202,15 @@ function decodeDataUrl(dataUrl: string): { mime: string; ext: string; bytes: Buf
 export interface DebugCapturePayload {
   requestId: string;
   imageDataUrl: string;
+  /** Saved beside the frame as `clean.<ext>`. */
+  cleanImageDataUrl?: string;
   metadata: Record<string, unknown>;
 }
 
 /**
  * Save captured camera frame + full model outputs to private Cloud Storage bucket
- * under `captures/YYYY-MM-DD/<invertedTs>-<requestId>/frame.<ext>` and `result.json`.
+ * under `captures/YYYY-MM-DD/<invertedTs>-<requestId>/frame.<ext>` and `result.json`, plus
+ * `clean.<ext>` when the check also sent a photo with nothing drawn on it.
  * Hardened with magic-byte validation, <= 1500ms total deadline, single-flight token dedup,
  * and 401 token refresh. Never throws or blocks user response if storage is unavailable.
  */
@@ -228,6 +231,8 @@ export async function saveDebugCapture(capture: DebugCapturePayload): Promise<st
       });
       return null;
     }
+
+    const clean = capture.cleanImageDataUrl ? decodeDataUrl(capture.cleanImageDataUrl) : null;
 
     let token = await getGcpAccessToken(remainingMs());
     if (!token) {
@@ -254,24 +259,35 @@ export async function saveDebugCapture(capture: DebugCapturePayload): Promise<st
     const prefix = `captures/${day}/${folderId}`;
     const imgPath = `${prefix}/frame.${decoded.ext}`;
     const metaPath = `${prefix}/result.json`;
+    const cleanPath = clean ? `${prefix}/clean.${clean.ext}` : null;
 
     const jsonBody = JSON.stringify(
       {
         savedAt: new Date(nowMs).toISOString(),
         imageObject: `gs://${bucket}/${imgPath}`,
+        ...(cleanPath ? { cleanImageObject: `gs://${bucket}/${cleanPath}` } : {}),
         ...capture.metadata,
       },
       null,
       2
     );
 
-    let [imgRes, metaRes] = await Promise.all([
+    const uploadClean = (accessToken: string) =>
+      clean && cleanPath
+        ? uploadToGcs(bucket, cleanPath, clean.mime, clean.bytes, accessToken, remainingMs())
+        : Promise.resolve(null);
+
+    let [imgRes, metaRes, cleanRes] = await Promise.all([
       uploadToGcs(bucket, imgPath, decoded.mime, decoded.bytes, token, remainingMs()),
       uploadToGcs(bucket, metaPath, 'application/json', jsonBody, token, remainingMs()),
+      uploadClean(token),
     ]);
 
     // If GCS rejected a stale token with 401 and budget remains, refresh once and retry failed uploads
-    if ((imgRes.status === 401 || metaRes.status === 401) && remainingMs() > 250) {
+    if (
+      (imgRes.status === 401 || metaRes.status === 401 || cleanRes?.status === 401) &&
+      remainingMs() > 250
+    ) {
       invalidateGcpAccessToken();
       token = await getGcpAccessToken(remainingMs());
       if (token && remainingMs() > 100) {
@@ -281,8 +297,18 @@ export async function saveDebugCapture(capture: DebugCapturePayload): Promise<st
         const retryMeta = metaRes.ok
           ? Promise.resolve(metaRes)
           : uploadToGcs(bucket, metaPath, 'application/json', jsonBody, token, remainingMs());
-        [imgRes, metaRes] = await Promise.all([retryImg, retryMeta]);
+        const retryClean = cleanRes?.status === 401 ? uploadClean(token) : Promise.resolve(cleanRes);
+        [imgRes, metaRes, cleanRes] = await Promise.all([retryImg, retryMeta, retryClean]);
       }
+    }
+
+    // The capture is still useful without the clean photo, so this is only worth a warning.
+    if (cleanRes && !cleanRes.ok) {
+      logger.warn('vision_debug_capture_clean_missing', {
+        requestId: capture.requestId,
+        status: cleanRes.status,
+        error: cleanRes.error,
+      });
     }
 
     if (imgRes.ok && metaRes.ok) {

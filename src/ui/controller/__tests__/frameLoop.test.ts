@@ -556,4 +556,57 @@ describe('known piece-model doubts', () => {
     rememberConfirmedDoubts(h.ctx, snapshot, STARTING_FEN);
     expect(h.ctx.knownDoubtBaselineRef.current).toBeNull();
   });
+
+  // What the reply guard relies on after it has acted (see replyGuard.ts).
+  const FEN_QD6 = '5rk1/3bbpp1/p2q1n1p/2p5/2BP4/P1N1PQ2/1P3PPP/1R3RK1 w - - 2 17';
+  const NE4_PROBS = fenToSyntheticProbs(resolveUciMove(FEN_QD6, 'c3e4')!.fenAfter, 0.02);
+
+  it('a BEFORE from before Ne4 makes the move visible again: a before/after check, not a blind one', () => {
+    const h = setup();
+    h.moveOnTo(FEN_QD6);
+    const disambiguateSpy = vi.fn(async () => {});
+    h.ctx.runAiDisambiguateRef.current = disambiguateSpy as never;
+    const diffs = [...flatDiffs];
+    diffs[squareToIndex('c3')] = 0.7;
+    diffs[squareToIndex('e4')] = 0.8;
+    h.hold(NE4_PROBS, diffs);
+    expect(disambiguateSpy).toHaveBeenCalled();
+    expect(h.cloudSpy).not.toHaveBeenCalled();
+  });
+
+  it('a re-check really happens on a board that has not changed since the last check', () => {
+    const answers = { clearsFingerprint: true, keepsFingerprint: false };
+    for (const [name, clears] of Object.entries(answers)) {
+      const h = setup();
+      h.moveOnTo(FEN_QD6);
+      h.hold(NE4_PROBS);
+      expect(h.cloudSpy, name).toHaveBeenCalledTimes(1);
+      h.ctx.lastEscalatedAtRef.current = Date.now();
+      if (clears) h.ctx.lastEscalatedFingerprintRef.current = null;
+      h.hold(NE4_PROBS);
+      expect(h.cloudSpy, name).toHaveBeenCalledTimes(clears ? 2 : 1);
+    }
+  });
+
+  it('sightings come from clean frames only, and are dropped when the camera view changes', () => {
+    const h = setup();
+    h.moveOnTo(FEN_QD6);
+    const show = (patch: Partial<BoardObservation>) =>
+      handleFrameObservation(
+        h.ctx,
+        h.makeScope(false),
+        makeObs({ timestamp: Date.now(), diffScores: flatDiffs, probs: fenToSyntheticProbs(FEN_QD6, 0.02), ...patch })
+      );
+    const seen = () => h.ctx.squareSightingsRef.current?.counts.get('c3:wN') ?? 0;
+    show({ isHandPresent: true });
+    show({ motionScore: 0.5 });
+    show({ isCached: true });
+    expect(seen()).toBe(0);
+    show({});
+    show({});
+    expect(seen()).toBe(2);
+    h.ctx.cornersRef.current = h.ctx.cornersRef.current.map(([x, y]) => [x + 0.02, y]) as never;
+    show({});
+    expect(seen()).toBe(1);
+  });
 });

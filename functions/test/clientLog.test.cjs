@@ -40,6 +40,16 @@ function createMockRes() {
   return res;
 }
 
+test('validateClientLogBatch keeps cancelled moves and their reason', () => {
+  const data = { uci: 'c3e4', reason: 'board_went_back', pOnTarget: 0.99 };
+  const result = validateClientLogBatch({
+    sessionId: 'sess-1',
+    events: [{ type: 'send_canceled', severity: 'info', ts: 1700000000000, data }],
+  });
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.value.events[0].data, data);
+});
+
 test('validateClientLogBatch sanitizes events and drops unknown event types', () => {
   const result = validateClientLogBatch({
     sessionId: 'sess-123',

@@ -65,6 +65,8 @@ import {
   type WakeLockSentinelLike,
 } from './types.ts';
 import type { KnownDoubtBaseline } from './knownDoubts.ts';
+import type { FullFrames } from './cloudPhotos.ts';
+import type { CleanAnchor, SquareSightings, SuspectedMove } from './replyGuard.ts';
 import {
   AI_INVOCATION_LOG_STORAGE_KEY,
   MAX_INVOCATION_LOG_ENTRIES,
@@ -296,6 +298,8 @@ export function useControllerStore() {
     verifiedSetupFrameRef.current = null;
     if (!next) {
       knownDoubtBaselineRef.current = null;
+      squareSightingsRef.current = null;
+      suspectedMoveRef.current = null;
       proactivePreGameCheckPendingRef.current = false;
       setupMismatchFingerprintRef.current = null;
       setupRecheckChangedSinceMsRef.current = null;
@@ -341,6 +345,8 @@ export function useControllerStore() {
   const lastObservationRef = useRef<BoardObservation | null>(null);
   const lastCleanFrameRef = useRef<{ imageData: ImageData; timestamp: number } | null>(null);
   const referenceFrameImageDataRef = useRef<ImageData | null>(null);
+  /** Full-size twins of the small vision frames, used only for cloud photos. */
+  const fullFramesRef = useRef<FullFrames>({ slots: [], cloudFrames: [] });
   const referenceFrameFenRef = useRef<string | null>(null);
   const uncertainSinceMsRef = useRef<number | null>(null);
   const lastEscalatedAtRef = useRef<number>(0);
@@ -350,8 +356,12 @@ export function useControllerStore() {
   const lastAiSpokenMismatchFpRef = useRef<Float32Array | null>(null);
   const consecutiveUnchangedRef = useRef<number>(0);
   const consecutiveResyncMismatchRef = useRef<number>(0);
+  /** Re-checks already spent on a confident cloud move the phone rejected, per position. */
+  const rejectedCloudMoveRetryRef = useRef<{ posKey: string; count: number } | null>(null);
   const resyncVerifiedCurrentPosKeyRef = useRef<string | null>(null);
   const knownDoubtBaselineRef = useRef<KnownDoubtBaseline | null>(null);
+  const squareSightingsRef = useRef<SquareSightings | null>(null);
+  const suspectedMoveRef = useRef<SuspectedMove | null>(null);
   const lastHandSeenAtMsRef = useRef<number>(0);
   const haloHoldStartedAtMsRef = useRef<number | null>(null);
   const prevHaloGrayRef = useRef<Int16Array | null>(null);
@@ -375,6 +385,7 @@ export function useControllerStore() {
         fromAutoEscalation?: boolean;
         localSignals?: VlmLocalSignals;
         obs?: BoardObservation | null;
+        cleanAnchor?: CleanAnchor | null;
       }
     ) => Promise<void>) | null
   >(null);
@@ -533,6 +544,7 @@ export function useControllerStore() {
       hasCalibratedWithAiRef,
       lastObservationRef,
       lastCleanFrameRef,
+      fullFramesRef,
       referenceFrameImageDataRef,
       referenceFrameFenRef,
       uncertainSinceMsRef,
@@ -543,8 +555,11 @@ export function useControllerStore() {
       lastAiSpokenMismatchFpRef,
       consecutiveUnchangedRef,
       consecutiveResyncMismatchRef,
+      rejectedCloudMoveRetryRef,
       resyncVerifiedCurrentPosKeyRef,
       knownDoubtBaselineRef,
+      squareSightingsRef,
+      suspectedMoveRef,
       lastHandSeenAtMsRef,
       haloHoldStartedAtMsRef,
       prevHaloGrayRef,

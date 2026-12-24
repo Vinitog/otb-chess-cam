@@ -28,6 +28,7 @@ import type {
 import { STARTING_FEN } from '../../../core/legalMoveTracker.ts';
 import { useControllerStore } from '../useControllerStore.ts';
 import { createControllerCtx, type ControllerCtx } from '../context.ts';
+import { clientTelemetry } from '../../../platform/clientTelemetry.ts';
 import { applySyncActions } from '../syncActions.ts';
 import { runSyncTick } from '../tickLoop.ts';
 import { handlePlatformEvent } from '../platformEvents.ts';
@@ -133,6 +134,31 @@ describe('applySyncActions (executeSyncActions)', () => {
     f.ctx.aiVisionBusyRef.current = false;
     applySyncActions(f.ctx, [cue]);
     expect(f.audio.playCue).toHaveBeenCalledTimes(1);
+  });
+
+  it('logs every cancelled move with its reason', () => {
+    const record = vi.spyOn(clientTelemetry, 'record').mockImplementation(() => {});
+    const f = makeCtx();
+    applySyncActions(f.ctx, [
+      {
+        type: 'AUDIO_CUE',
+        cue: {
+          type: 'SEND_CANCELED',
+          text: 'Canceled Knight e4',
+          priority: 'high',
+          timestamp: 1,
+          uci: 'c3e4',
+          details: { reason: 'board_went_back', pOnTarget: 0.99 },
+        },
+      },
+    ]);
+    expect(record).toHaveBeenCalledTimes(1);
+    expect(record).toHaveBeenCalledWith(
+      'send_canceled',
+      expect.objectContaining({ uci: 'c3e4', reason: 'board_went_back', pOnTarget: 0.99 })
+    );
+    expect(f.audio.playCue).toHaveBeenCalledTimes(1);
+    record.mockRestore();
   });
 
   it('SUBMIT_MOVE snapshots the pre-commit reference and resets the escalation bookkeeping', () => {

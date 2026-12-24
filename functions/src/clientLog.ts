@@ -10,6 +10,7 @@ export const ALLOWED_CLIENT_LOG_TYPES = new Set([
   'vision_metrics',
   'hydrogen_call',
   'game_summary',
+  'send_canceled',
   'client_error',
 ] as const);
 
@@ -19,6 +20,7 @@ export type ClientLogEventType =
   | 'vision_metrics'
   | 'hydrogen_call'
   | 'game_summary'
+  | 'send_canceled'
   | 'client_error';
 
 export type ClientLogSeverity = 'info' | 'warn' | 'error';

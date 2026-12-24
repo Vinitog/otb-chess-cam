@@ -18,6 +18,7 @@ export type TelemetryEventType =
   | 'vision_metrics'
   | 'hydrogen_call'
   | 'game_summary'
+  | 'send_canceled'
   | 'client_error';
 
 export type TelemetrySeverity = 'info' | 'warn' | 'error';
