@@ -189,6 +189,7 @@ export function useOtbGameController(): OtbGameController {
     consecutiveUnchangedRef,
     consecutiveResyncMismatchRef,
     resyncVerifiedCurrentPosKeyRef,
+    knownDoubtBaselineRef,
     haloHoldStartedAtMsRef,
     prevHaloGrayRef,
     sawHandSinceRefCaptureRef,
@@ -1421,6 +1422,7 @@ export function useOtbGameController(): OtbGameController {
         overrideFrame?: ImageData | null;
         fromAutoEscalation?: boolean;
         localSignals?: VlmLocalSignals;
+        obs?: BoardObservation | null;
       }) => runAiVisionTaskImpl(ctx, mode, trigger, opts),
     [ctx]
   );
@@ -1480,7 +1482,7 @@ export function useOtbGameController(): OtbGameController {
         return;
       }
 
-      await runAiVisionTask('resync', 'manual', { overrideFrame: img });
+      await runAiVisionTask('resync', 'manual', { overrideFrame: img, obs });
     },
     [captureCurrentFrameImageData, ctx, runAiVisionTask]
   );
@@ -2133,6 +2135,7 @@ export function useOtbGameController(): OtbGameController {
     consecutiveUnchangedRef.current = 0;
     consecutiveResyncMismatchRef.current = 0;
     resyncVerifiedCurrentPosKeyRef.current = null;
+    knownDoubtBaselineRef.current = null;
     pendingVlmCommitRef.current = null;
     lastCleanFrameRef.current = null;
     pendingStartSetupCheckGameIdRef.current = null;

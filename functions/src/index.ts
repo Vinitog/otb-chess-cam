@@ -27,6 +27,7 @@ import {
 import {
   ALLOWED_OPENROUTER_MODELS,
   computeShadowComparison,
+  DEFAULT_MODEL_BY_MODE,
   DEFAULT_OPENROUTER_MODEL,
   DEFAULT_SHADOW_MODEL,
   extractAllowedUcis,
@@ -597,10 +598,18 @@ export function createVisionProxyHandler(deps: VisionProxyHandlerDeps = {}) {
 
     const reqPath = (req.path || '/').replace(/\/+$/, '');
     const apiKey = getApiKey();
-    const rawDefaultModel = (process.env.OPENROUTER_MODEL || DEFAULT_OPENROUTER_MODEL).trim();
-    const effectiveDefaultModel = ALLOWED_OPENROUTER_MODELS.has(rawDefaultModel)
-      ? rawDefaultModel
-      : DEFAULT_OPENROUTER_MODEL;
+    const envModel = (process.env.OPENROUTER_MODEL || '').trim();
+    const hasEnvModel = ALLOWED_OPENROUTER_MODELS.has(envModel);
+    const effectiveDefaultModel = hasEnvModel ? envModel : DEFAULT_OPENROUTER_MODEL;
+    // An explicitly configured model applies to every mode.
+    const modelByMode = hasEnvModel
+      ? {
+          calibrate: envModel,
+          disambiguate: envModel,
+          resync: envModel,
+          calibrate_and_sync: envModel,
+        }
+      : DEFAULT_MODEL_BY_MODE;
     const activeShadowModel = resolveConfiguredShadowModel(
       process.env.OPENROUTER_SHADOW_MODEL,
       effectiveDefaultModel
@@ -616,6 +625,14 @@ export function createVisionProxyHandler(deps: VisionProxyHandlerDeps = {}) {
         defaultModel: effectiveDefaultModel,
         defaultShadowModel: DEFAULT_SHADOW_MODEL,
         activeShadowModel: activeShadowModel ?? null,
+        modelByMode,
+        // A mode whose main model is the shadow model runs without a shadow.
+        shadowModelByMode: Object.fromEntries(
+          Object.entries(modelByMode).map(([mode, model]) => [
+            mode,
+            activeShadowModel && activeShadowModel !== model ? activeShadowModel : null,
+          ])
+        ),
         allowedModels: Array.from(ALLOWED_OPENROUTER_MODELS),
         modes: ['calibrate', 'resync', 'calibrate_and_sync', 'disambiguate'],
       });
@@ -731,6 +748,7 @@ export function createVisionProxyHandler(deps: VisionProxyHandlerDeps = {}) {
     const validated = validateVisionRequest(explicitBody, effectiveDefaultModel, {
       allowModelOverride,
       defaultShadowModel: activeShadowModel,
+      defaultModelByMode: modelByMode,
     });
     if (!validated.ok) {
       res.status(validated.status).json({ ok: false, error: validated.error });

@@ -115,6 +115,20 @@ describe('ClientTelemetry', () => {
     telemetry.dispose();
   });
 
+  it('keeps every field of a full cloud-call record (more than 24 keys)', async () => {
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    const telemetry = new ClientTelemetry({
+      endpoint: '/api/client-log',
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+    const data = Object.fromEntries(Array.from({ length: 34 }, (_, i) => [`k${i}`, i]));
+    telemetry.record('hydrogen_call', data);
+    await telemetry.flush();
+    const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(JSON.parse(String(init.body)).events[0].data).toMatchObject(data);
+    telemetry.dispose();
+  });
+
   it('skips network fetch in Node/test environment when no custom fetchImpl is provided', async () => {
     const globalFetchSpy = vi.spyOn(globalThis, 'fetch');
     const telemetry = new ClientTelemetry({ endpoint: '/api/client-log' });

@@ -167,6 +167,10 @@ export interface VlmLocalSignals {
   neuralDisagreeCount?: number; // squares with 1-P(expected) >= 0.35
   maxNeuralDisagree?: number; // 0..1
   topNeuralDisagree?: string; // e.g. "c1:0.52,d6:0.41" (<= 64 chars)
+  topNeuralSaw?: string;      // what the piece model saw there, e.g. "b1:Empty:0.93,c3:wN:0.89"
+  knownDoubtCount?: number;   // doubts already present when the board was last confirmed (§7.3)
+  triggerRule?: string;       // which local rule fired, e.g. "pixel_change", "legal_move"
+  triggerMove?: string;       // the move that rule thought it saw, e.g. "b1c3"
   rimMaxFrac?: number;        // 0..1 outer halo changed fraction
   dLuma?: number;             // -255..255 board mean luma shift vs BEFORE
   uncertainMs?: number;       // ms spent in localUncertain before firing
@@ -176,7 +180,7 @@ export interface VlmLocalSignals {
 }
 ```
 
-And log `rimMaxFrac`, `dLuma`, `maxDiff`, `uncertainMs`, `haloDeferMs` on `hydrogen_call` client telemetry (staying well under `MAX_DATA_KEYS = 24` in `functions/src/clientLog.ts`).
+And log `rimMaxFrac`, `dLuma`, `maxDiff`, `uncertainMs`, `haloDeferMs` on `hydrogen_call` client telemetry (staying under `MAX_DATA_KEYS`, now 40, in both `functions/src/clientLog.ts` and `src/platform/clientTelemetry.ts`).
 
 #### 2. Offline Capture Replay Evaluator (`scripts/eval-captures.ts`)
 A lightweight Node/tsx script that reads downloaded GCS capture directories (`frame.jpg` + `result.json`):
@@ -292,3 +296,23 @@ Evaluated on all 19 real captures from `2026-12-22` using the production prompts
 
 **Takeaway:** `google/gemini-helium` strictly dominates `google/gemini-4-hydrogen` at identical list pricing (\$1.50 / \$7.50 per 1M) with zero hallucinations and has been added to `ALLOWED_OPENROUTER_MODELS` and `VLM_MODEL_OPTIONS`. `google/gemini-4-neon` remains the production primary model while **`google/gemini-helium` runs in live parallel shadow mode** (`OPENROUTER_SHADOW_MODEL=google/gemini-helium`) with full per-mode agreement logging (`verdictMatch`, `uciMatch`, `fenExactMatch`, `meanCornerDelta`, `exactOutcomeMatch`, latency, cost, and grace-timeout diagnostics) in Cloud Logging and GCS `result.json` for a 1-week re-evaluation via `npm run eval:captures -- --gcs-days 7`.
 
+*(Superseded for full-board checks on 2026-12-24, see §7.4.)*
+
+### 7.3 Known Piece-Model Doubts (2026-12-24)
+In a real 32-ply game against Maia the piece model read b1 as empty and c3 as a white knight for the whole game. Pillar B's escape hatch took that for a missed Nb1-c3 on a flat, hand-free board and asked for a full-board check. The "verified" marker is per position, so the same misread could fire again after every move.
+
+- When a board is confirmed (local setup check, cloud setup check, or a full-board check at confidence >= 0.85), its doubts are remembered as `square:expected:seen` keys (`src/ui/controller/knownDoubts.ts`).
+- The escape hatch ignores remembered doubts: they do not count towards the 3-square rule, and a move needs at least one doubt that is not remembered.
+- Doubts are never learned from an unconfirmed board, from a frame with pixel changes, when the corners changed while the answer was on its way, or when the reading does not belong to the frame that was checked (follow-up checks re-send an older frame).
+- They apply only to the camera view they were seen in (corners, orientation, engine) and are dropped when calibration is reset or the game is left.
+- Pixel changes and "a hand was over the board" trigger checks exactly as before.
+
+Each cloud call now writes one `hydrogen_call` record after the app has decided what to do with the answer. `disposition` says what happened (`used_*`, `followup`, `discarded_*`, `failed`), and `requestPhase` / `phase` give the game phase when the call was sent and when it was answered. Failed calls are now recorded for every mode.
+
+### 7.4 Helium for Full-Board Checks (2026-12-24)
+`resync` and `calibrate_and_sync` now default to `google/gemini-helium`; `calibrate` and `disambiguate` stay on `google/gemini-4-neon` (`DEFAULT_MODEL_BY_MODE` in `functions/src/validation.ts`).
+
+- **Why:** in the 6 saved full-board captures from 2026-12-24, the two models differed on 3 and Helium matched the game on all 3; Neon dropped pawns that were on the board. Helium answered in about 5 s against 18-32 s. This is a small sample.
+- **Why not everywhere:** Helium's two misses in §7.2 were a `disambiguate` and a `calibrate` capture.
+- **Trade-off:** full-board checks have no shadow, so there is no side-by-side comparison and no shadow answer to fall back on if Helium fails. The app retries after its normal cooldown.
+- **To revert without a code change:** set `OPENROUTER_MODEL=google/gemini-4-neon`, which applies to every mode. `/api/vision/health` reports `modelByMode` and `shadowModelByMode`.

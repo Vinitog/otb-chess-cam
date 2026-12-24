@@ -106,6 +106,8 @@ export {
   computeBoardOuterHaloMetrics,
   shouldDeferEscalationForHalo,
   hasHighConfidenceNeuralMoveOrDesync,
+  evaluateNeuralMoveOrDesync,
+  collectKnownNeuralDoubts,
   evaluateLocalizedShadowVeto,
   isLocalizedShadowVetoedByNeural,
   buildVlmLocalSignals,

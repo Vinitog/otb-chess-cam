@@ -42,6 +42,8 @@ export interface ClientTelemetryOptions {
 }
 
 const DEFAULT_ENDPOINT = '/api/client-log';
+/** Keep in step with `MAX_DATA_KEYS` in functions/src/clientLog.ts; extra keys are dropped. */
+const MAX_DATA_KEYS = 40;
 const DEFAULT_FLUSH_INTERVAL_MS = 15_000;
 const DEFAULT_MAX_QUEUE_SIZE = 50;
 const DEFAULT_MAX_BATCH_SIZE = 20;
@@ -77,7 +79,7 @@ function cleanData(data: TelemetryData): Record<string, string | number | boolea
   const out: Record<string, string | number | boolean | null> = {};
   let count = 0;
   for (const [k, v] of Object.entries(data)) {
-    if (count >= 24) break;
+    if (count >= MAX_DATA_KEYS) break;
     if (v === undefined) continue;
     const key = k.slice(0, 48);
     if (typeof v === 'number') {
@@ -185,7 +187,7 @@ export class ClientTelemetry {
       type,
       severity: options.severity ?? 'info',
       ts: now,
-      // The current game id goes first so the 24-key cap can never drop it.
+      // The current game id goes first so the key cap can never drop it.
       data: cleanData({ gameId: getLogGameId() ?? undefined, ...data }),
     });
 

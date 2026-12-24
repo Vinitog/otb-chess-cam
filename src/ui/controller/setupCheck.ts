@@ -29,6 +29,8 @@ import {
 } from './persistence.ts';
 
 import type { ControllerCtx } from './context.ts';
+import { getKnownDoubts, rememberConfirmedDoubts, snapshotDoubts } from './knownDoubts.ts';
+import { startVisionCallLog, type VisionCallLog } from './visionCallLog.ts';
 
 /**
  * Pre-game / game-start board setup verification (local neural first, cloud VLM fallback) and the resulting boardSetupCheck state + launch gating.
@@ -149,6 +151,7 @@ export async function runStartSetupCheckImpl(
     Boolean(activeObs?.probs) &&
     !activeObs!.isHandPresent &&
     Date.now() - activeObs!.timestamp < 2500;
+  const doubtSnapshot = snapshotDoubts(ctx, activeObs);
   const localCheck = verifyBoardSetupLocally(
     obsFreshAndClean ? activeObs!.probs : null,
     expectedFen
@@ -204,6 +207,7 @@ export async function runStartSetupCheckImpl(
   }
 
   if (localCheck.passed) {
+    rememberConfirmedDoubts(ctx, doubtSnapshot, expectedFen);
     setupMismatchFingerprintRef.current = null;
     setupRecheckChangedSinceMsRef.current = null;
     if (isPreGame) {
@@ -263,6 +267,7 @@ export async function runStartSetupCheckImpl(
   });
 
   const cloudStartMs = Date.now();
+  let callLog: VisionCallLog | null = null;
   try {
     const diagramRes = hasValidCorners
       ? encodeBoardExpectedVsLiveForVlm(expectedFen, frameImg, activeCorners, {
@@ -287,6 +292,12 @@ export async function runStartSetupCheckImpl(
       obs: opts?.obs ?? lastObservationRef.current,
       referenceFen: expectedFen,
       phase: snap.phase,
+      knownDoubts: getKnownDoubts(ctx),
+    });
+    callLog = startVisionCallLog(ctx, {
+      mode: 'resync',
+      triggerReason,
+      localSignals: setupLocalSignals,
     });
     const resp = await requestVisionProxy({
       mode: 'resync',
@@ -305,7 +316,14 @@ export async function runStartSetupCheckImpl(
     });
 
     setAiVisionCallCount((c) => c + 1);
-    const cloudLatencyMs = resp.latencyMs || Date.now() - cloudStartMs;
+    const logAnswer = (outcome: 'ok' | 'mismatch' | 'skipped', details: string) =>
+      callLog?.answered({
+        latencyMs: resp.latencyMs || Date.now() - cloudStartMs,
+        outcome,
+        model: resp.model,
+        details,
+      });
+    logAnswer('ok', `conf=${resp.confidence.toFixed(2)}`);
     const shadowEntry = buildShadowLogEntry(resp);
     if (shadowEntry) {
       setShadowComparisonLog((prev) => {
@@ -322,6 +340,7 @@ export async function runStartSetupCheckImpl(
     const latestSnap = sm.getSnapshot();
     if (isPreGame) {
       if (latestSnap.phase !== 'IDLE') {
+        callLog.disposition = 'discarded_stale';
         return;
       }
     } else if (
@@ -331,25 +350,25 @@ export async function runStartSetupCheckImpl(
       latestSnap.phase === 'GAME_OVER' ||
       latestSnap.phase === 'TIME_SCRAMBLE'
     ) {
+      callLog.disposition = 'discarded_stale';
       setBoardSetupCheck(DEFAULT_BOARD_SETUP_CHECK);
       return;
     }
 
     if (!resp.boardVisible || resp.handPresent || resp.confidence < 0.7 || !resp.fenPlacement) {
-      recordVisionInvocation({
-        timestamp: Date.now(),
-        source: 'cloud_vlm',
-        mode: 'resync',
-        triggerReason,
-        latencyMs: cloudLatencyMs,
-        outcome: 'skipped',
-        model: resp.model,
-        details: resp.handPresent
+      logAnswer(
+        'skipped',
+        resp.handPresent
           ? 'hand_present'
           : !resp.boardVisible
             ? 'board_not_visible'
-            : `low_conf(${resp.confidence.toFixed(2)})`,
-      });
+            : `low_conf(${resp.confidence.toFixed(2)})`
+      );
+      callLog.disposition = resp.handPresent
+        ? 'discarded_hand'
+        : resp.boardVisible && resp.confidence < 0.7
+          ? 'discarded_low_confidence'
+          : 'discarded_unreadable';
       if (!isRecheck && resp.handPresent) {
         if (isPreGame) {
           proactivePreGameCheckPendingRef.current = true;
@@ -392,6 +411,9 @@ export async function runStartSetupCheckImpl(
       setupMismatchFingerprintRef.current = null;
       setupRecheckChangedSinceMsRef.current = null;
       let appliedAlreadyMoved = false;
+      if (!evalRes.alreadyMoved) {
+        rememberConfirmedDoubts(ctx, doubtSnapshot, expectedFen);
+      }
       if (isPreGame) {
         verifiedSetupFingerprintRef.current = boardFp;
         verifiedSetupFrameRef.current = frameImg;
@@ -454,16 +476,11 @@ export async function runStartSetupCheckImpl(
           }
         }
       }
-      recordVisionInvocation({
-        timestamp: Date.now(),
-        source: 'cloud_vlm',
-        mode: 'resync',
-        triggerReason,
-        latencyMs: cloudLatencyMs,
-        outcome: 'ok',
-        model: resp.model,
-        details: `conf=${resp.confidence.toFixed(2)}`,
-      });
+      callLog.disposition = !evalRes.alreadyMoved
+        ? 'used_position'
+        : appliedAlreadyMoved
+          ? 'used_move'
+          : 'no_action';
       setBoardSetupCheck({
         status: 'ok',
         gameId: targetGameId,
@@ -487,16 +504,8 @@ export async function runStartSetupCheckImpl(
       verifiedSetupFrameRef.current = null;
       setupMismatchFingerprintRef.current = boardFp;
       setupRecheckChangedSinceMsRef.current = null;
-      recordVisionInvocation({
-        timestamp: Date.now(),
-        source: 'cloud_vlm',
-        mode: 'resync',
-        triggerReason,
-        latencyMs: cloudLatencyMs,
-        outcome: 'mismatch',
-        model: resp.model,
-        details: `${evalRes.discrepancies.length}_discrepancies`,
-      });
+      logAnswer('mismatch', `${evalRes.discrepancies.length}_discrepancies`);
+      callLog.disposition = 'used_mismatch';
       setBoardSetupCheck({
         status: 'mismatch',
         gameId: targetGameId,
@@ -516,30 +525,14 @@ export async function runStartSetupCheckImpl(
       }
     } else {
       if (evalRes.conservationViolation) {
-        recordVisionInvocation({
-          timestamp: Date.now(),
-          source: 'cloud_vlm',
-          mode: 'resync',
-          triggerReason,
-          latencyMs: cloudLatencyMs,
-          outcome: 'skipped',
-          model: resp.model,
-          details: 'conservation_violation',
-        });
+        logAnswer('skipped', 'conservation_violation');
       }
+      callLog.disposition = 'discarded_unreadable';
       setBoardSetupCheck(DEFAULT_BOARD_SETUP_CHECK);
       maybeAutoLaunchPending();
     }
   } catch (err) {
-    recordVisionInvocation({
-      timestamp: Date.now(),
-      source: 'cloud_vlm',
-      mode: 'resync',
-      triggerReason,
-      latencyMs: Date.now() - cloudStartMs,
-      outcome: 'error',
-      details: err instanceof Error ? err.message.slice(0, 80) : 'proxy_error',
-    });
+    callLog?.failed(err);
     // Network/proxy failure must never lock the user out of playing
     setBoardSetupCheck(DEFAULT_BOARD_SETUP_CHECK);
     maybeAutoLaunchPending();
@@ -547,5 +540,6 @@ export async function runStartSetupCheckImpl(
     lastSetupCheckAtRef.current = Date.now();
     aiVisionBusyRef.current = false;
     setAiVisionBusy(null);
+    callLog?.flush();
   }
 }

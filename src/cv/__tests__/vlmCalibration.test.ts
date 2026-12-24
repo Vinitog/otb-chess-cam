@@ -25,6 +25,8 @@ import {
   extractDisambiguationChangedSquares,
   extractTopChangedSquares,
   hasHighConfidenceNeuralMoveOrDesync,
+  collectKnownNeuralDoubts,
+  evaluateNeuralMoveOrDesync,
   hasMeaningfulBoardChange,
   hasNeuralBoardDisagreement,
   hasObservationBoardChange,
@@ -2055,6 +2057,69 @@ describe('VLM Calibration & Sync Client', () => {
     // Pending opponent move aligned on both from & to -> triggers high-bar escape hatch
     const afterE4Probs = fenToSyntheticProbs(e4.fenAfter, 0.05);
     expect(hasHighConfidenceNeuralMoveOrDesync(afterE4Probs, STARTING_FEN, e4)).toBe(true);
+  });
+
+  it('known doubts silence a constant phantom Nb1-c3 but never a move with a new doubt', () => {
+    // The Dec 24 game: b1 always read as empty and c3 as a white knight.
+    const withPhantomNc3 = (fen: string) => {
+      const probs = fenToSyntheticProbs(fen, 0.02).map((r) => [...r]);
+      probs[squareToIndex('b1')] = probs[squareToIndex('b1')].map((_, c) => (c === 0 ? 0.93 : c === 2 ? 0.07 : 0));
+      probs[squareToIndex('c3')] = probs[squareToIndex('c3')].map((_, c) => (c === 2 ? 0.89 : c === 0 ? 0.11 : 0));
+      return probs;
+    };
+    const startProbs = withPhantomNc3(STARTING_FEN);
+    expect(evaluateNeuralMoveOrDesync(startProbs, STARTING_FEN)).toEqual({
+      fired: true,
+      rule: 'legal_move',
+      move: 'b1c3',
+    });
+
+    const known = new Set(collectKnownNeuralDoubts(startProbs, STARTING_FEN));
+    expect([...known].sort()).toEqual(['b1:wN:Empty', 'c3:Empty:wN']);
+    expect(evaluateNeuralMoveOrDesync(startProbs, STARTING_FEN, null, known).fired).toBe(false);
+
+    // Still silent after the game moves on, because those two squares did not change.
+    const e4 = resolveUciMove(STARTING_FEN, 'e2e4')!;
+    const e5 = resolveUciMove(e4.fenAfter, 'e7e5')!;
+    expect(evaluateNeuralMoveOrDesync(withPhantomNc3(e5.fenAfter), e5.fenAfter, null, known).fired).toBe(false);
+
+    // A real move is reported, including one that shares a known-doubt square (Nb1-a3).
+    const nf3 = resolveUciMove(e5.fenAfter, 'g1f3')!;
+    expect(evaluateNeuralMoveOrDesync(withPhantomNc3(nf3.fenAfter), e5.fenAfter, null, known)).toMatchObject({
+      fired: true,
+      move: 'g1f3',
+    });
+    const na3 = resolveUciMove(STARTING_FEN, 'b1a3')!;
+    expect(
+      evaluateNeuralMoveOrDesync(fenToSyntheticProbs(na3.fenAfter, 0.02), STARTING_FEN, null, known)
+    ).toEqual({ fired: true, rule: 'legal_move', move: 'b1a3' });
+    // So is the opponent's expected move.
+    expect(
+      evaluateNeuralMoveOrDesync(withPhantomNc3(e4.fenAfter), STARTING_FEN, e4, known)
+    ).toMatchObject({ rule: 'opponent_move', move: 'e2e4' });
+  });
+
+  it('buildVlmLocalSignals reports what the piece model saw, known doubts and the trigger', () => {
+    const probs = fenToSyntheticProbs(STARTING_FEN, 0.02).map((r) => [...r]);
+    probs[squareToIndex('b1')] = probs[squareToIndex('b1')].map((_, c) => (c === 0 ? 0.93 : c === 2 ? 0.07 : 0));
+    probs[squareToIndex('c3')] = probs[squareToIndex('c3')].map((_, c) => (c === 2 ? 0.89 : c === 0 ? 0.11 : 0));
+    const input = {
+      obs: { diffScores: null, probs, motionScore: 0 },
+      referenceFen: STARTING_FEN,
+    } as unknown as Parameters<typeof buildVlmLocalSignals>[0];
+    const signals = buildVlmLocalSignals({
+      ...input,
+      knownDoubts: new Set(['b1:wN:Empty']),
+      triggerRule: 'legal_move',
+      triggerMove: 'b1c3',
+    });
+    expect(signals).toMatchObject({
+      topNeuralSaw: 'b1:Empty:0.93,c3:wN:0.89',
+      knownDoubtCount: 1,
+      triggerRule: 'legal_move',
+      triggerMove: 'b1c3',
+    });
+    expect(buildVlmLocalSignals(input)).not.toHaveProperty('knownDoubtCount');
   });
 
   it('evaluateLocalizedShadowVeto flags moderate 2-square corner shadows while respecting all safety exemptions', () => {

@@ -1,4 +1,5 @@
 import type {
+  BoardObservation,
   MoveDetail,
 } from '../../types/index.ts';
 import {
@@ -39,6 +40,8 @@ import {
 } from './persistence.ts';
 
 import type { ControllerCtx } from './context.ts';
+import { getKnownDoubts, rememberConfirmedDoubts, snapshotDoubts } from './knownDoubts.ts';
+import { startVisionCallLog, type VisionCallLog } from './visionCallLog.ts';
 
 /**
  * Cloud VLM calibrate / resync / periodic / escalate task: frame capture, proxy call, corner refinement, game-sync matching and auto-commit of verified moves.
@@ -61,6 +64,8 @@ export async function runAiVisionTaskImpl(
         overrideFrame?: ImageData | null;
         fromAutoEscalation?: boolean;
         localSignals?: VlmLocalSignals;
+        /** Local vision's reading of `overrideFrame`. Without it, nothing is learned from the answer. */
+        obs?: BoardObservation | null;
       }
 ) {
   const {
@@ -109,7 +114,6 @@ export async function runAiVisionTaskImpl(
     setShadowComparisonLog,
     setIsBoardCalibrated,
     setBoardSetupCheck,
-    recordVisionInvocation,
   } = ctx;
   const { executeSyncActions, syncSnapshot, reprojectReferenceFrameIfValid, captureCurrentFrameImageData, isLiveBoardStillMatchingAnalyzedFrame } = ctx.ports;
 
@@ -133,6 +137,14 @@ export async function runAiVisionTaskImpl(
   const startCornerEpoch = cornerEpochRef.current;
   let boardFp: Float32Array | null = null;
   let skipEscalationCooldownUpdate = false;
+  let callLog: VisionCallLog | null = null;
+  // Piece-model reads of the very frame being checked. A caller's own frame may be seconds old, so
+  // the live observation must not stand in for it: a move made since then would become "known".
+  // Skipped when pixels changed, for the same reason.
+  const checkedObs = opts?.obs ?? (opts?.overrideFrame ? null : lastObservationRef.current);
+  const doubtSnapshot = hasMeaningfulBoardChange(checkedObs?.diffScores)
+    ? null
+    : snapshotDoubts(ctx, checkedObs);
 
   const isCameraOrEngineStale = () =>
     !streamRef.current ||
@@ -189,6 +201,10 @@ export async function runAiVisionTaskImpl(
     // Step 1 (calibrate or calibrate_and_sync): locate outer board corners on the raw full frame
     if (mode === 'calibrate' || mode === 'calibrate_and_sync') {
       const rawImageBase64 = encodeFrameForVlm(img, 768, 0.82);
+      callLog = startVisionCallLog(ctx, {
+        mode: 'calibrate',
+        triggerReason: `${trigger}_${mode}`,
+      });
       const calResp = await requestVisionProxy({
         mode: 'calibrate',
         imageBase64: rawImageBase64,
@@ -199,11 +215,7 @@ export async function runAiVisionTaskImpl(
       setAiVisionCallCount((c) => c + 1);
       totalLatencyMs += calResp.latencyMs;
       recordShadow(calResp);
-      recordVisionInvocation({
-        timestamp: Date.now(),
-        source: 'cloud_vlm',
-        mode: 'calibrate',
-        triggerReason: `${trigger}_${mode}`,
+      callLog.answered({
         latencyMs: calResp.latencyMs,
         outcome: calResp.boardVisible && calResp.corners ? 'ok' : 'skipped',
         model: calResp.model,
@@ -212,11 +224,19 @@ export async function runAiVisionTaskImpl(
       resp = calResp;
 
       if (isCameraOrEngineStale()) {
+        callLog.disposition = 'discarded_camera_changed';
         skipEscalationCooldownUpdate = true;
         return;
       }
 
       const manualCornersEditedInFlight = cornerEpochRef.current !== startCornerEpoch;
+      if (calResp.handPresent) {
+        callLog.disposition = 'discarded_hand';
+      } else if (!calResp.boardVisible || !calResp.corners) {
+        callLog.disposition = 'discarded_unreadable';
+      } else if (manualCornersEditedInFlight) {
+        callLog.disposition = 'discarded_stale';
+      }
       if (
         !manualCornersEditedInFlight &&
         calResp.boardVisible &&
@@ -254,6 +274,7 @@ export async function runAiVisionTaskImpl(
             resolvedOrientation
           );
           cornersUpdated = true;
+          callLog.disposition = 'used_corners';
           hasCalibratedWithAiRef.current = true;
           setIsBoardCalibrated(true);
           cameraShiftSinceMsRef.current = null;
@@ -292,6 +313,8 @@ export async function runAiVisionTaskImpl(
         }
       }
 
+      callLog.flush();
+
       // Step 2 (calibrate_and_sync): audit pieces on Expected vs Live diagram + upright cyan-gridded board
       if (mode === 'calibrate_and_sync' && calResp.boardVisible && !calResp.handPresent) {
         const hasValidCorners = isConvexQuad(activeCorners, 0.01);
@@ -320,7 +343,13 @@ export async function runAiVisionTaskImpl(
             pendingOpponentUci: snap.pendingOpponent?.move.uci ?? null,
             phase: snap.phase,
             sawHandSinceRef: sawHandSinceRefCaptureRef.current,
+            knownDoubts: getKnownDoubts(ctx),
           });
+        callLog = startVisionCallLog(ctx, {
+          mode: 'resync',
+          triggerReason: `${trigger}_calibrate_and_sync_step2`,
+          localSignals: step2LocalSignals,
+        });
         const syncResp = await requestVisionProxy({
           mode: 'resync',
           imageBase64: syncImageBase64,
@@ -342,19 +371,15 @@ export async function runAiVisionTaskImpl(
         setAiVisionCallCount((c) => c + 1);
         totalLatencyMs += syncResp.latencyMs;
         recordShadow(syncResp);
-        recordVisionInvocation({
-          timestamp: Date.now(),
-          source: 'cloud_vlm',
-          mode: 'resync',
-          triggerReason: `${trigger}_calibrate_and_sync_step2`,
+        callLog.answered({
           latencyMs: syncResp.latencyMs,
           outcome: syncResp.boardVisible && syncResp.fenPlacement ? 'ok' : 'skipped',
           model: syncResp.model,
           details: `conf=${syncResp.confidence.toFixed(2)}`,
-          localSignals: step2LocalSignals,
         });
         resp = syncResp;
         if (isCameraOrEngineStale()) {
+          callLog.disposition = 'discarded_camera_changed';
           return;
         }
       }
@@ -389,7 +414,13 @@ export async function runAiVisionTaskImpl(
           pendingOpponentUci: snap.pendingOpponent?.move.uci ?? null,
           phase: snap.phase,
           sawHandSinceRef: sawHandSinceRefCaptureRef.current,
+          knownDoubts: getKnownDoubts(ctx),
         });
+      callLog = startVisionCallLog(ctx, {
+        mode: 'resync',
+        triggerReason: resyncReason,
+        localSignals: resyncLocalSignals,
+      });
       resp = await requestVisionProxy({
         mode: 'resync',
         imageBase64: syncImageBase64,
@@ -411,18 +442,14 @@ export async function runAiVisionTaskImpl(
       setAiVisionCallCount((c) => c + 1);
       totalLatencyMs += resp.latencyMs;
       recordShadow(resp);
-      recordVisionInvocation({
-        timestamp: Date.now(),
-        source: 'cloud_vlm',
-        mode: 'resync',
-        triggerReason: resyncReason,
+      callLog.answered({
         latencyMs: resp.latencyMs,
         outcome: resp.boardVisible && resp.fenPlacement ? 'ok' : 'skipped',
         model: resp.model,
         details: `conf=${resp.confidence.toFixed(2)}`,
-        localSignals: resyncLocalSignals,
       });
       if (isCameraOrEngineStale()) {
+        callLog.disposition = 'discarded_camera_changed';
         skipEscalationCooldownUpdate = true;
         return;
       }
@@ -448,6 +475,18 @@ export async function runAiVisionTaskImpl(
     let hint: string | null = sanitizedRespHint;
     let startedPendingSend = false;
     let resultFen = snap.currentFen;
+
+    // No-op when the calibrate step above already logged its own call.
+    const setDisposition = (d: VisionCallLog['disposition']) => {
+      if (callLog) callLog.disposition = d;
+    };
+    if (resp.handPresent) {
+      setDisposition('discarded_hand');
+    } else if (!resp.boardVisible || !resp.fenPlacement) {
+      setDisposition('discarded_unreadable');
+    } else if (resp.confidence < 0.85) {
+      setDisposition('discarded_low_confidence');
+    }
 
     if (mode !== 'calibrate' && resp.boardVisible && !resp.handPresent && resp.fenPlacement) {
       const latestSnap = sm.getSnapshot();
@@ -509,6 +548,7 @@ export async function runAiVisionTaskImpl(
         ) {
           clearStartSetupIfBlocking();
           const actions = sm.confirmOpponentMoveManually(Date.now());
+          setDisposition('used_move');
           executeSyncActions(actions, img);
           syncSnapshot();
           uncertainSinceMsRef.current = null;
@@ -530,6 +570,7 @@ export async function runAiVisionTaskImpl(
             lastEscalatedAtRef.current = Date.now() - 6000;
             uncertainSinceMsRef.current = null;
             skipEscalationCooldownUpdate = true;
+            setDisposition('discarded_board_changed');
             hint = 'Board changed while verifying — re-checking...';
           } else {
             clearStartSetupIfBlocking();
@@ -543,6 +584,7 @@ export async function runAiVisionTaskImpl(
             syncSnapshot();
             if (result.ok) {
               startedPendingSend = true;
+              setDisposition('used_move');
               pendingVlmCommitRef.current = {
                 uci: cmp.matchedLegalMove.uci,
                 fenAfter: cmp.matchedLegalMove.fenAfter,
@@ -568,6 +610,7 @@ export async function runAiVisionTaskImpl(
             lastEscalatedAtRef.current = Date.now() - 6000;
             uncertainSinceMsRef.current = null;
             skipEscalationCooldownUpdate = true;
+            setDisposition('discarded_board_changed');
             hint = 'Board changed while verifying — re-checking...';
           } else {
             clearStartSetupIfBlocking();
@@ -579,6 +622,7 @@ export async function runAiVisionTaskImpl(
             syncSnapshot();
             if (result.ok) {
               startedPendingSend = true;
+              setDisposition('used_move');
               pendingVlmCommitRef.current = {
                 uci: cmp.matchedLegalMove.uci,
                 fenAfter: cmp.matchedLegalMove.fenAfter,
@@ -602,9 +646,15 @@ export async function runAiVisionTaskImpl(
           const neuralDisagreesWithCurrent =
             obsFreshAndClean &&
             hasNeuralBoardDisagreement(currentObs!.probs, latestSnap.currentFen);
+          const confirmPosition = () => {
+            setDisposition('used_position');
+            rememberConfirmedDoubts(ctx, doubtSnapshot, latestSnap.currentFen);
+          };
           const verifiedPosKey = `${latestSnap.gameId ?? ''}|${latestSnap.currentFen}|${latestSnap.pendingOpponent?.move.uci ?? ''}`;
 
           if (!neuralDisagreesWithCurrent) {
+            if (resp.confidence >= 0.85) confirmPosition();
+            else setDisposition('used_position');
             const shouldHealPendingBefore =
               Boolean(latestSnap.pendingOpponent) &&
               resp.confidence >= 0.85 &&
@@ -632,6 +682,7 @@ export async function runAiVisionTaskImpl(
             // ADR-002 Pillar B: high-confidence cloud resync confirmed the position on a flat diff.
             // Keep BEFORE untouched (never poison baseline while neural disagrees), but mark this
             // position verified so chronic oblique neural noise cannot re-trigger resync in a loop.
+            confirmPosition();
             hint =
               'Cloud vision confirmed the current position while local neural tracking sees static uncertainty — kept baseline reference.';
             consecutiveUnchangedRef.current = 0;
@@ -642,6 +693,7 @@ export async function runAiVisionTaskImpl(
             lastEscalatedAtRef.current = Date.now();
             lastEscalatedFingerprintRef.current = boardFp;
           } else {
+            setDisposition('discarded_contradicted');
             hint =
               'Cloud vision echoed the current position while local neural tracking sees board changes — kept baseline reference.';
             skipEscalationCooldownUpdate = true;
@@ -649,6 +701,7 @@ export async function runAiVisionTaskImpl(
         } else if (cmp.kind === 'mismatch') {
           if (cmp.conservationViolation) {
             syncKind = 'no_fen';
+            setDisposition('discarded_unreadable');
             discrepancies = [];
             hint = `Discarded impossible cloud board read (${cmp.conservationViolation}).`;
             skipEscalationCooldownUpdate = true;
@@ -657,6 +710,7 @@ export async function runAiVisionTaskImpl(
             }
           } else {
             consecutiveResyncMismatchRef.current += 1;
+            setDisposition('used_mismatch');
             sm.deferOpponentRepeat(Date.now());
             if (opts?.fromAutoEscalation) {
               const speakDecision = shouldSpeakDisambiguateMismatch({
@@ -693,6 +747,7 @@ export async function runAiVisionTaskImpl(
           lastEscalatedAtRef.current = Date.now() - 6000;
           uncertainSinceMsRef.current = null;
           skipEscalationCooldownUpdate = true;
+          setDisposition('discarded_board_changed');
           hint = 'Board changed while verifying — re-checking...';
         } else {
           clearStartSetupIfBlocking();
@@ -704,6 +759,7 @@ export async function runAiVisionTaskImpl(
           syncSnapshot();
           if (result.ok) {
             startedPendingSend = true;
+            setDisposition('used_move');
             syncKind = 'matched_legal_move';
             resultFen = latestSnap.currentFen;
             pendingVlmCommitRef.current = {
@@ -725,6 +781,7 @@ export async function runAiVisionTaskImpl(
         }
       } else {
         // Game state changed while resync was in-flight: never stamp old boardFp onto new state!
+        setDisposition('discarded_stale');
         skipEscalationCooldownUpdate = true;
       }
     } else if (mode !== 'calibrate' && resp.handPresent && opts?.fromAutoEscalation) {
@@ -789,6 +846,7 @@ export async function runAiVisionTaskImpl(
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
+    callLog?.failed(err);
     setAiVisionError(msg);
     if (opts?.fromAutoEscalation) {
       aiEscalationFailedRef.current = true;
@@ -806,5 +864,6 @@ export async function runAiVisionTaskImpl(
     }
     aiVisionBusyRef.current = false;
     setAiVisionBusy(null);
+    callLog?.flush();
   }
 }

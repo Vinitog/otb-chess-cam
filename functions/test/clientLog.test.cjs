@@ -68,6 +68,16 @@ test('validateClientLogBatch sanitizes events and drops unknown event types', ()
   assert.equal('nested' in result.value.events[0].data, false);
 });
 
+test('validateClientLogBatch keeps every field of a full cloud-call record (more than 24 keys)', () => {
+  const data = Object.fromEntries(Array.from({ length: 34 }, (_, i) => [`k${i}`, i]));
+  const result = validateClientLogBatch({
+    sessionId: 's',
+    events: [{ type: 'hydrogen_call', severity: 'info', ts: 1, data }],
+  });
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.value.events[0].data, data);
+});
+
 test('createClientLogHandler enforces App Check, nests untrusted data (no log field injection), and emits structured logs', async () => {
   const logged = [];
   const handler = createClientLogHandler({

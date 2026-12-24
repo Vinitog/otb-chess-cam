@@ -41,7 +41,8 @@ export type ClientLogValidationResult =
   | { ok: true; value: SanitizedClientLogBatch }
   | { ok: false; status: number; error: string };
 
-const MAX_DATA_KEYS = 24;
+/** Keep in step with `MAX_DATA_KEYS` in src/platform/clientTelemetry.ts; extra keys are dropped. */
+const MAX_DATA_KEYS = 40;
 const MAX_STRING_LEN = 240;
 
 function sanitizeString(value: unknown, maxLen = MAX_STRING_LEN): string {

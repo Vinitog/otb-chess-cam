@@ -752,4 +752,182 @@ describe('AI Vision Upgrade & Smart Manual Rescan', () => {
       wouldShadowVeto: true,
     });
   });
+
+  describe('one log entry per cloud call, with what happened to the answer', () => {
+    const MATCHING_BOARD = {
+      mode: 'resync',
+      boardVisible: true,
+      handPresent: false,
+      orientation: 'white',
+      fenPlacement: STARTING_FEN.split(' ')[0],
+      matchesExpected: true,
+      discrepancies: [],
+      suggestedHint: null,
+      confidence: 0.96,
+      issues: [],
+    };
+    const UNCHANGED = {
+      mode: 'disambiguate',
+      verdict: 'unchanged',
+      detectedUci: null,
+      boardVisible: true,
+      handPresent: false,
+      orientation: 'white',
+      discrepancies: [],
+      suggestedHint: null,
+      confidence: 0.98,
+      issues: [],
+    };
+
+    /** b1 read as empty and c3 as a white knight on a board that is actually fine. */
+    const phantomNc3Probs = () => {
+      const probs = fenToSyntheticProbs(STARTING_FEN, 0.02).map((r) => [...r]);
+      const b1 = squareToIndex('b1');
+      const c3 = squareToIndex('c3');
+      probs[b1] = probs[b1].map((_, c) => (c === 0 ? 0.93 : c === 2 ? 0.07 : 0));
+      probs[c3] = probs[c3].map((_, c) => (c === 2 ? 0.89 : c === 0 ? 0.11 : 0));
+      return probs;
+    };
+
+    function harness(diffScores = new Array<number>(64).fill(0.01)) {
+      const h = makeHarness(makeSnapshot({ currentFen: STARTING_FEN }));
+      h.ctx.referenceFrameImageDataRef.current = fakeImage(50);
+      h.ctx.referenceFrameFenRef.current = STARTING_FEN;
+      h.ctx.lastObservationRef.current = makeObs({ diffScores, probs: phantomNc3Probs() });
+      const logSpy = vi.fn();
+      h.ctx.recordVisionInvocation = logSpy;
+      return { ...h, logSpy };
+    }
+
+    it('confirmed board: logs used_position and remembers the doubts seen when the check started', async () => {
+      const { ctx, frame, logSpy } = harness();
+      mockVisionFetch(MATCHING_BOARD);
+      await runAiVisionTaskImpl(ctx, 'resync', 'periodic', {
+          overrideFrame: frame,
+          obs: ctx.lastObservationRef.current,
+          fromAutoEscalation: true,
+        });
+
+      expect(logSpy).toHaveBeenCalledTimes(1);
+      expect(logSpy.mock.calls[0][0]).toMatchObject({
+        source: 'cloud_vlm',
+        mode: 'resync',
+        outcome: 'ok',
+        disposition: 'used_position',
+        requestPhase: 'YOUR_TURN',
+        phase: 'YOUR_TURN',
+      });
+      expect([...ctx.knownDoubtBaselineRef.current!.doubts].sort()).toEqual(['b1:wN:Empty', 'c3:Empty:wN']);
+    });
+
+    it('does not learn doubts from an unsure answer, a wrong board or a frame with pixel changes', async () => {
+      const moved = new Array<number>(64).fill(0.01);
+      moved[squareToIndex('b1')] = 0.5;
+      moved[squareToIndex('c3')] = 0.5;
+      const cases: Array<[number[] | undefined, Record<string, unknown>]> = [
+        [undefined, { ...MATCHING_BOARD, confidence: 0.8 }],
+        [undefined, { ...MATCHING_BOARD, fenPlacement: FEN_AFTER_E4_E5.split(' ')[0], matchesExpected: false }],
+        [moved, MATCHING_BOARD],
+      ];
+      for (const [diffs, answer] of cases) {
+        const { ctx, frame, logSpy } = harness(diffs);
+        mockVisionFetch(answer);
+        await runAiVisionTaskImpl(ctx, 'resync', 'periodic', {
+          overrideFrame: frame,
+          obs: ctx.lastObservationRef.current,
+          fromAutoEscalation: true,
+        });
+        expect(ctx.knownDoubtBaselineRef.current).toBeNull();
+        expect(logSpy).toHaveBeenCalledTimes(1);
+      }
+    });
+
+    it('checking an older frame never teaches it doubts from the live one', async () => {
+      // Follow-up checks re-send a frame from before the previous cloud call.
+      const staleObs = makeObs({
+        timestamp: Date.now() - 6000,
+        diffScores: new Array(64).fill(0.01),
+        probs: fenToSyntheticProbs(STARTING_FEN, 0.02),
+      });
+      for (const obs of [undefined, staleObs]) {
+        const { ctx, frame, logSpy } = harness();
+        mockVisionFetch(MATCHING_BOARD);
+        await runAiVisionTaskImpl(ctx, 'resync', 'periodic', {
+          overrideFrame: frame,
+          fromAutoEscalation: true,
+          obs,
+        });
+        expect(logSpy.mock.calls[0][0]).toMatchObject({ disposition: 'used_position' });
+        expect(ctx.knownDoubtBaselineRef.current).toBeNull();
+      }
+    });
+
+    it('answer that arrives after the game moved on: discarded_stale, for both kinds of check', async () => {
+      for (const kind of ['resync', 'disambiguate'] as const) {
+        const { ctx, sm, frame, logSpy } = harness();
+        const { fetchMock } = mockVisionFetch(kind === 'resync' ? MATCHING_BOARD : UNCHANGED);
+        const respond = fetchMock.getMockImplementation()!;
+        fetchMock.mockImplementation(async (url, init) => {
+          sm.getSnapshot.mockReturnValue(
+            makeSnapshot({ currentFen: FEN_AFTER_E4, phase: 'WAITING_FOR_OPPONENT' as never })
+          );
+          return respond(url, init);
+        });
+        if (kind === 'resync') {
+          await runAiVisionTaskImpl(ctx, 'resync', 'periodic', {
+          overrideFrame: frame,
+          obs: ctx.lastObservationRef.current,
+          fromAutoEscalation: true,
+        });
+        } else {
+          await runAiDisambiguateImpl(ctx, frame, ctx.lastObservationRef.current!, { trigger: 'periodic' });
+        }
+        expect(logSpy).toHaveBeenCalledTimes(1);
+        expect(logSpy.mock.calls[0][0]).toMatchObject({
+          mode: kind,
+          disposition: 'discarded_stale',
+          requestPhase: 'YOUR_TURN',
+          phase: 'WAITING_FOR_OPPONENT',
+        });
+        expect(ctx.knownDoubtBaselineRef.current).toBeNull();
+      }
+    });
+
+    it('failed request: one error entry for every kind of check', async () => {
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+      for (const kind of ['resync', 'disambiguate', 'setup'] as const) {
+        const { ctx, frame, logSpy } = harness();
+        vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('network down'); }));
+        if (kind === 'resync') {
+          await runAiVisionTaskImpl(ctx, 'resync', 'periodic', {
+          overrideFrame: frame,
+          obs: ctx.lastObservationRef.current,
+          fromAutoEscalation: true,
+        });
+        } else if (kind === 'disambiguate') {
+          await runAiDisambiguateImpl(ctx, frame, ctx.lastObservationRef.current!, { trigger: 'periodic' });
+        } else {
+          ctx.lastObservationRef.current = makeObs({ probs: null });
+          await runStartSetupCheckImpl(ctx, frame, false);
+        }
+        const cloud = logSpy.mock.calls.map(([e]) => e).filter((e) => e.source === 'cloud_vlm');
+        expect(cloud).toHaveLength(1);
+        expect(cloud[0]).toMatchObject({ outcome: 'error', disposition: 'failed' });
+        expect(cloud[0].details).toContain('network down');
+        expect(ctx.aiVisionBusyRef.current).toBe(false);
+      }
+    });
+
+    it('start setup check confirmed by the cloud remembers the doubts and logs the piece-model reads', async () => {
+      const { ctx, frame, logSpy } = harness();
+      mockVisionFetch(MATCHING_BOARD);
+      await runStartSetupCheckImpl(ctx, frame, false);
+
+      const cloud = logSpy.mock.calls.map(([e]) => e).filter((e) => e.source === 'cloud_vlm');
+      expect(cloud).toHaveLength(1);
+      expect(cloud[0]).toMatchObject({ disposition: 'used_position', outcome: 'ok' });
+      expect(cloud[0].localSignals.topNeuralSaw).toBe('b1:Empty:0.93,c3:wN:0.89');
+      expect(ctx.knownDoubtBaselineRef.current?.doubts.has('b1:wN:Empty')).toBe(true);
+    });
+  });
 });

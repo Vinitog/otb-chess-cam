@@ -86,6 +86,30 @@ export interface BoardSetupCheckState {
   source?: 'local_neural' | 'cached_precheck' | 'cloud_vlm' | null;
 }
 
+/** What the app did with a cloud vision answer. */
+export type VisionAnswerDisposition =
+  /** Confirmed the opponent's move and/or started sending the player's. */
+  | 'used_move'
+  /** Confirmed the board already matches the game. */
+  | 'used_position'
+  /** Reported a board that does not match the game. */
+  | 'used_mismatch'
+  | 'used_corners'
+  /** Asked for another check instead of deciding. */
+  | 'followup'
+  /** The game had already moved on when the answer arrived. */
+  | 'discarded_stale'
+  /** Pieces moved while the answer was on its way. */
+  | 'discarded_board_changed'
+  | 'discarded_camera_changed'
+  | 'discarded_hand'
+  | 'discarded_unreadable'
+  | 'discarded_low_confidence'
+  /** Local vision contradicts the answer. */
+  | 'discarded_contradicted'
+  | 'no_action'
+  | 'failed';
+
 export interface VisionInvocationLogEntry {
   timestamp: number;
   source: 'local_neural' | 'cached_precheck' | 'cloud_vlm';
@@ -96,6 +120,11 @@ export interface VisionInvocationLogEntry {
   model?: string;
   details?: string;
   localSignals?: VlmLocalSignals;
+  /** Cloud calls only: what happened to the answer. */
+  disposition?: VisionAnswerDisposition;
+  /** Game phase when the cloud call was sent, and when its answer arrived. */
+  requestPhase?: string;
+  phase?: string;
 }
 
 export const DEFAULT_BOARD_SETUP_CHECK: BoardSetupCheckState = {
